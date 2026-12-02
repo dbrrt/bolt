@@ -1,0 +1,9 @@
+[package]
+name = "bolt-bench-rust"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

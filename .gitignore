@@ -1,0 +1,4 @@
+.zig-cache/
+zig-out/
+bench/fastify/node_modules/
+bench/rust/target/
