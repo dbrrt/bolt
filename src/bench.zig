@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const posix = std.posix;
 
 const bolt = @import("bolt");
 
@@ -8,6 +9,8 @@ const plaintext_req =
 const document_req =
     "GET /document HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
 const document_expected = "{\"message\":\"Hello, World!\"}";
+
+const max_samples_per_conn = 16384;
 
 const Workload = enum {
     plaintext_keepalive,
@@ -48,7 +51,7 @@ const Workload = enum {
 
 const Config = struct {
     name: []const u8 = "target",
-    address: Io.net.IpAddress,
+    addr: posix.sockaddr.in,
     connections: usize = 64,
     warmup_ns: i96 = 1 * std.time.ns_per_s,
     duration_ns: i96 = 3 * std.time.ns_per_s,
@@ -107,10 +110,15 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const address = try Io.net.IpAddress.parse(address_text, port);
+    const ip4 = try Io.net.Ip4Address.parse(address_text, port);
+    const addr: posix.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, ip4.port),
+        .addr = @bitCast(ip4.bytes),
+    };
+
     const cfg: Config = .{
         .name = name,
-        .address = address,
+        .addr = addr,
         .connections = connections,
         .warmup_ns = @as(i96, warmup_s) * std.time.ns_per_s,
         .duration_ns = @as(i96, duration_s) * std.time.ns_per_s,
@@ -152,19 +160,23 @@ fn runWorkload(
     const measure_from = start.addDuration(.{ .nanoseconds = cfg.warmup_ns });
     const stop_at = measure_from.addDuration(.{ .nanoseconds = cfg.duration_ns });
 
-    var group: Io.Group = .init;
-    for (results) |*slot| {
-        try group.concurrent(io, runConnection, .{
+    const threads = try gpa.alloc(std.Thread, cfg.connections);
+    defer gpa.free(threads);
+
+    var spawned: usize = 0;
+    for (results, 0..) |*slot, idx| {
+        threads[idx] = try std.Thread.spawn(.{}, runConnection, .{
             gpa,
             io,
-            cfg.address,
+            cfg.addr,
             workload,
             measure_from,
             stop_at,
             slot,
         });
+        spawned += 1;
     }
-    try group.await(io);
+    for (threads[0..spawned]) |th| th.join();
 
     var completed: u64 = 0;
     var failed: u64 = 0;
@@ -203,12 +215,12 @@ fn percentileMs(sorted_ns: []const u64, pct: usize) f64 {
 fn runConnection(
     gpa: std.mem.Allocator,
     io: Io,
-    address: Io.net.IpAddress,
+    addr: posix.sockaddr.in,
     workload: Workload,
     measure_from: Io.Timestamp,
     stop_at: Io.Timestamp,
     result: *WorkerResult,
-) Io.Cancelable!void {
+) void {
     const depth = workload.pipelineDepth();
     const single_req = workload.requestBytes();
     const expected = workload.expectedBody();
@@ -221,68 +233,100 @@ fn runConnection(
     }
     const batch = batch_buf[0..batch_len];
 
-    const stream = address.connect(io, .{ .mode = .stream }) catch {
+    const rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    if (posix.errno(rc) != .SUCCESS) {
         result.failed += 1;
         return;
-    };
-    defer stream.close(io);
+    }
+    const fd: posix.fd_t = @intCast(rc);
+    defer _ = posix.system.close(fd);
 
-    var recv_buf: [16384]u8 = undefined;
-    var send_buf: [1024]u8 = undefined;
-    var conn_reader = stream.reader(io, &recv_buf);
-    var conn_writer = stream.writer(io, &send_buf);
-    const in = &conn_reader.interface;
-    const out = &conn_writer.interface;
+    const one: c_int = 1;
+    posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+    if (@hasDecl(posix.SO, "NOSIGPIPE")) {
+        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
+    }
+
+    if (posix.errno(posix.system.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in))) != .SUCCESS) {
+        result.failed += 1;
+        return;
+    }
+
+    var rbuf: [8192]u8 = undefined;
+    var rcursor: usize = 0;
+    var rlen: usize = 0;
 
     while (true) {
         const t0 = Io.Clock.awake.now(io);
         if (t0.nanoseconds >= stop_at.nanoseconds) break;
 
-        out.writeAll(batch) catch {
-            result.failed += 1;
-            return;
-        };
-        out.flush() catch {
-            result.failed += 1;
-            return;
-        };
+        var woff: usize = 0;
+        while (woff < batch.len) {
+            const wrc = posix.system.write(fd, batch[woff..].ptr, batch.len - woff);
+            switch (posix.errno(wrc)) {
+                .SUCCESS => woff += @intCast(wrc),
+                .INTR => continue,
+                else => {
+                    result.failed += 1;
+                    return;
+                },
+            }
+        }
 
-        for (0..depth) |_| {
-            readOneResponse(in, expected) catch {
-                result.failed += 1;
-                return;
-            };
+        var done: usize = 0;
+        while (done < depth) {
+            if (consumeOneResponse(rbuf[rcursor..rlen], expected)) |consumed| {
+                rcursor += consumed;
+                if (rcursor == rlen) {
+                    rcursor = 0;
+                    rlen = 0;
+                }
+                done += 1;
+                continue;
+            }
+            if (rcursor > 0) {
+                const remain = rlen - rcursor;
+                if (remain > 0) {
+                    std.mem.copyForwards(u8, rbuf[0..remain], rbuf[rcursor..rlen]);
+                }
+                rlen = remain;
+                rcursor = 0;
+            }
+            const rrc = posix.system.read(fd, rbuf[rlen..].ptr, rbuf.len - rlen);
+            switch (posix.errno(rrc)) {
+                .SUCCESS => {
+                    const got: usize = @intCast(rrc);
+                    if (got == 0) {
+                        result.failed += 1;
+                        return;
+                    }
+                    rlen += got;
+                },
+                .INTR => continue,
+                else => {
+                    result.failed += 1;
+                    return;
+                },
+            }
         }
 
         const t1 = Io.Clock.awake.now(io);
         if (t0.nanoseconds >= measure_from.nanoseconds and t1.nanoseconds <= stop_at.nanoseconds) {
             result.completed += depth;
-            const elapsed: u64 = @intCast(@max(0, t1.nanoseconds - t0.nanoseconds));
-            result.samples.append(gpa, elapsed) catch {};
+            if (result.samples.items.len < max_samples_per_conn) {
+                const elapsed: u64 = @intCast(@max(0, t1.nanoseconds - t0.nanoseconds));
+                result.samples.append(gpa, elapsed) catch {};
+            }
         }
     }
 }
 
-fn readOneResponse(in: *Io.Reader, expected_body: []const u8) !void {
-    var content_length: ?usize = null;
-    var line_idx: usize = 0;
-    while (true) : (line_idx += 1) {
-        const raw = try in.takeDelimiterExclusive('\n');
-        in.toss(1);
-        const line = if (raw.len > 0 and raw[raw.len - 1] == '\r') raw[0 .. raw.len - 1] else raw;
-        if (line.len == 0) break;
-        if (line_idx == 0) {
-            if (!std.mem.startsWith(u8, line, "HTTP/1.1 200")) return error.BadStatus;
-            continue;
-        }
-        if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
-            const rest = std.mem.trim(u8, line["content-length:".len..], " \t");
-            content_length = try std.fmt.parseInt(usize, rest, 10);
-        }
-    }
-
-    const len = content_length orelse return error.MissingContentLength;
-    if (len != expected_body.len) return error.UnexpectedLength;
-    const body = try in.take(len);
-    if (!std.mem.eql(u8, body, expected_body)) return error.BadBody;
+fn consumeOneResponse(buf: []const u8, expected_body: []const u8) ?usize {
+    const hdr_end = bolt.parse.findHeaderEnd(buf) orelse return null;
+    const body_start = hdr_end + 4;
+    if (buf.len < body_start + expected_body.len) return null;
+    if (!std.mem.startsWith(u8, buf, "HTTP/1.1 200")) return null;
+    const body = buf[body_start .. body_start + expected_body.len];
+    if (!std.mem.eql(u8, body, expected_body)) return null;
+    return body_start + expected_body.len;
 }

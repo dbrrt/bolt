@@ -29,6 +29,10 @@ The report includes, in the header:
 | Member | What "fair" means |
 |--------|-------------------|
 | bolt | This library, workers equal to core count, backend that won the baseline gate in [research.md](../research.md) |
+| c | `bench/c/server.c`, compiled at `-O3`, one non-blocking worker per core with `SO_REUSEPORT`, same payloads |
+| cpp | `bench/cpp/server.cpp`, compiled at `-O3 -std=c++20`, one non-blocking worker per core with `SO_REUSEPORT`, same payloads |
+| rust | `bench/rust`, compiled with `cargo build --release`, `axum` on multi-threaded `tokio`, same payloads |
+| fastify | `bench/fastify/server.mjs` on Node, same payloads |
 | http.zig | Pinned revision that builds with Zig 0.16.0, its ordinary multi-threaded server, same payloads |
 | zap | Pinned revision that builds with Zig 0.16.0, its ordinary threaded server, same payloads |
 | std.http.Server | The `std.http.Server` from Zig 0.16.0, one worker per core, many connections in parallel. A single-connection loop is not this member |

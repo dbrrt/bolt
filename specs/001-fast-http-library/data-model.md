@@ -98,7 +98,7 @@ A pinned source revision, not a type in the library.
 
 | Field | Meaning |
 |-------|---------|
-| name | `bolt`, `http.zig`, `zap`, or `std.http.Server` |
+| name | `bolt`, `http.zig`, `zap`, `std.http.Server`, `c`, `cpp`, `rust`, or `fastify` |
 | revision | Commit or Zig version that builds with 0.16.0 |
 | serves | All four workloads, or the member is absent |
 

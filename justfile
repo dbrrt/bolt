@@ -14,11 +14,23 @@ dev-fastify address="127.0.0.1" port="8081":
 dev-rust address="127.0.0.1" port="8082":
     {{cargo}} run --release --manifest-path bench/rust/Cargo.toml -- --address {{address}} --port {{port}}
 
-# Benchmark the Zig baseline, Rust, and Fastify on all four workloads.
+# Start the C comparison server. Defaults to 127.0.0.1:8083.
+dev-c address="127.0.0.1" port="8083":
+    cc -O3 -std=c11 -Wall -Wextra -Werror -pthread bench/c/server.c -o bench/c/bolt-bench-c
+    ./bench/c/bolt-bench-c --address {{address}} --port {{port}}
+
+# Start the C++ comparison server. Defaults to 127.0.0.1:8084.
+dev-cpp address="127.0.0.1" port="8084":
+    c++ -O3 -std=c++20 -Wall -Wextra -Werror -pthread bench/cpp/server.cpp -o bench/cpp/bolt-bench-cpp
+    ./bench/cpp/bolt-bench-cpp --address {{address}} --port {{port}}
+
+# Benchmark the Zig baseline, C, C++, Rust, and Fastify on all four workloads.
 bench connections="64" warmup="1" duration="3":
     #!/usr/bin/env sh
     set -eu
     zig build -Doptimize=ReleaseFast
+    cc -O3 -std=c11 -Wall -Wextra -Werror -pthread bench/c/server.c -o bench/c/bolt-bench-c
+    c++ -O3 -std=c++20 -Wall -Wextra -Werror -pthread bench/cpp/server.cpp -o bench/cpp/bolt-bench-cpp
     {{cargo}} build --release --quiet --manifest-path bench/rust/Cargo.toml --target-dir bench/rust/target
 
     run_target() {
@@ -46,6 +58,8 @@ bench connections="64" warmup="1" duration="3":
 
     printf "target           workload                  throughput        p50          p99          errors\n"
     printf -- "---------------------------------------------------------------------------------------------\n"
-    run_target "zig-std"  18080 ./zig-out/bin/bolt --port 18080
+    run_target "bolt-zig" 18080 ./zig-out/bin/bolt --port 18080
+    run_target "c"        18083 ./bench/c/bolt-bench-c --port 18083
+    run_target "cpp"      18084 ./bench/cpp/bolt-bench-cpp --port 18084
     run_target "rust"     18082 ./bench/rust/target/release/bolt-bench-rust --port 18082
     run_target "fastify"  18081 node bench/fastify/server.mjs --port 18081

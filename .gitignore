@@ -1,4 +1,6 @@
 .zig-cache/
 zig-out/
+bench/c/bolt-bench-c
+bench/cpp/bolt-bench-cpp
 bench/fastify/node_modules/
 bench/rust/target/

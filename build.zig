@@ -110,6 +110,27 @@ pub fn build(b: *std.Build) void {
         bench_cmd.addArgs(args);
     }
 
+    const rank_exe = b.addExecutable(.{
+        .name = "bolt-rank",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/rank.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "bolt", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(rank_exe);
+
+    const rank_step = b.step("rank", "Print ranking report header and run ranking suite");
+    const rank_cmd = b.addRunArtifact(rank_exe);
+    rank_step.dependOn(&rank_cmd.step);
+    rank_cmd.step.dependOn(b.getInstallStep());
+    if (b.args) |args| {
+        rank_cmd.addArgs(args);
+    }
+
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).
     // This will evaluate the `run` step rather than the default step.

@@ -10,7 +10,7 @@
 
 Bolt is an in-process HTTP/1.1 server library. A service author supplies one synchronous handler. The library accepts connections, parses requests in place, rejects ambiguous framing, and writes the handler's response. On a warm connection the steady path is one receive into a reused buffer and one send of the response bytes, with no per-request allocation.
 
-Linux, the ranking platform, drives that path with `io_uring`. macOS, the secondary platform, drives it with `kqueue`. A `poll` backend is the measured baseline and the test double. The published claim is a median-of-five lead over http.zig, zap, and a fair `std.http.Server` on four workloads: reused-connection plaintext, reused-connection short document, pipelined plaintext, and pipelined short document. Decisions and rejected alternatives are in [research.md](./research.md).
+Linux, the ranking platform, drives that path with `io_uring`. macOS, the secondary platform, drives it with `kqueue`. A `poll` backend is the measured baseline and the test double. The published claim is a median-of-five lead over http.zig, zap, a fair `std.http.Server`, and the in-tree C, C++, Rust, and Fastify equivalents on four workloads: reused-connection plaintext, reused-connection short document, pipelined plaintext, and pipelined short document. Decisions and rejected alternatives are in [research.md](./research.md).
 
 ## Technical Context
 
