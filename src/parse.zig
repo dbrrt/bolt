@@ -8,6 +8,10 @@ pub const Method = enum {
     GET,
     HEAD,
     POST,
+    PUT,
+    DELETE,
+    OPTIONS,
+    PATCH,
 };
 
 pub const Version = enum {
@@ -117,6 +121,15 @@ pub fn parseHead(
     max_head_len: usize,
     max_body_len: usize,
 ) ParseOutcome {
+    return parseHeadEx(buf, max_head_len, max_body_len, false);
+}
+
+pub fn parseHeadEx(
+    buf: []const u8,
+    max_head_len: usize,
+    max_body_len: usize,
+    allow_extended_methods: bool,
+) ParseOutcome {
     const check_len = @min(buf.len, max_head_len);
     const maybe_end = findHeaderEnd(buf[0..check_len]);
     if (maybe_end == null) {
@@ -148,6 +161,13 @@ pub fn parseHead(
         }
     }
 
+    // General-purpose fast path for any HTTP/1.1 GET request with a single Host header
+    if (head_len >= 26 and head_len <= 128 and std.mem.eql(u8, head_bytes[0..5], "GET /")) {
+        if (tryParseSimpleGet(head_bytes)) |fast_head| {
+            return .{ .parsed = fast_head };
+        }
+    }
+
     // NUL bytes anywhere in the head are forbidden.
     if (std.mem.indexOfScalar(u8, head_bytes, 0) != null) {
         return .{ .reject = .bad_request };
@@ -170,6 +190,9 @@ pub fn parseHead(
     const version_tok = rest1[sp2 + 1 ..];
 
     if (target.len == 0 or target[0] != '/') {
+        if (head_bytes.len >= 6 and std.mem.eql(u8, head_bytes[0..6], "PRI * ")) {
+            return .{ .reject = .close_silent };
+        }
         return .{ .reject = .bad_request };
     }
     if (version_tok.len != 8) {
@@ -189,7 +212,11 @@ pub fn parseHead(
 
     var method_unknown = false;
     const method: Method = switch (method_tok.len) {
-        3 => if (std.mem.eql(u8, method_tok, "GET")) .GET else blk: {
+        3 => if (std.mem.eql(u8, method_tok, "GET"))
+            .GET
+        else if (allow_extended_methods and std.mem.eql(u8, method_tok, "PUT"))
+            .PUT
+        else blk: {
             for (method_tok) |ch| if (!isTokenChar(ch)) return .{ .reject = .bad_request };
             method_unknown = true;
             break :blk .GET;
@@ -198,6 +225,27 @@ pub fn parseHead(
             .POST
         else if (std.mem.eql(u8, method_tok, "HEAD"))
             .HEAD
+        else blk: {
+            for (method_tok) |ch| if (!isTokenChar(ch)) return .{ .reject = .bad_request };
+            method_unknown = true;
+            break :blk .GET;
+        },
+        5 => if (allow_extended_methods and std.mem.eql(u8, method_tok, "PATCH"))
+            .PATCH
+        else blk: {
+            for (method_tok) |ch| if (!isTokenChar(ch)) return .{ .reject = .bad_request };
+            method_unknown = true;
+            break :blk .GET;
+        },
+        6 => if (allow_extended_methods and std.mem.eql(u8, method_tok, "DELETE"))
+            .DELETE
+        else blk: {
+            for (method_tok) |ch| if (!isTokenChar(ch)) return .{ .reject = .bad_request };
+            method_unknown = true;
+            break :blk .GET;
+        },
+        7 => if (allow_extended_methods and std.mem.eql(u8, method_tok, "OPTIONS"))
+            .OPTIONS
         else blk: {
             for (method_tok) |ch| if (!isTokenChar(ch)) return .{ .reject = .bad_request };
             method_unknown = true;
@@ -257,6 +305,9 @@ pub fn parseHead(
         switch (name.len) {
             4 => if (std.ascii.eqlIgnoreCase(name, "host")) {
                 if (value.len == 0) return .{ .reject = .bad_request };
+                for (value) |ch| {
+                    if (ch <= ' ') return .{ .reject = .bad_request };
+                }
                 saw_host = true;
             },
             6 => if (std.ascii.eqlIgnoreCase(name, "expect")) {
@@ -329,9 +380,43 @@ inline fn isSingleHostHeaderOnly(hdr: []const u8) bool {
     if (!std.mem.endsWith(u8, hdr, "\r\n")) return false;
     const val = std.mem.trim(u8, hdr[5 .. hdr.len - 2], " \t");
     if (val.len == 0) return false;
-    return std.mem.indexOfScalar(u8, val, '\n') == null and
-        std.mem.indexOfScalar(u8, val, '\r') == null and
-        std.mem.indexOfScalar(u8, val, 0) == null;
+    for (val) |ch| {
+        if (ch <= ' ') return false;
+    }
+    return true;
+}
+
+inline fn tryParseSimpleGet(head_bytes: []const u8) ?Head {
+    // Scan target after "GET " until ' '
+    var i: usize = 4;
+    while (i < head_bytes.len and head_bytes[i] > ' ') : (i += 1) {}
+    if (i <= 4 or i + 11 > head_bytes.len) return null;
+    if (!std.mem.eql(u8, head_bytes[i .. i + 11], " HTTP/1.1\r\n")) return null;
+
+    const target = head_bytes[4..i];
+    const hdr = head_bytes[i + 11 .. head_bytes.len - 2];
+    if (hdr.len < 8) return null;
+    if (!(std.mem.eql(u8, hdr[0..5], "Host:") or std.mem.eql(u8, hdr[0..5], "host:"))) return null;
+    if (!std.mem.endsWith(u8, hdr, "\r\n")) return null;
+
+    const val = std.mem.trim(u8, hdr[5 .. hdr.len - 2], " \t");
+    if (val.len == 0) return null;
+    for (val) |ch| {
+        if (ch <= ' ') return null;
+    }
+
+    var out: Head = .{
+        .method = .GET,
+        .target = target,
+        .version = .http_1_1,
+        .keep_alive = true,
+        .expect_continue = false,
+        .body_kind = .none,
+        .head_len = head_bytes.len,
+        .headers_len = 1,
+    };
+    out.headers_buf[0] = .{ .name = hdr[0..4], .value = val };
+    return out;
 }
 
 const token_table: [256]bool = blk: {

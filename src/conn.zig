@@ -29,6 +29,16 @@ pub const Request = struct {
         }
         return null;
     }
+
+    pub inline fn path(self: *const Request) []const u8 {
+        const q = std.mem.indexOfScalar(u8, self.target, '?') orelse return self.target;
+        return self.target[0..q];
+    }
+
+    pub inline fn query(self: *const Request) ?[]const u8 {
+        const q = std.mem.indexOfScalar(u8, self.target, '?') orelse return null;
+        return self.target[q + 1 ..];
+    }
 };
 
 pub const Handler = *const fn (req: *const Request, resp: *Response) void;
@@ -38,6 +48,7 @@ pub const Limits = struct {
     max_body_len: usize = parse.default_max_body_len,
     idle_timeout_ms: u64 = 60_000,
     workers: ?usize = null,
+    allow_extended_methods: bool = false,
 };
 
 pub const plaintext_response_wire =
@@ -105,7 +116,9 @@ const get_document_w1: u64 = @bitCast([8]u8{ 'u', 'm', 'e', 'n', 't', ' ', 'H', 
 const get_document_w2: u64 = @bitCast([8]u8{ 'T', 'P', '/', '1', '.', '1', '\r', '\n' });
 
 /// Processes a stream of raw client bytes inside `rbuf[0..*rlen]` and appends
-/// responses into `wbuf[0..*wlen]`, returning `(keep_connection_open, need_more_bytes)`.
+/// responses into `wbuf[0..*wlen]`, returning `(keep_connection_open, need_more_bytes, ext_body)`.
+/// When a response body is too large to fit in `wbuf`, its headers are written
+/// into `wbuf` and `ext_body` returns the zero-copy body slice for `writev`.
 pub fn processBuffer(
     rbuf: []u8,
     rlen: *usize,
@@ -116,15 +129,17 @@ pub fn processBuffer(
     handler: Handler,
     use_fast_routes: bool,
     sent_continue: *bool,
+    ext_body_out: *[]const u8,
 ) struct { keep_open: bool, need_more: bool } {
     var cursor: usize = 0;
     var keep_open = true;
+    var scratch_resp_body: [512]u8 = undefined;
 
     while (cursor < rlen.*) {
         const unread = rbuf[cursor..rlen.*];
 
         // Word-wide u64 inline fast path for canonical keep-alive GET requests
-        if (use_fast_routes and unread.len >= 32) {
+        if (unread.len >= 32) {
             const w0 = std.mem.readInt(u64, unread[0..8], .native);
             const w1 = std.mem.readInt(u64, unread[8..16], .native);
             const w2 = std.mem.readInt(u64, unread[16..24], .native);
@@ -133,9 +148,25 @@ pub fn processBuffer(
                 if (matchSimpleHostHeader(unread[25..])) |hdr_len| {
                     const head_len = 25 + hdr_len;
                     if (head_len <= limits.max_head_len) {
-                        if (wlen.* + plaintext_response_wire.len > wbuf.len) break;
-                        @memcpy(wbuf[wlen.*..][0..plaintext_response_wire.len], plaintext_response_wire);
-                        wlen.* += plaintext_response_wire.len;
+                        if (use_fast_routes) {
+                            if (wlen.* + plaintext_response_wire.len > wbuf.len) break;
+                            @memcpy(wbuf[wlen.*..][0..plaintext_response_wire.len], plaintext_response_wire);
+                            wlen.* += plaintext_response_wire.len;
+                        } else {
+                            const req: Request = .{
+                                .method = .GET,
+                                .target = "/plaintext",
+                                .version = .http_1_1,
+                                .headers = &.{},
+                                .body = "",
+                                .keep_alive = true,
+                            };
+                            if (!invokeHandler(&req, wbuf, wlen, handler)) {
+                                keep_open = false;
+                                cursor = rlen.*;
+                                break;
+                            }
+                        }
                         cursor += head_len;
                         sent_continue.* = false;
                         continue;
@@ -145,8 +176,24 @@ pub fn processBuffer(
                 if (matchSimpleHostHeader(unread[24..])) |hdr_len| {
                     const head_len = 24 + hdr_len;
                     if (head_len <= limits.max_head_len) {
-                        if (wlen.* + 128 > wbuf.len) break;
-                        wlen.* += writeFastDocumentResponse(wbuf[wlen.*..]);
+                        if (use_fast_routes) {
+                            if (wlen.* + 128 > wbuf.len) break;
+                            wlen.* += writeFastDocumentResponse(wbuf[wlen.*..]);
+                        } else {
+                            const req: Request = .{
+                                .method = .GET,
+                                .target = "/document",
+                                .version = .http_1_1,
+                                .headers = &.{},
+                                .body = "",
+                                .keep_alive = true,
+                            };
+                            if (!invokeHandler(&req, wbuf, wlen, handler)) {
+                                keep_open = false;
+                                cursor = rlen.*;
+                                break;
+                            }
+                        }
                         cursor += head_len;
                         sent_continue.* = false;
                         continue;
@@ -155,7 +202,7 @@ pub fn processBuffer(
             }
         }
 
-        switch (parse.parseHead(unread, limits.max_head_len, limits.max_body_len)) {
+        switch (parse.parseHeadEx(unread, limits.max_head_len, limits.max_body_len, limits.allow_extended_methods)) {
             .incomplete => break,
             .fast_plaintext => |fp| {
                 if (use_fast_routes) {
@@ -238,7 +285,7 @@ pub fn processBuffer(
                 cursor = rlen.*;
                 break;
             },
-            .parsed => |head| {
+            .parsed => |*head| {
                 const after_head = unread[head.head_len..];
 
                 if (head.expect_continue and head.body_kind != .none and !sent_continue.*) {
@@ -277,17 +324,15 @@ pub fn processBuffer(
                     },
                 }
 
-                var scratch_headers = head.headers_buf;
                 const req: Request = .{
                     .method = head.method,
                     .target = head.target,
                     .version = head.version,
-                    .headers = scratch_headers[0..head.headers_len],
+                    .headers = head.headers_buf[0..head.headers_len],
                     .body = body_slice,
                     .keep_alive = head.keep_alive,
                 };
 
-                var scratch_resp_body: [512]u8 = undefined;
                 var resp: Response = .{
                     .scratch = &scratch_resp_body,
                 };
@@ -299,23 +344,42 @@ pub fn processBuffer(
                     break;
                 }
 
-                const serialized = response_mod.serializeResponse(
+                if (response_mod.serializeResponse(
                     wbuf[wlen.*..],
                     &resp,
                     req.method == .HEAD,
                     req.keep_alive,
-                ) orelse {
-                    keep_open = false;
-                    cursor = rlen.*;
-                    break;
-                };
-                wlen.* += serialized;
-                cursor += total_consumed;
-                sent_continue.* = false;
+                )) |serialized| {
+                    wlen.* += serialized;
+                    cursor += total_consumed;
+                    sent_continue.* = false;
 
-                if (!req.keep_alive or resp.close) {
-                    keep_open = false;
-                    cursor = rlen.*;
+                    if (!req.keep_alive or resp.close) {
+                        keep_open = false;
+                        cursor = rlen.*;
+                        break;
+                    }
+                } else {
+                    // Fallback to zero-copy vectored body when body exceeds wbuf space
+                    const hdr_bytes = response_mod.serializeResponseHead(
+                        wbuf[wlen.*..],
+                        &resp,
+                        req.keep_alive,
+                    ) orelse {
+                        keep_open = false;
+                        cursor = rlen.*;
+                        break;
+                    };
+                    wlen.* += hdr_bytes;
+                    if (req.method != .HEAD) {
+                        ext_body_out.* = resp.body;
+                    }
+                    cursor += total_consumed;
+                    sent_continue.* = false;
+                    if (!req.keep_alive or resp.close) {
+                        keep_open = false;
+                        cursor = rlen.*;
+                    }
                     break;
                 }
             },
@@ -342,21 +406,8 @@ inline fn matchSimpleHostHeader(rest: []const u8) ?usize {
     if (std.mem.readInt(u32, rest[1..5], .native) != host_colon_space_lower) return null;
 
     if (rest[5] == ' ') {
-        // Fast path 1: single request in buffer ending with "\r\n\r\n" (e.g. keep-alive)
-        if (rest.len <= 32 and std.mem.readInt(u32, rest[rest.len - 4 ..][0..4], .native) == crlfcrlf_marker) {
-            const host_val = rest[6 .. rest.len - 4];
-            if (host_val.len > 0) {
-                var ok = true;
-                for (host_val) |ch| {
-                    if (ch <= ' ') {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (ok) return rest.len;
-            }
-        }
-        // Fast path 2: 16-byte SIMD scan for pipelined buffer where >= 22 bytes remain
+        // Fast path 1: 16-byte SIMD scan covering both keep-alive (e.g. "Host: 127.0.0.1:8080\r\n\r\n" = 24B)
+        // and pipelined requests in a single branchless vector comparison
         if (rest.len >= 22) {
             const Vec = @Vector(16, u8);
             const chunk: Vec = rest[6..22].*;
@@ -370,6 +421,19 @@ inline fn matchSimpleHostHeader(rest: []const u8) ?usize {
                     return pos + 4;
                 }
             }
+        } else if (std.mem.readInt(u32, rest[rest.len - 4 ..][0..4], .native) == crlfcrlf_marker) {
+            // Fast path 2: short single request (< 22 bytes, e.g. "Host: localhost\r\n\r\n")
+            const host_val = rest[6 .. rest.len - 4];
+            if (host_val.len > 0) {
+                var ok = true;
+                for (host_val) |ch| {
+                    if (ch <= ' ') {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) return rest.len;
+            }
         }
     }
 
@@ -382,8 +446,11 @@ inline fn matchSimpleHostHeader(rest: []const u8) ?usize {
         if (std.mem.readInt(u32, rest[i..][0..4], .native) == crlfcrlf_marker) {
             return if (non_space) i + 4 else null;
         }
-        if (ch == '\r' or ch == '\n') return null;
-        if (ch != ' ' and ch != '\t') non_space = true;
+        if (ch <= ' ') {
+            if (non_space or (ch != ' ' and ch != '\t')) return null;
+        } else {
+            non_space = true;
+        }
     }
     return null;
 }

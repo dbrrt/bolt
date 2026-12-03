@@ -4,61 +4,38 @@ const Io = std.Io;
 const posix = std.posix;
 
 const bolt = @import("bolt");
+const loadgen = bolt.loadgen;
+const Workload = loadgen.Workload;
+const RunMetric = loadgen.RunMetric;
 
-const plaintext_req = "GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-const document_req = "GET /document HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-const document_expected = "{\"message\":\"Hello, World!\"}";
+const max_runs = 16;
 
-const max_samples_per_conn = 8192;
-
-const Workload = enum {
-    plaintext_keepalive,
-    document_keepalive,
-    plaintext_pipeline,
-    document_pipeline,
-
-    fn name(w: Workload) []const u8 {
-        return switch (w) {
-            .plaintext_keepalive => "plaintext-keepalive",
-            .document_keepalive => "document-keepalive",
-            .plaintext_pipeline => "plaintext-pipeline",
-            .document_pipeline => "document-pipeline",
-        };
-    }
-
-    fn requestBytes(w: Workload) []const u8 {
-        return switch (w) {
-            .plaintext_keepalive, .plaintext_pipeline => plaintext_req,
-            .document_keepalive, .document_pipeline => document_req,
-        };
-    }
-
-    fn expectedBody(w: Workload) []const u8 {
-        return switch (w) {
-            .plaintext_keepalive, .plaintext_pipeline => bolt.plaintext_body,
-            .document_keepalive, .document_pipeline => document_expected,
-        };
-    }
-
-    fn pipelineDepth(w: Workload) usize {
-        return switch (w) {
-            .plaintext_keepalive, .document_keepalive => 1,
-            .plaintext_pipeline, .document_pipeline => 8,
-        };
-    }
+const SummaryMetric = struct {
+    median_rps: f64,
+    spread_rps: f64,
+    median_p50_ms: f64,
+    median_p99_ms: f64,
+    total_errors: u64,
 };
 
-const RunMetric = struct {
-    rps: f64,
-    p50_ms: f64,
-    p99_ms: f64,
-    errors: u64,
-};
+const MemberKind = enum {
+    bolt_proc,
+    std_http_inproc,
+    c_proc,
+    cpp_proc,
+    rust_proc,
+    fastify_proc,
 
-const WorkerResult = struct {
-    completed: u64 = 0,
-    failed: u64 = 0,
-    samples: std.ArrayList(u64) = .empty,
+    fn label(k: MemberKind) []const u8 {
+        return switch (k) {
+            .bolt_proc => "bolt",
+            .std_http_inproc => "std.http.Server",
+            .c_proc => "c",
+            .cpp_proc => "cpp",
+            .rust_proc => "rust",
+            .fastify_proc => "fastify",
+        };
+    }
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -68,9 +45,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     var runs: usize = 5;
-    var connections: usize = 64;
-    var warmup_s: u32 = 1;
-    var duration_s: u32 = 3;
+    var connections: usize = 256;
+    var warmup_s: u32 = 5;
+    var duration_s: u32 = 30;
     var header_only = false;
 
     var i: usize = 1;
@@ -78,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--runs") and i + 1 < args.len) {
             i += 1;
-            runs = try std.fmt.parseInt(usize, args[i], 10);
+            runs = @min(max_runs, @max(1, try std.fmt.parseInt(usize, args[i], 10)));
         } else if (std.mem.eql(u8, arg, "--connections") and i + 1 < args.len) {
             i += 1;
             connections = try std.fmt.parseInt(usize, args[i], 10);
@@ -107,6 +84,7 @@ pub fn main(init: std.process.Init) !void {
     const sysname = std.mem.sliceTo(&uts.sysname, 0);
     const machine = std.mem.sliceTo(&uts.machine, 0);
     const cores = std.Thread.getCpuCount() catch 1;
+    const cpu_model = detectCpuModel(arena, io, machine);
     const platform_backend: bolt.Backend = switch (builtin.os.tag) {
         .macos => .kqueue,
         .linux => .io_uring,
@@ -114,56 +92,525 @@ pub fn main(init: std.process.Init) !void {
     };
 
     try out.print("uname: {s} {s}\n", .{ sysname, machine });
+    try out.print("cpu: {s}\n", .{cpu_model});
     try out.print("cores: {d}\n", .{cores});
-    try out.print("bolt_backend: {s}\n", .{@tagName(platform_backend)});
+    try out.print("bolt_backend_candidate: {s}\n", .{@tagName(platform_backend)});
     try out.print("runs: {d}\n", .{runs});
+    try out.print("connections: {d}\n", .{connections});
+    try out.print("warmup_s: {d}\n", .{warmup_s});
+    try out.print("duration_s: {d}\n", .{duration_s});
     try out.writeAll("command: zig build rank\n\n");
+
+    try out.writeAll("=== comparison-set ===\n");
+    try out.writeAll("bolt: available (in-tree Zig 0.16.0)\n");
+    try out.writeAll("std.http.Server: available (Zig 0.16.0 standard library, multi-worker)\n");
+
+    const c_avail = ensureExternalTarget(gpa, io, .c_proc);
+    const cpp_avail = ensureExternalTarget(gpa, io, .cpp_proc);
+    const rust_avail = ensureExternalTarget(gpa, io, .rust_proc);
+    const fastify_avail = ensureExternalTarget(gpa, io, .fastify_proc);
+
+    try out.print("c: {s}\n", .{if (c_avail) "available (bench/c/server.c -O3 -std=c11)" else "unavailable (cc build failed)"});
+    try out.print("cpp: {s}\n", .{if (cpp_avail) "available (bench/cpp/server.cpp -O3 -std=c++20)" else "unavailable (c++ build failed)"});
+    try out.print("rust: {s}\n", .{if (rust_avail) "available (bench/rust axum + tokio --release)" else "unavailable (cargo build failed)"});
+    try out.print("fastify: {s}\n", .{if (fastify_avail) "available (bench/fastify/server.mjs)" else "unavailable (node or server.mjs missing)"});
+    try out.writeAll("http.zig: unavailable (pinned revision does not build on Zig 0.16.0: std.posix/std.Io socket API break)\n");
+    try out.writeAll("zap: unavailable (pinned revision does not build on Zig 0.16.0: facil.io build.zig API break)\n\n");
     try out.flush();
 
     if (header_only) return;
 
     // Baseline Gate: platform backend (kqueue / io_uring) vs poll on plaintext-keepalive
     try out.writeAll("=== baseline-gate (plaintext-keepalive) ===\n");
-    const gate_poll = try measureInProcessBolt(gpa, io, .poll, 19081, connections, warmup_s, duration_s, .plaintext_keepalive);
-    const gate_plat = try measureInProcessBolt(gpa, io, platform_backend, 19082, connections, warmup_s, duration_s, .plaintext_keepalive);
+    var poll_runs: [max_runs]RunMetric = undefined;
+    var plat_runs: [max_runs]RunMetric = undefined;
+    var port_cursor: u16 = 19100;
+
+    for (0..runs) |r| {
+        poll_runs[r] = try measureExternalProc(
+            gpa,
+            io,
+            .bolt_proc,
+            .poll,
+            port_cursor,
+            connections,
+            warmup_s,
+            duration_s,
+            .plaintext_keepalive,
+        );
+        port_cursor += 1;
+        plat_runs[r] = try measureExternalProc(
+            gpa,
+            io,
+            .bolt_proc,
+            platform_backend,
+            port_cursor,
+            connections,
+            warmup_s,
+            duration_s,
+            .plaintext_keepalive,
+        );
+        port_cursor += 1;
+    }
+
+    const poll_sum = summarizeRuns(poll_runs[0..runs]);
+    const plat_sum = summarizeRuns(plat_runs[0..runs]);
+
     try out.print(
-        "poll             {d:>10.0} req/s   p50 {d:>6.2} ms   p99 {d:>6.2} ms\n",
-        .{ gate_poll.rps, gate_poll.p50_ms, gate_poll.p99_ms },
+        "poll             median {d:>10.0} req/s   spread {d:>8.0}   p50 {d:>6.2} ms   p99 {d:>6.2} ms\n",
+        .{ poll_sum.median_rps, poll_sum.spread_rps, poll_sum.median_p50_ms, poll_sum.median_p99_ms },
     );
     try out.print(
-        "{s:<16} {d:>10.0} req/s   p50 {d:>6.2} ms   p99 {d:>6.2} ms\n\n",
-        .{ @tagName(platform_backend), gate_plat.rps, gate_plat.p50_ms, gate_plat.p99_ms },
+        "{s:<16} median {d:>10.0} req/s   spread {d:>8.0}   p50 {d:>6.2} ms   p99 {d:>6.2} ms\n",
+        .{ @tagName(platform_backend), plat_sum.median_rps, plat_sum.spread_rps, plat_sum.median_p50_ms, plat_sum.median_p99_ms },
+    );
+
+    const gate_lead = (plat_sum.median_rps - poll_sum.median_rps) > plat_sum.spread_rps;
+    const chosen_backend: bolt.Backend = if (gate_lead)
+        platform_backend
+    else
+        .poll;
+    try out.print(
+        "bolt_backend: {s} (gate_win_over_spread: {s})\n\n",
+        .{ @tagName(chosen_backend), if (gate_lead) "true" else "false" },
     );
     try out.flush();
+
+    var members_buf: [6]MemberKind = undefined;
+    var members_len: usize = 0;
+    members_buf[members_len] = .bolt_proc;
+    members_len += 1;
+    members_buf[members_len] = .std_http_inproc;
+    members_len += 1;
+    if (c_avail) {
+        members_buf[members_len] = .c_proc;
+        members_len += 1;
+    }
+    if (cpp_avail) {
+        members_buf[members_len] = .cpp_proc;
+        members_len += 1;
+    }
+    if (rust_avail) {
+        members_buf[members_len] = .rust_proc;
+        members_len += 1;
+    }
+    if (fastify_avail) {
+        members_buf[members_len] = .fastify_proc;
+        members_len += 1;
+    }
+    const members = members_buf[0..members_len];
+
+    const workloads = [_]Workload{
+        .plaintext_keepalive,
+        .document_keepalive,
+        .plaintext_pipeline,
+        .document_pipeline,
+    };
+
+    for (workloads) |w| {
+        try out.print("=== workload: {s} ===\n", .{w.name()});
+        try out.flush();
+
+        var summaries: [6]SummaryMetric = undefined;
+
+        for (members, 0..) |m, m_idx| {
+            var m_runs: [max_runs]RunMetric = undefined;
+            for (0..runs) |r| {
+                m_runs[r] = try measureMember(
+                    gpa,
+                    io,
+                    m,
+                    chosen_backend,
+                    cores,
+                    port_cursor,
+                    connections,
+                    warmup_s,
+                    duration_s,
+                    w,
+                );
+                port_cursor += 1;
+                try out.print(
+                    "  {s:<16} run {d}/{d}   {d:>10.0} req/s   p50 {d:>6.2} ms   p99 {d:>6.2} ms   errors {d}\n",
+                    .{ m.label(), r + 1, runs, m_runs[r].rps, m_runs[r].p50_ms, m_runs[r].p99_ms, m_runs[r].errors },
+                );
+                try out.flush();
+            }
+            summaries[m_idx] = summarizeRuns(m_runs[0..runs]);
+            try out.print(
+                "  {s:<16} median    {d:>10.0} req/s   spread {d:>8.0}   p50 {d:>6.2} ms   p99 {d:>6.2} ms   errors {d}\n",
+                .{
+                    m.label(),
+                    summaries[m_idx].median_rps,
+                    summaries[m_idx].spread_rps,
+                    summaries[m_idx].median_p50_ms,
+                    summaries[m_idx].median_p99_ms,
+                    summaries[m_idx].total_errors,
+                },
+            );
+            try out.flush();
+        }
+
+        const bolt_sum = summaries[0];
+        var best_rival_rps: f64 = 0;
+        var best_rival_name: []const u8 = "none";
+        var best_rival_p99: f64 = std.math.floatMax(f64);
+        var best_p99_name: []const u8 = "none";
+
+        for (members[1..], 1..) |m, idx| {
+            if (summaries[idx].median_rps > best_rival_rps) {
+                best_rival_rps = summaries[idx].median_rps;
+                best_rival_name = m.label();
+            }
+            if (summaries[idx].median_p99_ms < best_rival_p99) {
+                best_rival_p99 = summaries[idx].median_p99_ms;
+                best_p99_name = m.label();
+            }
+        }
+
+        const margin = bolt_sum.median_rps - best_rival_rps;
+        if (margin > bolt_sum.spread_rps) {
+            try out.print(
+                "lead: {s} (+{d:.0} req/s over {s}, bolt spread {d:.0} req/s)\n",
+                .{ w.name(), margin, best_rival_name, bolt_sum.spread_rps },
+            );
+        } else {
+            try out.print(
+                "tie: {s} (margin {d:.0} req/s vs {s} <= bolt spread {d:.0} req/s)\n",
+                .{ w.name(), margin, best_rival_name, bolt_sum.spread_rps },
+            );
+        }
+
+        if (bolt_sum.median_p99_ms <= best_rival_p99) {
+            try out.print(
+                "p99: pass ({s} bolt {d:.2} ms <= best rival {s} {d:.2} ms)\n\n",
+                .{ w.name(), bolt_sum.median_p99_ms, best_p99_name, best_rival_p99 },
+            );
+        } else {
+            try out.print(
+                "p99: fail ({s} bolt {d:.2} ms > best rival {s} {d:.2} ms)\n\n",
+                .{ w.name(), bolt_sum.median_p99_ms, best_p99_name, best_rival_p99 },
+            );
+        }
+        try out.flush();
+    }
 }
 
-fn serverThreadMain(srv: *bolt.Server) void {
-    srv.run() catch {};
+fn summarizeRuns(metrics: []const RunMetric) SummaryMetric {
+    var rps_arr: [max_runs]f64 = undefined;
+    var p50_arr: [max_runs]f64 = undefined;
+    var p99_arr: [max_runs]f64 = undefined;
+    var min_rps: f64 = std.math.floatMax(f64);
+    var max_rps: f64 = 0;
+    var total_err: u64 = 0;
+
+    for (metrics, 0..) |m, idx| {
+        rps_arr[idx] = m.rps;
+        p50_arr[idx] = m.p50_ms;
+        p99_arr[idx] = m.p99_ms;
+        if (m.rps < min_rps) min_rps = m.rps;
+        if (m.rps > max_rps) max_rps = m.rps;
+        total_err += m.errors;
+    }
+
+    const n = metrics.len;
+    std.mem.sortUnstable(f64, rps_arr[0..n], {}, std.sort.asc(f64));
+    std.mem.sortUnstable(f64, p50_arr[0..n], {}, std.sort.asc(f64));
+    std.mem.sortUnstable(f64, p99_arr[0..n], {}, std.sort.asc(f64));
+
+    const mid = n / 2;
+    return .{
+        .median_rps = rps_arr[mid],
+        .spread_rps = if (n > 1) (max_rps - min_rps) else 0,
+        .median_p50_ms = p50_arr[mid],
+        .median_p99_ms = p99_arr[mid],
+        .total_errors = total_err,
+    };
 }
 
-fn measureInProcessBolt(
+fn detectCpuModel(arena: std.mem.Allocator, io: Io, fallback: []const u8) []const u8 {
+    if (builtin.os.tag == .macos) {
+        const res = std.process.run(arena, io, .{
+            .argv = &.{ "sysctl", "-n", "machdep.cpu.brand_string" },
+        }) catch return fallback;
+        if (res.term == .exited and res.term.exited == 0) {
+            const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
+            if (trimmed.len > 0) return trimmed;
+        }
+    } else if (builtin.os.tag == .linux) {
+        const res = std.process.run(arena, io, .{
+            .argv = &.{ "sh", "-c", "awk -F: '/model name|Hardware|Processor/ {gsub(/^[ \t]+/, \"\", $2); print $2; exit}' /proc/cpuinfo" },
+        }) catch return fallback;
+        if (res.term == .exited and res.term.exited == 0) {
+            const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
+            if (trimmed.len > 0) return trimmed;
+        }
+    }
+    return fallback;
+}
+
+fn ensureExternalTarget(gpa: std.mem.Allocator, io: Io, kind: MemberKind) bool {
+    switch (kind) {
+        .c_proc => {
+            const res = std.process.run(gpa, io, .{
+                .argv = &.{ "cc", "-O3", "-std=c11", "-pthread", "bench/c/server.c", "-o", "bench/c/bolt-bench-c" },
+            }) catch return false;
+            defer gpa.free(res.stdout);
+            defer gpa.free(res.stderr);
+            return res.term == .exited and res.term.exited == 0;
+        },
+        .cpp_proc => {
+            const res = std.process.run(gpa, io, .{
+                .argv = &.{ "c++", "-O3", "-std=c++20", "-pthread", "bench/cpp/server.cpp", "-o", "bench/cpp/bolt-bench-cpp" },
+            }) catch return false;
+            defer gpa.free(res.stdout);
+            defer gpa.free(res.stderr);
+            return res.term == .exited and res.term.exited == 0;
+        },
+        .rust_proc => {
+            const check = std.process.run(gpa, io, .{
+                .argv = &.{ "test", "-x", "bench/rust/target/release/bolt-bench-rust" },
+            }) catch return false;
+            defer gpa.free(check.stdout);
+            defer gpa.free(check.stderr);
+            if (check.term == .exited and check.term.exited == 0) return true;
+
+            const build = std.process.run(gpa, io, .{
+                .argv = &.{ "cargo", "build", "--release", "--quiet", "--manifest-path", "bench/rust/Cargo.toml", "--target-dir", "bench/rust/target" },
+            }) catch return false;
+            defer gpa.free(build.stdout);
+            defer gpa.free(build.stderr);
+            return build.term == .exited and build.term.exited == 0;
+        },
+        .fastify_proc => {
+            const check = std.process.run(gpa, io, .{
+                .argv = &.{ "node", "-e", "process.exit(0)" },
+            }) catch return false;
+            defer gpa.free(check.stdout);
+            defer gpa.free(check.stderr);
+            return check.term == .exited and check.term.exited == 0;
+        },
+        else => return true,
+    }
+}
+
+fn measureMember(
     gpa: std.mem.Allocator,
     io: Io,
+    kind: MemberKind,
     backend: bolt.Backend,
+    workers: usize,
     port: u16,
     connections: usize,
     warmup_s: u32,
     duration_s: u32,
     workload: Workload,
 ) !RunMetric {
-    var srv = bolt.Server.init("127.0.0.1", port, &bolt.benchmarkHandler, .{ .workers = 1 });
-    srv.backend = backend;
+    return switch (kind) {
+        .std_http_inproc => measureInProcessStdHttp(gpa, io, workers, port, connections, warmup_s, duration_s, workload),
+        .bolt_proc, .c_proc, .cpp_proc, .rust_proc, .fastify_proc => measureExternalProc(gpa, io, kind, backend, port, connections, warmup_s, duration_s, workload),
+    };
+}
 
-    const th = try std.Thread.spawn(.{}, serverThreadMain, .{&srv});
-    Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+const StdHttpServerCtx = struct {
+    addr: posix.sockaddr.in,
+    port: u16,
+    io: Io,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+};
 
+const StdHttpConn = struct {
+    fd: posix.fd_t = -1,
+    rlen: usize = 0,
+    rbuf: [16384]u8 = undefined,
+    wbuf: [16384]u8 = undefined,
+};
+
+fn stdHttpStepConn(c: *StdHttpConn) bool {
+    var consumed: usize = 0;
+    var writer = Io.Writer.fixed(&c.wbuf);
+
+    while (consumed < c.rlen) {
+        const unread = c.rbuf[consumed..c.rlen];
+        const hdr_end = bolt.parse.findHeaderEnd(unread) orelse break;
+        const msg_len = hdr_end + 4;
+
+        var reader = Io.Reader.fixed(unread[0..msg_len]);
+        var http_srv = std.http.Server.init(&reader, &writer);
+        var req = http_srv.receiveHead() catch return false;
+        const keep_alive = req.head.keep_alive;
+
+        if (std.mem.eql(u8, req.head.target, "/plaintext")) {
+            req.respondUnflushed(bolt.plaintext_body, .{
+                .keep_alive = keep_alive,
+                .extra_headers = &.{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }},
+            }) catch return false;
+        } else if (std.mem.eql(u8, req.head.target, "/document")) {
+            var doc_buf: [64]u8 = undefined;
+            const body = bolt.documentBody(&doc_buf);
+            req.respondUnflushed(body, .{
+                .keep_alive = keep_alive,
+                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+            }) catch return false;
+        } else {
+            req.respondUnflushed("not found\n", .{
+                .status = .not_found,
+                .keep_alive = keep_alive,
+            }) catch return false;
+        }
+        consumed += msg_len;
+        if (!keep_alive) {
+            c.rlen = 0;
+            const out_bytes = writer.buffered();
+            var woff: usize = 0;
+            while (woff < out_bytes.len) {
+                const rc = posix.system.write(c.fd, out_bytes[woff..].ptr, out_bytes.len - woff);
+                if (posix.errno(rc) != .SUCCESS) break;
+                woff += @intCast(rc);
+            }
+            return false;
+        }
+    }
+
+    if (consumed > 0) {
+        const remain = c.rlen - consumed;
+        if (remain > 0) {
+            std.mem.copyForwards(u8, c.rbuf[0..remain], c.rbuf[consumed..c.rlen]);
+        }
+        c.rlen = remain;
+    }
+
+    const out_bytes = writer.buffered();
+    var woff: usize = 0;
+    while (woff < out_bytes.len) {
+        const rc = posix.system.write(c.fd, out_bytes[woff..].ptr, out_bytes.len - woff);
+        switch (posix.errno(rc)) {
+            .SUCCESS => woff += @intCast(rc),
+            .INTR => continue,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+fn stdHttpAcceptWorker(ctx: *StdHttpServerCtx) void {
+    const lfd = bolt.server.bindListener(ctx.addr) orelse return;
+    defer _ = posix.system.close(lfd);
+
+    const max_c = 512;
+    const gpa = std.heap.page_allocator;
+    const conns = gpa.alloc(StdHttpConn, max_c) catch return;
+    defer gpa.free(conns);
+    var pfds: [max_c + 1]posix.pollfd = undefined;
+    pfds[0] = .{ .fd = lfd, .events = posix.POLL.IN, .revents = 0 };
+    var count: usize = 0;
+    defer {
+        for (0..count) |idx| {
+            if (conns[idx].fd >= 0) _ = posix.system.close(conns[idx].fd);
+        }
+    }
+
+    while (!ctx.stop_flag.load(.acquire)) {
+        for (0..count) |idx| {
+            pfds[idx + 1] = .{ .fd = conns[idx].fd, .events = posix.POLL.IN, .revents = 0 };
+        }
+        pfds[0].revents = 0;
+
+        _ = posix.poll(pfds[0 .. count + 1], 20) catch continue;
+
+        if ((pfds[0].revents & posix.POLL.IN) != 0) {
+            while (count < max_c) {
+                const rc = posix.system.accept(lfd, null, null);
+                if (posix.errno(rc) != .SUCCESS) break;
+                const cfd: posix.fd_t = @intCast(rc);
+                const one: c_int = 1;
+                posix.setsockopt(cfd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+                if (@hasDecl(posix.SO, "NOSIGPIPE")) {
+                    posix.setsockopt(cfd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
+                }
+                const fl = posix.system.fcntl(cfd, posix.F.GETFL, @as(usize, 0));
+                const nonblock_bit: usize = 1 << @bitOffsetOf(posix.O, "NONBLOCK");
+                _ = posix.system.fcntl(cfd, posix.F.SETFL, @as(usize, @intCast(fl)) | nonblock_bit);
+
+                conns[count] = .{ .fd = cfd };
+                pfds[count + 1] = .{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 };
+                count += 1;
+            }
+        }
+
+        var idx: usize = 0;
+        while (idx < count) {
+            const rev = pfds[idx + 1].revents;
+            const c = &conns[idx];
+            var dead = (rev & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0;
+
+            if (!dead and (rev & posix.POLL.IN) != 0) {
+                while (c.rlen < c.rbuf.len) {
+                    const rc = posix.system.read(c.fd, c.rbuf[c.rlen..].ptr, c.rbuf.len - c.rlen);
+                    switch (posix.errno(rc)) {
+                        .SUCCESS => {
+                            const n: usize = @intCast(rc);
+                            if (n == 0) {
+                                dead = true;
+                                break;
+                            }
+                            c.rlen += n;
+                        },
+                        .INTR => continue,
+                        .AGAIN => break,
+                        else => {
+                            dead = true;
+                            break;
+                        },
+                    }
+                }
+                if (!dead and !stdHttpStepConn(c)) dead = true;
+            }
+
+            if (dead) {
+                _ = posix.system.close(c.fd);
+                const last = count - 1;
+                if (idx != last) {
+                    conns[idx] = conns[last];
+                    pfds[idx + 1] = pfds[last + 1];
+                }
+                count -= 1;
+                continue;
+            }
+            idx += 1;
+        }
+    }
+}
+
+fn measureInProcessStdHttp(
+    gpa: std.mem.Allocator,
+    io: Io,
+    workers: usize,
+    port: u16,
+    connections: usize,
+    warmup_s: u32,
+    duration_s: u32,
+    workload: Workload,
+) !RunMetric {
     const ip4 = try Io.net.Ip4Address.parse("127.0.0.1", port);
     const addr: posix.sockaddr.in = .{
         .port = std.mem.nativeToBig(u16, ip4.port),
         .addr = @bitCast(ip4.bytes),
     };
 
-    const metric = try runLoad(
+    var ctx: StdHttpServerCtx = .{
+        .addr = addr,
+        .port = port,
+        .io = io,
+    };
+
+    const threads = try gpa.alloc(std.Thread, workers);
+    defer gpa.free(threads);
+    for (threads) |*th| {
+        th.* = try std.Thread.spawn(.{}, stdHttpAcceptWorker, .{&ctx});
+    }
+    Io.sleep(io, .fromMilliseconds(80), .awake) catch {};
+
+    const metric = try loadgen.runLoad(
         gpa,
         io,
         addr,
@@ -174,204 +621,76 @@ fn measureInProcessBolt(
         workload,
     );
 
-    srv.stop();
-    // Wake the listener so `stop_flag` is observed immediately
-    const wake_rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
-    if (posix.errno(wake_rc) == .SUCCESS) {
-        const wfd: posix.fd_t = @intCast(wake_rc);
-        _ = posix.system.connect(wfd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in));
-        _ = posix.system.close(wfd);
-    }
-    th.join();
+    ctx.stop_flag.store(true, .release);
+    for (threads) |th| th.join();
     return metric;
 }
 
-fn runLoad(
+fn measureExternalProc(
     gpa: std.mem.Allocator,
     io: Io,
-    addr: posix.sockaddr.in,
+    kind: MemberKind,
+    backend: bolt.Backend,
+    port: u16,
     connections: usize,
-    warmup_ns: i96,
-    duration_ns: i96,
-    duration_s: f64,
+    warmup_s: u32,
+    duration_s: u32,
     workload: Workload,
 ) !RunMetric {
-    const results = try gpa.alloc(WorkerResult, connections);
-    defer {
-        for (results) |*r| r.samples.deinit(gpa);
-        gpa.free(results);
-    }
-    for (results) |*r| r.* = .{};
+    var port_buf: [16]u8 = undefined;
+    const port_str = try std.fmt.bufPrint(&port_buf, "{d}", .{port});
 
-    const start = Io.Clock.awake.now(io);
-    const measure_from = start.addDuration(.{ .nanoseconds = warmup_ns });
-    const stop_at = measure_from.addDuration(.{ .nanoseconds = duration_ns });
-
-    const threads = try gpa.alloc(std.Thread, connections);
-    defer gpa.free(threads);
-
-    var spawned: usize = 0;
-    for (results, 0..) |*slot, idx| {
-        threads[idx] = try std.Thread.spawn(.{}, runConnection, .{
-            gpa,
-            io,
-            addr,
-            workload,
-            measure_from,
-            stop_at,
-            slot,
-        });
-        spawned += 1;
-    }
-    for (threads[0..spawned]) |th| th.join();
-
-    var completed: u64 = 0;
-    var failed: u64 = 0;
-    var sample_count: usize = 0;
-    for (results) |r| {
-        completed += r.completed;
-        failed += r.failed;
-        sample_count += r.samples.items.len;
-    }
-
-    const all_samples = try gpa.alloc(u64, sample_count);
-    defer gpa.free(all_samples);
-    var cursor: usize = 0;
-    for (results) |r| {
-        @memcpy(all_samples[cursor..][0..r.samples.items.len], r.samples.items);
-        cursor += r.samples.items.len;
-    }
-    std.mem.sortUnstable(u64, all_samples, {}, std.sort.asc(u64));
-
-    return .{
-        .rps = @as(f64, @floatFromInt(completed)) / duration_s,
-        .p50_ms = percentileMs(all_samples, 50),
-        .p99_ms = percentileMs(all_samples, 99),
-        .errors = failed,
+    const argv: []const []const u8 = switch (kind) {
+        .bolt_proc => &.{ "./zig-out/bin/bolt", "--port", port_str, "--backend", @tagName(backend) },
+        .c_proc => &.{ "./bench/c/bolt-bench-c", "--port", port_str },
+        .cpp_proc => &.{ "./bench/cpp/bolt-bench-cpp", "--port", port_str },
+        .rust_proc => &.{ "./bench/rust/target/release/bolt-bench-rust", "--port", port_str },
+        .fastify_proc => &.{ "node", "bench/fastify/server.mjs", "--port", port_str },
+        else => unreachable,
     };
-}
 
-fn percentileMs(sorted_ns: []const u64, pct: usize) f64 {
-    if (sorted_ns.len == 0) return 0;
-    const idx = @min(sorted_ns.len - 1, (sorted_ns.len * pct) / 100);
-    return @as(f64, @floatFromInt(sorted_ns[idx])) / @as(f64, std.time.ns_per_ms);
-}
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
 
-fn runConnection(
-    gpa: std.mem.Allocator,
-    io: Io,
-    addr: posix.sockaddr.in,
-    workload: Workload,
-    measure_from: Io.Timestamp,
-    stop_at: Io.Timestamp,
-    result: *WorkerResult,
-) void {
-    const depth = workload.pipelineDepth();
-    const single_req = workload.requestBytes();
-    const expected = workload.expectedBody();
+    const ip4 = try Io.net.Ip4Address.parse("127.0.0.1", port);
+    const addr: posix.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, ip4.port),
+        .addr = @bitCast(ip4.bytes),
+    };
 
-    var batch_buf: [512]u8 = undefined;
-    var batch_len: usize = 0;
-    for (0..depth) |_| {
-        @memcpy(batch_buf[batch_len..][0..single_req.len], single_req);
-        batch_len += single_req.len;
-    }
-    const batch = batch_buf[0..batch_len];
-
-    const rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
-    if (posix.errno(rc) != .SUCCESS) {
-        result.failed += 1;
-        return;
-    }
-    const fd: posix.fd_t = @intCast(rc);
-    defer _ = posix.system.close(fd);
-
-    const one: c_int = 1;
-    posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
-    if (@hasDecl(posix.SO, "NOSIGPIPE")) {
-        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
-    }
-
-    if (posix.errno(posix.system.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in))) != .SUCCESS) {
-        result.failed += 1;
-        return;
-    }
-
-    var rbuf: [8192]u8 = undefined;
-    var rcursor: usize = 0;
-    var rlen: usize = 0;
-
-    while (true) {
-        const t0 = Io.Clock.awake.now(io);
-        if (t0.nanoseconds >= stop_at.nanoseconds) break;
-
-        var woff: usize = 0;
-        while (woff < batch.len) {
-            const wrc = posix.system.write(fd, batch[woff..].ptr, batch.len - woff);
-            switch (posix.errno(wrc)) {
-                .SUCCESS => woff += @intCast(wrc),
-                .INTR => continue,
-                else => {
-                    result.failed += 1;
-                    return;
-                },
+    // Wait until listening socket accepts a connection
+    var ready = false;
+    for (0..60) |_| {
+        const s_rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (posix.errno(s_rc) == .SUCCESS) {
+            const sfd: posix.fd_t = @intCast(s_rc);
+            if (posix.errno(posix.system.connect(sfd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in))) == .SUCCESS) {
+                _ = posix.system.close(sfd);
+                ready = true;
+                break;
             }
+            _ = posix.system.close(sfd);
         }
-
-        var done: usize = 0;
-        while (done < depth) {
-            if (consumeOneResponse(rbuf[rcursor..rlen], expected)) |consumed| {
-                rcursor += consumed;
-                if (rcursor == rlen) {
-                    rcursor = 0;
-                    rlen = 0;
-                }
-                done += 1;
-                continue;
-            }
-            if (rcursor > 0) {
-                const remain = rlen - rcursor;
-                if (remain > 0) {
-                    std.mem.copyForwards(u8, rbuf[0..remain], rbuf[rcursor..rlen]);
-                }
-                rlen = remain;
-                rcursor = 0;
-            }
-            const rrc = posix.system.read(fd, rbuf[rlen..].ptr, rbuf.len - rlen);
-            switch (posix.errno(rrc)) {
-                .SUCCESS => {
-                    const got: usize = @intCast(rrc);
-                    if (got == 0) {
-                        result.failed += 1;
-                        return;
-                    }
-                    rlen += got;
-                },
-                .INTR => continue,
-                else => {
-                    result.failed += 1;
-                    return;
-                },
-            }
-        }
-
-        const t1 = Io.Clock.awake.now(io);
-        if (t0.nanoseconds >= measure_from.nanoseconds and t1.nanoseconds <= stop_at.nanoseconds) {
-            result.completed += depth;
-            if (result.samples.items.len < max_samples_per_conn) {
-                const elapsed: u64 = @intCast(@max(0, t1.nanoseconds - t0.nanoseconds));
-                result.samples.append(gpa, elapsed) catch {};
-            }
-        }
+        Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
     }
+    if (!ready) {
+        return .{ .rps = 0, .p50_ms = 0, .p99_ms = 0, .errors = connections };
+    }
+
+    return try loadgen.runLoad(
+        gpa,
+        io,
+        addr,
+        connections,
+        @as(i96, warmup_s) * std.time.ns_per_s,
+        @as(i96, duration_s) * std.time.ns_per_s,
+        @floatFromInt(duration_s),
+        workload,
+    );
 }
 
-fn consumeOneResponse(buf: []const u8, expected_body: []const u8) ?usize {
-    const hdr_end = bolt.parse.findHeaderEnd(buf) orelse return null;
-    const body_start = hdr_end + 4;
-    if (buf.len < body_start + expected_body.len) return null;
-    if (!std.mem.startsWith(u8, buf, "HTTP/1.1 200")) return null;
-    const body = buf[body_start .. body_start + expected_body.len];
-    if (!std.mem.eql(u8, body, expected_body)) return null;
-    return body_start + expected_body.len;
-}

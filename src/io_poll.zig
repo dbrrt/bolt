@@ -1,0 +1,232 @@
+const std = @import("std");
+const posix = std.posix;
+
+const conn_mod = @import("conn.zig");
+const server = @import("server.zig");
+
+pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
+    const gpa = std.heap.page_allocator;
+    var cap: usize = server.max_conns;
+    var metas = gpa.alloc(server.ConnMeta, cap) catch return;
+    var stream_owner: ?usize = null;
+    defer {
+        for (metas, 0..) |*c, idx| {
+            server.cleanupConnStream(gpa, idx, c, &stream_owner);
+            if (c.fd >= 0) _ = posix.system.close(c.fd);
+        }
+        gpa.free(metas);
+    }
+    for (metas) |*m| m.* = .{};
+
+    var bufs = gpa.alloc(server.ConnBufs, cap) catch return;
+    defer gpa.free(bufs);
+
+    var exts = gpa.alloc(server.ExtBody, cap) catch return;
+    defer gpa.free(exts);
+    for (exts) |*e| e.* = .{};
+
+    var pfds = gpa.alloc(posix.pollfd, cap + 2) catch return;
+    defer gpa.free(pfds);
+
+    const body_buf = gpa.alloc(u8, srv.limits.max_body_len) catch return;
+    defer gpa.free(body_buf);
+
+    const stream_cap = srv.limits.max_head_len + srv.limits.max_body_len + 64;
+    const stream_buf = gpa.alloc(u8, stream_cap) catch return;
+    defer gpa.free(stream_buf);
+
+    const inbox_rfd = srv.inbox_rfds[worker_id];
+    pfds[0] = .{ .fd = if (worker_id == 0) srv.bound_lfd else -1, .events = posix.POLL.IN, .revents = 0 };
+    pfds[1] = .{ .fd = inbox_rfd, .events = posix.POLL.IN, .revents = 0 };
+
+    var count: usize = 0;
+    var incomplete_count: usize = 0;
+    var rr_next: usize = 0;
+    const use_fast = (srv.handler == &conn_mod.benchmarkHandler);
+    const timeout_ms: i64 = @intCast(srv.limits.idle_timeout_ms);
+
+    while (!srv.stop_flag.load(.acquire)) {
+        for (0..count) |i| {
+            var ev: i16 = posix.POLL.IN;
+            if (metas[i].hasPendingWrite()) ev |= posix.POLL.OUT;
+            pfds[i + 2] = .{ .fd = metas[i].fd, .events = ev, .revents = 0 };
+        }
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+
+        const poll_timeout: i32 = if (incomplete_count > 0) @intCast(@min(@as(i64, 1000), @max(@as(i64, 1), timeout_ms))) else -1;
+        _ = posix.poll(pfds[0 .. count + 2], poll_timeout) catch continue;
+
+        if (pfds[1].revents != 0) {
+            if ((pfds[1].revents & posix.POLL.HUP) != 0 and srv.stop_flag.load(.acquire)) return;
+            var fd_bytes: [4]u8 = undefined;
+            while (true) {
+                const rc = posix.system.read(inbox_rfd, &fd_bytes, 4);
+                if (posix.errno(rc) != .SUCCESS) break;
+                if (rc == 0) {
+                    if (srv.stop_flag.load(.acquire)) return;
+                    break;
+                }
+                if (rc != 4) break;
+                const cfd: posix.fd_t = @bitCast(fd_bytes);
+                if (count == cap) {
+                    if (!growPollSlab(gpa, &cap, &metas, &bufs, &exts, &pfds)) {
+                        _ = posix.system.close(cfd);
+                        continue;
+                    }
+                }
+                metas[count] = .{ .fd = cfd };
+                pfds[count + 2] = .{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 };
+                count += 1;
+            }
+        }
+
+        if (worker_id == 0 and (pfds[0].revents & posix.POLL.IN) != 0) {
+            while (true) {
+                const rc = posix.system.accept(srv.bound_lfd, null, null);
+                if (posix.errno(rc) != .SUCCESS) break;
+                const cfd: posix.fd_t = @intCast(rc);
+                if (!server.configureAcceptedSocket(cfd)) {
+                    _ = posix.system.close(cfd);
+                    continue;
+                }
+                const target = rr_next % srv.worker_count;
+                rr_next +%= 1;
+
+                if (target != worker_id and server.dispatchToWorker(srv, target, cfd)) {
+                    continue;
+                }
+
+                if (count == cap) {
+                    if (!growPollSlab(gpa, &cap, &metas, &bufs, &exts, &pfds)) {
+                        _ = posix.system.close(cfd);
+                        continue;
+                    }
+                }
+                metas[count] = .{ .fd = cfd };
+                pfds[count + 2] = .{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 };
+                count += 1;
+            }
+        }
+
+        const check_now = if (incomplete_count > 0) server.monotonicMs() else 0;
+        var i: usize = 0;
+        while (i < count) {
+            const rev = pfds[i + 2].revents;
+            const c = &metas[i];
+            const b = &bufs[i];
+            const ext = &exts[i];
+            var dead = (rev & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0;
+
+            if (!dead and (rev & posix.POLL.IN) != 0) {
+                const was_incomplete = (c.incomplete_since_ms != 0);
+                if (!server.readAndProcessConn(
+                    gpa,
+                    i,
+                    c,
+                    b,
+                    ext,
+                    body_buf,
+                    stream_buf,
+                    &stream_owner,
+                    srv.limits,
+                    srv.handler,
+                    use_fast,
+                )) {
+                    dead = true;
+                }
+
+                if (c.rlen > 0 and !c.close_after and !dead) {
+                    c.incomplete_since_ms = server.monotonicMs();
+                    if (!was_incomplete) incomplete_count += 1;
+                } else if (was_incomplete) {
+                    c.incomplete_since_ms = 0;
+                    incomplete_count -= 1;
+                }
+            } else if (!dead and c.incomplete_since_ms != 0 and (check_now - c.incomplete_since_ms) >= timeout_ms) {
+                dead = true;
+            }
+
+            if (c.hasPendingWrite()) {
+                if (!server.flushWrites(c, &b.wbuf, ext)) dead = true;
+            }
+
+            if (c.close_after and !c.hasPendingWrite()) dead = true;
+
+            if (dead) {
+                if (c.incomplete_since_ms != 0) {
+                    c.incomplete_since_ms = 0;
+                    incomplete_count -= 1;
+                }
+                server.cleanupConnStream(gpa, i, c, &stream_owner);
+                _ = posix.system.close(c.fd);
+                c.fd = -1;
+                const last = count - 1;
+                if (i != last) {
+                    if (stream_owner != null and stream_owner.? == last) {
+                        stream_owner = i;
+                    }
+                    metas[i] = metas[last];
+                    metas[last] = .{};
+                    bufs[i] = bufs[last];
+                    exts[i] = exts[last];
+                    exts[last] = .{};
+                    pfds[i + 2] = pfds[last + 2];
+                }
+                count -= 1;
+                continue;
+            }
+            i += 1;
+        }
+    }
+}
+
+fn growPollSlab(
+    gpa: std.mem.Allocator,
+    cap: *usize,
+    metas: *[]server.ConnMeta,
+    bufs: *[]server.ConnBufs,
+    exts: *[]server.ExtBody,
+    pfds: *[]posix.pollfd,
+) bool {
+    if (cap.* >= server.max_dynamic_conns) return false;
+    const new_cap = @min(server.max_dynamic_conns, cap.* * 2);
+
+    const new_metas = gpa.alloc(server.ConnMeta, new_cap) catch return false;
+    @memcpy(new_metas[0..cap.*], metas.*);
+    for (new_metas[cap.*..new_cap]) |*m| m.* = .{};
+
+    const new_bufs = gpa.alloc(server.ConnBufs, new_cap) catch {
+        gpa.free(new_metas);
+        return false;
+    };
+    @memcpy(new_bufs[0..cap.*], bufs.*);
+
+    const new_exts = gpa.alloc(server.ExtBody, new_cap) catch {
+        gpa.free(new_bufs);
+        gpa.free(new_metas);
+        return false;
+    };
+    @memcpy(new_exts[0..cap.*], exts.*);
+    for (new_exts[cap.*..new_cap]) |*e| e.* = .{};
+
+    const new_pfds = gpa.alloc(posix.pollfd, new_cap + 2) catch {
+        gpa.free(new_exts);
+        gpa.free(new_bufs);
+        gpa.free(new_metas);
+        return false;
+    };
+    @memcpy(new_pfds[0 .. cap.* + 2], pfds.*);
+
+    gpa.free(pfds.*);
+    gpa.free(exts.*);
+    gpa.free(bufs.*);
+    gpa.free(metas.*);
+
+    metas.* = new_metas;
+    bufs.* = new_bufs;
+    exts.* = new_exts;
+    pfds.* = new_pfds;
+    cap.* = new_cap;
+    return true;
+}

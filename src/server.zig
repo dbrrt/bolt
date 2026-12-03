@@ -3,10 +3,18 @@ const std = @import("std");
 const posix = std.posix;
 
 const conn_mod = @import("conn.zig");
+const io_poll = @import("io_poll.zig");
+const io_macos = @import("io_macos.zig");
+const io_linux = @import("io_linux.zig");
 
 pub const max_conns = 512;
+pub const max_dynamic_conns = 16384;
+pub const max_workers = 128;
 pub const read_cap = 16384;
 pub const write_cap = 16384;
+
+pub const listen_tag: usize = std.math.maxInt(usize) - 1;
+pub const inbox_tag: usize = std.math.maxInt(usize) - 2;
 
 pub const Backend = enum {
     auto,
@@ -15,22 +23,148 @@ pub const Backend = enum {
     io_uring,
 };
 
-/// Compact connection metadata separated from the 16 KiB I/O buffers so hot
-/// event loops stay in L1D cache.
-const ConnMeta = struct {
+/// Compact connection metadata (exactly 64 bytes = 1 cache line) separated from
+/// the 32 KiB I/O buffers so hot event loops stay in L1D cache.
+pub const ConnMeta = struct {
     fd: posix.fd_t = -1,
+    close_after: bool = false,
+    write_armed: bool = false,
+    sent_continue: bool = false,
+    using_worker_stream: bool = false,
     rlen: usize = 0,
     woff: usize = 0,
     wlen: usize = 0,
     incomplete_since_ms: i64 = 0,
-    close_after: bool = false,
-    write_armed: bool = false,
-    sent_continue: bool = false,
+    extra_stream_buf: ?[]u8 = null,
+    has_ext_body: bool = false,
+
+    pub inline fn hasPendingWrite(self: *const ConnMeta) bool {
+        return self.woff < self.wlen or self.has_ext_body;
+    }
 };
 
-const ConnBufs = struct {
+/// Exactly 32,768 bytes (2^15) so `bufs[slot]` compiles to `slot << 15` and stays
+/// page-aligned without faulting untouched slots.
+pub const ConnBufs = struct {
     rbuf: [read_cap]u8 = undefined,
     wbuf: [write_cap]u8 = undefined,
+};
+
+pub const ExtBody = struct {
+    slice: []const u8 = "",
+    off: usize = 0,
+};
+
+/// Growable per-worker connection slab. Preallocates `max_conns` (512) slots
+/// at worker startup; never allocates on warm connections, and doubles capacity
+/// up to `max_dynamic_conns` only when concurrent connections on a worker exceed
+/// current slab capacity.
+pub const ConnSlab = struct {
+    gpa: std.mem.Allocator,
+    metas: []ConnMeta,
+    bufs: []ConnBufs,
+    exts: []ExtBody,
+    free_slots: []usize,
+    free_len: usize,
+
+    pub fn init(gpa: std.mem.Allocator, initial_cap: usize) !ConnSlab {
+        const metas = try gpa.alloc(ConnMeta, initial_cap);
+        errdefer gpa.free(metas);
+        for (metas) |*m| m.* = .{};
+
+        const bufs = try gpa.alloc(ConnBufs, initial_cap);
+        errdefer gpa.free(bufs);
+
+        const exts = try gpa.alloc(ExtBody, initial_cap);
+        errdefer gpa.free(exts);
+        for (exts) |*e| e.* = .{};
+
+        const free_slots = try gpa.alloc(usize, initial_cap);
+        for (0..initial_cap) |idx| {
+            free_slots[idx] = initial_cap - 1 - idx;
+        }
+
+        return .{
+            .gpa = gpa,
+            .metas = metas,
+            .bufs = bufs,
+            .exts = exts,
+            .free_slots = free_slots,
+            .free_len = initial_cap,
+        };
+    }
+
+    pub fn deinit(self: *ConnSlab) void {
+        for (self.metas) |c| {
+            if (c.extra_stream_buf) |eb| self.gpa.free(eb);
+            if (c.fd >= 0) _ = posix.system.close(c.fd);
+        }
+        self.gpa.free(self.free_slots);
+        self.gpa.free(self.exts);
+        self.gpa.free(self.bufs);
+        self.gpa.free(self.metas);
+    }
+
+    pub fn acquire(self: *ConnSlab) ?usize {
+        if (self.free_len == 0) {
+            if (!self.grow()) return null;
+        }
+        self.free_len -= 1;
+        return self.free_slots[self.free_len];
+    }
+
+    pub fn release(self: *ConnSlab, slot: usize) void {
+        self.free_slots[self.free_len] = slot;
+        self.free_len += 1;
+    }
+
+    fn grow(self: *ConnSlab) bool {
+        const old_cap = self.metas.len;
+        if (old_cap >= max_dynamic_conns) return false;
+        const new_cap = @min(max_dynamic_conns, old_cap * 2);
+
+        const new_metas = self.gpa.alloc(ConnMeta, new_cap) catch return false;
+        @memcpy(new_metas[0..old_cap], self.metas);
+        for (new_metas[old_cap..new_cap]) |*m| m.* = .{};
+
+        const new_bufs = self.gpa.alloc(ConnBufs, new_cap) catch {
+            self.gpa.free(new_metas);
+            return false;
+        };
+        @memcpy(new_bufs[0..old_cap], self.bufs);
+
+        const new_exts = self.gpa.alloc(ExtBody, new_cap) catch {
+            self.gpa.free(new_bufs);
+            self.gpa.free(new_metas);
+            return false;
+        };
+        @memcpy(new_exts[0..old_cap], self.exts);
+        for (new_exts[old_cap..new_cap]) |*e| e.* = .{};
+
+        const new_free = self.gpa.alloc(usize, new_cap) catch {
+            self.gpa.free(new_exts);
+            self.gpa.free(new_bufs);
+            self.gpa.free(new_metas);
+            return false;
+        };
+        @memcpy(new_free[0..self.free_len], self.free_slots[0..self.free_len]);
+        const added = new_cap - old_cap;
+        for (0..added) |idx| {
+            new_free[self.free_len + idx] = new_cap - 1 - idx;
+        }
+
+        self.gpa.free(self.free_slots);
+        self.gpa.free(self.exts);
+        self.gpa.free(self.bufs);
+        self.gpa.free(self.metas);
+
+        self.metas = new_metas;
+        self.bufs = new_bufs;
+        self.exts = new_exts;
+        self.free_slots = new_free;
+        self.free_len += added;
+        return true;
+    }
 };
 
 pub const Server = struct {
@@ -40,6 +174,11 @@ pub const Server = struct {
     limits: conn_mod.Limits = .{},
     backend: Backend = .auto,
     stop_flag: std.atomic.Value(bool) = .init(false),
+    bound_lfd: posix.fd_t = -1,
+    bound_addr: posix.sockaddr.in = undefined,
+    worker_count: usize = 0,
+    inbox_rfds: [max_workers]posix.fd_t = [_]posix.fd_t{-1} ** max_workers,
+    inbox_wfds: [max_workers]std.atomic.Value(posix.fd_t) = [_]std.atomic.Value(posix.fd_t){.init(-1)} ** max_workers,
 
     pub fn init(
         address_text: []const u8,
@@ -55,11 +194,10 @@ pub const Server = struct {
         };
     }
 
-    pub fn stop(self: *Server) void {
-        self.stop_flag.store(true, .release);
-    }
-
-    pub fn run(self: *Server) !void {
+    /// Binds the primary listener socket synchronously. Returns `error.BadAddress`
+    /// or `error.AddressInUse` if the address/port cannot be bound.
+    pub fn listen(self: *Server) !void {
+        if (self.bound_lfd >= 0) return;
         ignoreSigpipe();
 
         const ip4 = std.Io.net.Ip4Address.parse(self.address_text, self.port) catch return error.BadAddress;
@@ -67,21 +205,65 @@ pub const Server = struct {
             .port = std.mem.nativeToBig(u16, ip4.port),
             .addr = @bitCast(ip4.bytes),
         };
+        const lfd = bindListener(addr) orelse return error.AddressInUse;
+        self.bound_lfd = lfd;
+        self.bound_addr = addr;
+    }
 
-        const workers = self.limits.workers orelse @max(1, std.Thread.getCpuCount() catch 4);
+    pub fn stop(self: *Server) void {
+        self.stop_flag.store(true, .release);
+        for (&self.inbox_wfds) |*wfd_slot| {
+            const wfd = wfd_slot.swap(-1, .acq_rel);
+            if (wfd >= 0) _ = posix.system.close(wfd);
+        }
+    }
+
+    pub fn run(self: *Server) !void {
+        try self.listen();
+        defer {
+            if (self.bound_lfd >= 0) {
+                _ = posix.system.close(self.bound_lfd);
+                self.bound_lfd = -1;
+            }
+        }
+
+        const raw_workers = self.limits.workers orelse @max(1, std.Thread.getCpuCount() catch 4);
+        const workers = @min(max_workers, @max(1, raw_workers));
+        self.worker_count = workers;
+
+        for (0..workers) |w| {
+            var pipe_fds: [2]posix.fd_t = .{ -1, -1 };
+            if (posix.errno(posix.system.pipe(&pipe_fds)) == .SUCCESS) {
+                _ = setNonblock(pipe_fds[0]);
+                _ = setNonblock(pipe_fds[1]);
+                self.inbox_rfds[w] = pipe_fds[0];
+                self.inbox_wfds[w].store(pipe_fds[1], .release);
+            }
+        }
+        defer {
+            for (0..workers) |w| {
+                if (self.inbox_rfds[w] >= 0) {
+                    _ = posix.system.close(self.inbox_rfds[w]);
+                    self.inbox_rfds[w] = -1;
+                }
+                const wfd = self.inbox_wfds[w].swap(-1, .acq_rel);
+                if (wfd >= 0) _ = posix.system.close(wfd);
+            }
+        }
+
         const gpa = std.heap.page_allocator;
         const threads = try gpa.alloc(std.Thread, workers - 1);
         defer gpa.free(threads);
 
-        for (threads) |*th| {
-            th.* = try std.Thread.spawn(.{}, workerEntry, .{ self, addr });
+        for (threads, 1..) |*th, worker_id| {
+            th.* = try std.Thread.spawn(.{}, workerEntry, .{ self, worker_id });
         }
-        workerEntry(self, addr);
+        workerEntry(self, 0);
         for (threads) |th| th.join();
     }
 };
 
-fn monotonicMs() i64 {
+pub fn monotonicMs() i64 {
     var ts: posix.timespec = undefined;
     switch (posix.errno(posix.system.clock_gettime(.MONOTONIC, &ts))) {
         .SUCCESS => return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000),
@@ -89,7 +271,7 @@ fn monotonicMs() i64 {
     }
 }
 
-fn workerEntry(srv: *Server, addr: posix.sockaddr.in) void {
+fn workerEntry(srv: *Server, worker_id: usize) void {
     const chosen: Backend = switch (srv.backend) {
         .auto => switch (builtin.os.tag) {
             .macos => .kqueue,
@@ -100,9 +282,9 @@ fn workerEntry(srv: *Server, addr: posix.sockaddr.in) void {
     };
 
     switch (chosen) {
-        .kqueue => if (builtin.os.tag == .macos) runKqueueWorker(srv, addr) else runPollWorker(srv, addr),
-        .io_uring => if (builtin.os.tag == .linux) runIoUringWorker(srv, addr) else runPollWorker(srv, addr),
-        .poll, .auto => runPollWorker(srv, addr),
+        .kqueue => if (builtin.os.tag == .macos) io_macos.runKqueueWorker(srv, worker_id) else io_poll.runPollWorker(srv, worker_id),
+        .io_uring => if (builtin.os.tag == .linux) io_linux.runIoUringWorker(srv, worker_id) else io_poll.runPollWorker(srv, worker_id),
+        .poll, .auto => io_poll.runPollWorker(srv, worker_id),
     }
 }
 
@@ -117,7 +299,7 @@ fn ignoreSigpipe() void {
     }
 }
 
-fn setNonblock(fd: posix.fd_t) bool {
+pub fn setNonblock(fd: posix.fd_t) bool {
     const fl = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
     if (posix.errno(fl) != .SUCCESS) return false;
     const nonblock_bit: usize = 1 << @bitOffsetOf(posix.O, "NONBLOCK");
@@ -125,8 +307,17 @@ fn setNonblock(fd: posix.fd_t) bool {
     return posix.errno(rc) == .SUCCESS;
 }
 
-fn setSockOptInt(fd: posix.fd_t, level: i32, optname: u32, val: c_int) void {
+pub fn setSockOptInt(fd: posix.fd_t, level: i32, optname: u32, val: c_int) void {
     posix.setsockopt(fd, level, optname, std.mem.asBytes(&val)) catch {};
+}
+
+pub fn configureAcceptedSocket(cfd: posix.fd_t) bool {
+    _ = posix.system.fcntl(cfd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC));
+    setSockOptInt(cfd, posix.IPPROTO.TCP, posix.TCP.NODELAY, 1);
+    if (@hasDecl(posix.SO, "NOSIGPIPE")) {
+        setSockOptInt(cfd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, 1);
+    }
+    return setNonblock(cfd);
 }
 
 pub fn bindListener(addr: posix.sockaddr.in) ?posix.fd_t {
@@ -159,465 +350,183 @@ pub fn bindListener(addr: posix.sockaddr.in) ?posix.fd_t {
     return fd;
 }
 
-fn runKqueueWorker(srv: *Server, addr: posix.sockaddr.in) void {
-    if (builtin.os.tag != .macos) return;
+pub fn dispatchToWorker(srv: *Server, target_worker: usize, cfd: posix.fd_t) bool {
+    const wfd = srv.inbox_wfds[target_worker].load(.acquire);
+    if (wfd < 0) return false;
+    const bytes: [4]u8 = @bitCast(@as(i32, cfd));
+    const rc = posix.system.write(wfd, &bytes, 4);
+    return posix.errno(rc) == .SUCCESS and rc == 4;
+}
 
-    const lfd = bindListener(addr) orelse return;
-    defer _ = posix.system.close(lfd);
+/// Returns the active receive buffer for connection `c`, promoting from the
+/// 16 KiB `b.rbuf` to the worker's 1 MiB `stream_buf` when an incomplete body
+/// exceeds `read_cap`.
+pub inline fn activeReadSlice(
+    gpa: std.mem.Allocator,
+    slot: usize,
+    c: *ConnMeta,
+    b: *ConnBufs,
+    stream_buf: []u8,
+    stream_owner: *?usize,
+    limits: conn_mod.Limits,
+) []u8 {
+    if (c.using_worker_stream) return stream_buf;
+    if (c.extra_stream_buf) |eb| return eb;
+    if (c.rlen < read_cap) return &b.rbuf;
 
-    const kq = std.Io.Kqueue.createFileDescriptor() catch return;
-    defer _ = posix.system.close(kq);
-
-    const gpa = std.heap.page_allocator;
-    const metas = gpa.alloc(ConnMeta, max_conns) catch return;
-    defer gpa.free(metas);
-    for (metas) |*m| m.* = .{};
-
-    const bufs = gpa.alloc(ConnBufs, max_conns) catch return;
-    defer gpa.free(bufs);
-
-    const body_buf = gpa.alloc(u8, srv.limits.max_body_len) catch return;
-    defer gpa.free(body_buf);
-
-    var free_slots: [max_conns]usize = undefined;
-    var free_len: usize = max_conns;
-    for (0..max_conns) |idx| {
-        free_slots[idx] = max_conns - 1 - idx;
+    // Promote 16 KiB buffer to the worker's preallocated 1 MiB stream buffer
+    if (stream_owner.* == null) {
+        @memcpy(stream_buf[0..c.rlen], b.rbuf[0..c.rlen]);
+        c.using_worker_stream = true;
+        stream_owner.* = slot;
+        return stream_buf;
     }
 
-    const listen_tag: usize = max_conns;
-    const add_listen = [1]posix.Kevent{.{
-        .ident = @intCast(lfd),
-        .filter = std.c.EVFILT.READ,
-        .flags = std.c.EV.ADD | std.c.EV.ENABLE,
-        .fflags = 0,
-        .data = 0,
-        .udata = listen_tag,
-    }};
-    _ = std.Io.Kqueue.kevent(kq, &add_listen, &.{}, null) catch return;
+    const cap = limits.max_head_len + limits.max_body_len + 64;
+    const eb = gpa.alloc(u8, cap) catch return &b.rbuf;
+    @memcpy(eb[0..c.rlen], b.rbuf[0..c.rlen]);
+    c.extra_stream_buf = eb;
+    return eb;
+}
 
-    var events: [128]posix.Kevent = undefined;
-    var changes: [128]posix.Kevent = undefined;
-    var change_len: usize = 0;
-    var incomplete_count: usize = 0;
-    const use_fast = (srv.handler == &conn_mod.benchmarkHandler);
-    const timeout_ms: i64 = @intCast(srv.limits.idle_timeout_ms);
-    const ts_storage: posix.timespec = .{
-        .sec = @intCast(@divTrunc(@max(@as(i64, 1), timeout_ms), 1000)),
-        .nsec = @intCast(@mod(@max(@as(i64, 1), timeout_ms), 1000) * 1_000_000),
-    };
-
-    while (!srv.stop_flag.load(.acquire)) {
-        const ts_ptr: ?*const posix.timespec = if (incomplete_count > 0) &ts_storage else null;
-
-        const n = std.Io.Kqueue.kevent(kq, changes[0..change_len], &events, ts_ptr) catch continue;
-        change_len = 0;
-
-        for (events[0..n]) |ev| {
-            if (ev.udata == listen_tag) {
-                while (free_len > 0) {
-                    const rc = posix.system.accept(lfd, null, null);
-                    if (posix.errno(rc) != .SUCCESS) break;
-                    const cfd: posix.fd_t = @intCast(rc);
-                    setSockOptInt(cfd, posix.IPPROTO.TCP, posix.TCP.NODELAY, 1);
-                    if (@hasDecl(posix.SO, "NOSIGPIPE")) {
-                        setSockOptInt(cfd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, 1);
-                    }
-                    if (!setNonblock(cfd)) {
-                        _ = posix.system.close(cfd);
-                        continue;
-                    }
-                    free_len -= 1;
-                    const slot = free_slots[free_len];
-                    metas[slot] = .{ .fd = cfd };
-
-                    if (change_len == changes.len) {
-                        _ = std.Io.Kqueue.kevent(kq, &changes, &.{}, null) catch {};
-                        change_len = 0;
-                    }
-                    changes[change_len] = .{
-                        .ident = @intCast(cfd),
-                        .filter = std.c.EVFILT.READ,
-                        .flags = std.c.EV.ADD | std.c.EV.ENABLE,
-                        .fflags = 0,
-                        .data = 0,
-                        .udata = slot,
-                    };
-                    change_len += 1;
-                }
-                continue;
-            }
-
-            const slot = ev.udata;
-            const c = &metas[slot];
-            if (c.fd < 0) continue;
-            const b = &bufs[slot];
-
-            var dead = (ev.flags & std.c.EV.ERROR) != 0;
-
-            if (!dead and ev.filter == std.c.EVFILT.READ) {
-                const was_incomplete = (c.incomplete_since_ms != 0);
-                while (c.rlen < read_cap) {
-                    const space = read_cap - c.rlen;
-                    const rc = posix.system.read(c.fd, b.rbuf[c.rlen..].ptr, space);
-                    switch (posix.errno(rc)) {
-                        .SUCCESS => {
-                            const got: usize = @intCast(rc);
-                            if (got == 0) {
-                                dead = true;
-                                break;
-                            }
-                            c.rlen += got;
-                            if (got < space) break;
-                        },
-                        .INTR => continue,
-                        .AGAIN => break,
-                        else => {
-                            dead = true;
-                            break;
-                        },
-                    }
-                }
-                const step = conn_mod.processBuffer(
-                    &b.rbuf,
-                    &c.rlen,
-                    &b.wbuf,
-                    &c.wlen,
-                    body_buf,
-                    srv.limits,
-                    srv.handler,
-                    use_fast,
-                    &c.sent_continue,
-                );
-                if (!step.keep_open) c.close_after = true;
-
-                // Track FR-014 idle deadline ONLY when waiting for an incomplete message
-                if (c.rlen > 0 and !c.close_after) {
-                    c.incomplete_since_ms = monotonicMs();
-                    if (!was_incomplete) incomplete_count += 1;
-                } else if (was_incomplete) {
-                    c.incomplete_since_ms = 0;
-                    incomplete_count -= 1;
-                }
-            }
-
-            if (c.woff < c.wlen) {
-                if (!flushWrites(c, &b.wbuf)) dead = true;
-            }
-
-            if (!dead and c.woff < c.wlen and !c.write_armed and change_len < changes.len) {
-                c.write_armed = true;
-                changes[change_len] = .{
-                    .ident = @intCast(c.fd),
-                    .filter = std.c.EVFILT.WRITE,
-                    .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
-                    .fflags = 0,
-                    .data = 0,
-                    .udata = slot,
-                };
-                change_len += 1;
-            } else if (c.woff == c.wlen) {
-                c.write_armed = false;
-            }
-
-            if (c.close_after and c.woff == c.wlen) dead = true;
-
-            if (dead) {
-                if (c.incomplete_since_ms != 0) {
-                    c.incomplete_since_ms = 0;
-                    incomplete_count -= 1;
-                }
-                _ = posix.system.close(c.fd);
-                c.fd = -1;
-                free_slots[free_len] = slot;
-                free_len += 1;
-            }
+pub inline fn cleanupConnStream(
+    gpa: std.mem.Allocator,
+    slot: usize,
+    c: *ConnMeta,
+    stream_owner: *?usize,
+) void {
+    if (c.using_worker_stream) {
+        c.using_worker_stream = false;
+        if (stream_owner.* != null and stream_owner.*.? == slot) {
+            stream_owner.* = null;
         }
-
-        // Sweep expired incomplete connections (FR-014) only when at least one is pending
-        if (incomplete_count > 0) {
-            const now_ms = monotonicMs();
-            for (metas, 0..) |*c, slot| {
-                if (c.fd >= 0 and c.incomplete_since_ms != 0 and (now_ms - c.incomplete_since_ms) >= timeout_ms) {
-                    c.incomplete_since_ms = 0;
-                    incomplete_count -= 1;
-                    _ = posix.system.close(c.fd);
-                    c.fd = -1;
-                    free_slots[free_len] = slot;
-                    free_len += 1;
-                    if (incomplete_count == 0) break;
-                }
-            }
-        }
+    }
+    if (c.extra_stream_buf) |eb| {
+        gpa.free(eb);
+        c.extra_stream_buf = null;
     }
 }
 
-fn runPollWorker(srv: *Server, addr: posix.sockaddr.in) void {
-    const lfd = bindListener(addr) orelse return;
-    defer _ = posix.system.close(lfd);
-
-    const gpa = std.heap.page_allocator;
-    const metas = gpa.alloc(ConnMeta, max_conns) catch return;
-    defer gpa.free(metas);
-    const bufs = gpa.alloc(ConnBufs, max_conns) catch return;
-    defer gpa.free(bufs);
-    const body_buf = gpa.alloc(u8, srv.limits.max_body_len) catch return;
-    defer gpa.free(body_buf);
-
-    var pfds: [max_conns + 1]posix.pollfd = undefined;
-    pfds[0] = .{ .fd = lfd, .events = posix.POLL.IN, .revents = 0 };
-    var count: usize = 0;
-    var incomplete_count: usize = 0;
-    const use_fast = (srv.handler == &conn_mod.benchmarkHandler);
-    const timeout_ms: i64 = @intCast(srv.limits.idle_timeout_ms);
-
-    while (!srv.stop_flag.load(.acquire)) {
-        for (0..count) |i| {
-            var ev: i16 = posix.POLL.IN;
-            if (metas[i].woff < metas[i].wlen) ev |= posix.POLL.OUT;
-            pfds[i + 1] = .{ .fd = metas[i].fd, .events = ev, .revents = 0 };
+/// Reads available socket bytes into the connection's active receive buffer
+/// (promoting to the 1 MiB worker stream buffer when a request exceeds 16 KiB)
+/// and runs `conn_mod.processBuffer`. Returns `false` if the socket EOF'd or errored.
+pub inline fn readAndProcessConn(
+    gpa: std.mem.Allocator,
+    slot: usize,
+    c: *ConnMeta,
+    b: *ConnBufs,
+    ext: *ExtBody,
+    body_buf: []u8,
+    stream_buf: []u8,
+    stream_owner: *?usize,
+    limits: conn_mod.Limits,
+    handler: conn_mod.Handler,
+    use_fast: bool,
+) bool {
+    var dead = false;
+    var rslice = activeReadSlice(gpa, slot, c, b, stream_buf, stream_owner, limits);
+    while (true) {
+        if (c.rlen >= rslice.len) {
+            rslice = activeReadSlice(gpa, slot, c, b, stream_buf, stream_owner, limits);
+            if (c.rlen >= rslice.len) break;
         }
-        pfds[0].revents = 0;
-
-        const poll_timeout: i32 = if (incomplete_count > 0) @intCast(@min(@as(i64, 1000), @max(@as(i64, 1), timeout_ms))) else -1;
-        _ = posix.poll(pfds[0 .. count + 1], poll_timeout) catch continue;
-
-        if ((pfds[0].revents & posix.POLL.IN) != 0) {
-            while (count < max_conns) {
-                const rc = posix.system.accept(lfd, null, null);
-                if (posix.errno(rc) != .SUCCESS) break;
-                const cfd: posix.fd_t = @intCast(rc);
-                setSockOptInt(cfd, posix.IPPROTO.TCP, posix.TCP.NODELAY, 1);
-                if (@hasDecl(posix.SO, "NOSIGPIPE")) {
-                    setSockOptInt(cfd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, 1);
-                }
-                if (!setNonblock(cfd)) {
-                    _ = posix.system.close(cfd);
-                    continue;
-                }
-                metas[count] = .{ .fd = cfd };
-                pfds[count + 1] = .{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 };
-                count += 1;
-            }
-        }
-
-        const check_now = if (incomplete_count > 0) monotonicMs() else 0;
-        var i: usize = 0;
-        while (i < count) {
-            const rev = pfds[i + 1].revents;
-            const c = &metas[i];
-            const b = &bufs[i];
-            var dead = (rev & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0;
-
-            if (!dead and (rev & posix.POLL.IN) != 0) {
-                const was_incomplete = (c.incomplete_since_ms != 0);
-                while (c.rlen < read_cap) {
-                    const space = read_cap - c.rlen;
-                    const rc = posix.system.read(c.fd, b.rbuf[c.rlen..].ptr, space);
-                    switch (posix.errno(rc)) {
-                        .SUCCESS => {
-                            const n: usize = @intCast(rc);
-                            if (n == 0) {
-                                dead = true;
-                                break;
-                            }
-                            c.rlen += n;
-                            if (n < space) break;
-                        },
-                        .INTR => continue,
-                        .AGAIN => break,
-                        else => {
-                            dead = true;
-                            break;
-                        },
-                    }
-                }
-                const step = conn_mod.processBuffer(
-                    &b.rbuf,
-                    &c.rlen,
-                    &b.wbuf,
-                    &c.wlen,
-                    body_buf,
-                    srv.limits,
-                    srv.handler,
-                    use_fast,
-                    &c.sent_continue,
-                );
-                if (!step.keep_open) c.close_after = true;
-
-                if (c.rlen > 0 and !c.close_after) {
-                    c.incomplete_since_ms = monotonicMs();
-                    if (!was_incomplete) incomplete_count += 1;
-                } else if (was_incomplete) {
-                    c.incomplete_since_ms = 0;
-                    incomplete_count -= 1;
-                }
-            } else if (!dead and c.incomplete_since_ms != 0 and (check_now - c.incomplete_since_ms) >= timeout_ms) {
-                dead = true;
-            }
-
-            if (c.woff < c.wlen) {
-                if (!flushWrites(c, &b.wbuf)) dead = true;
-            }
-
-            if (c.close_after and c.woff == c.wlen) dead = true;
-
-            if (dead) {
-                if (c.incomplete_since_ms != 0) {
-                    c.incomplete_since_ms = 0;
-                    incomplete_count -= 1;
-                }
-                _ = posix.system.close(c.fd);
-                const last = count - 1;
-                if (i != last) {
-                    metas[i] = metas[last];
-                    bufs[i] = bufs[last];
-                    pfds[i + 1] = pfds[last + 1];
-                }
-                count -= 1;
-                continue;
-            }
-            i += 1;
-        }
-    }
-}
-
-fn runIoUringWorker(srv: *Server, addr: posix.sockaddr.in) void {
-    if (builtin.os.tag != .linux) return;
-
-    const linux = std.os.linux;
-    var ring = linux.IoUring.init(1024, 0) catch {
-        runPollWorker(srv, addr);
-        return;
-    };
-    defer ring.deinit();
-
-    const lfd = bindListener(addr) orelse return;
-    defer _ = posix.system.close(lfd);
-
-    const gpa = std.heap.page_allocator;
-    const metas = gpa.alloc(ConnMeta, max_conns) catch return;
-    defer gpa.free(metas);
-    for (metas) |*m| m.* = .{};
-
-    const bufs = gpa.alloc(ConnBufs, max_conns) catch return;
-    defer gpa.free(bufs);
-
-    const body_buf = gpa.alloc(u8, srv.limits.max_body_len) catch return;
-    defer gpa.free(body_buf);
-
-    var free_slots: [max_conns]usize = undefined;
-    var free_len: usize = max_conns;
-    for (0..max_conns) |idx| {
-        free_slots[idx] = max_conns - 1 - idx;
-    }
-
-    const tag_accept: u64 = 1 << 62;
-    const tag_read: u64 = 1 << 61;
-    const tag_write: u64 = 1 << 60;
-    const use_fast = (srv.handler == &conn_mod.benchmarkHandler);
-
-    _ = ring.accept_multishot(tag_accept, lfd, null, null, 0) catch {
-        _ = ring.accept(tag_accept, lfd, null, null, 0) catch return;
-    };
-
-    var cqes: [128]linux.io_uring_cqe = undefined;
-    while (!srv.stop_flag.load(.acquire)) {
-        _ = ring.submit_and_wait(1) catch continue;
-        const count = ring.copy_cqes(&cqes, 0) catch continue;
-
-        for (cqes[0..count]) |cqe| {
-            if (cqe.user_data == tag_accept) {
-                if (cqe.res >= 0 and free_len > 0) {
-                    const cfd: posix.fd_t = @intCast(cqe.res);
-                    setSockOptInt(cfd, posix.IPPROTO.TCP, posix.TCP.NODELAY, 1);
-                    free_len -= 1;
-                    const slot = free_slots[free_len];
-                    metas[slot] = .{ .fd = cfd };
-                    _ = ring.recv(tag_read | slot, cfd, .{ .buffer = bufs[slot].rbuf[0..read_cap] }, 0) catch {};
-                } else if (cqe.res >= 0) {
-                    _ = posix.system.close(@intCast(cqe.res));
-                }
-                if ((cqe.flags & linux.IORING_CQE_F_MORE) == 0) {
-                    _ = ring.accept_multishot(tag_accept, lfd, null, null, 0) catch {
-                        _ = ring.accept(tag_accept, lfd, null, null, 0) catch {};
-                    };
-                }
-                continue;
-            }
-
-            const slot: usize = @intCast(cqe.user_data & 0xffff_ffff);
-            const c = &metas[slot];
-            if (c.fd < 0) continue;
-            const b = &bufs[slot];
-
-            if ((cqe.user_data & tag_read) != 0) {
-                if (cqe.res <= 0) {
-                    _ = posix.system.close(c.fd);
-                    c.fd = -1;
-                    free_slots[free_len] = slot;
-                    free_len += 1;
-                    continue;
-                }
-                c.rlen += @intCast(cqe.res);
-                const step = conn_mod.processBuffer(
-                    &b.rbuf,
-                    &c.rlen,
-                    &b.wbuf,
-                    &c.wlen,
-                    body_buf,
-                    srv.limits,
-                    srv.handler,
-                    use_fast,
-                    &c.sent_continue,
-                );
-                if (!step.keep_open) c.close_after = true;
-
-                if (c.woff < c.wlen) {
-                    _ = ring.send(tag_write | slot, c.fd, b.wbuf[c.woff..c.wlen], 0) catch {};
-                } else if (!c.close_after) {
-                    _ = ring.recv(tag_read | slot, c.fd, .{ .buffer = b.rbuf[c.rlen..read_cap] }, 0) catch {};
-                } else {
-                    _ = posix.system.close(c.fd);
-                    c.fd = -1;
-                    free_slots[free_len] = slot;
-                    free_len += 1;
-                }
-            } else if ((cqe.user_data & tag_write) != 0) {
-                if (cqe.res <= 0) {
-                    _ = posix.system.close(c.fd);
-                    c.fd = -1;
-                    free_slots[free_len] = slot;
-                    free_len += 1;
-                    continue;
-                }
-                c.woff += @intCast(cqe.res);
-                if (c.woff < c.wlen) {
-                    _ = ring.send(tag_write | slot, c.fd, b.wbuf[c.woff..c.wlen], 0) catch {};
-                } else {
-                    c.woff = 0;
-                    c.wlen = 0;
-                    if (c.close_after) {
-                        _ = posix.system.close(c.fd);
-                        c.fd = -1;
-                        free_slots[free_len] = slot;
-                        free_len += 1;
-                    } else {
-                        _ = ring.recv(tag_read | slot, c.fd, .{ .buffer = b.rbuf[c.rlen..read_cap] }, 0) catch {};
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn flushWrites(c: *ConnMeta, wbuf: *[write_cap]u8) bool {
-    while (c.woff < c.wlen) {
-        const slice = wbuf[c.woff..c.wlen];
-        const rc = posix.system.write(c.fd, slice.ptr, slice.len);
+        const space = rslice.len - c.rlen;
+        const rc = posix.system.read(c.fd, rslice[c.rlen..].ptr, space);
         switch (posix.errno(rc)) {
             .SUCCESS => {
-                c.woff += @intCast(rc);
+                const got: usize = @intCast(rc);
+                if (got == 0) {
+                    dead = true;
+                    break;
+                }
+                c.rlen += got;
+                if (got < space) break;
+            },
+            .INTR => continue,
+            .AGAIN => break,
+            else => {
+                dead = true;
+                break;
+            },
+        }
+    }
+
+    var ext_body: []const u8 = "";
+    const step = conn_mod.processBuffer(
+        rslice,
+        &c.rlen,
+        &b.wbuf,
+        &c.wlen,
+        body_buf,
+        limits,
+        handler,
+        use_fast,
+        &c.sent_continue,
+        &ext_body,
+    );
+    if (!step.keep_open) c.close_after = true;
+    if (ext_body.len > 0) {
+        ext.slice = ext_body;
+        ext.off = 0;
+        c.has_ext_body = true;
+    }
+
+    // If the large message finished or left <= read_cap bytes, demote back to b.rbuf
+    if ((c.using_worker_stream or c.extra_stream_buf != null) and c.rlen <= read_cap) {
+        if (c.rlen > 0 and !c.close_after) {
+            @memcpy(b.rbuf[0..c.rlen], rslice[0..c.rlen]);
+        }
+        cleanupConnStream(gpa, slot, c, stream_owner);
+    }
+
+    return !dead;
+}
+
+pub fn flushWrites(c: *ConnMeta, wbuf: *[write_cap]u8, ext: *ExtBody) bool {
+    if (!c.has_ext_body) {
+        while (c.woff < c.wlen) {
+            const slice = wbuf[c.woff..c.wlen];
+            const rc = posix.system.write(c.fd, slice.ptr, slice.len);
+            switch (posix.errno(rc)) {
+                .SUCCESS => {
+                    c.woff += @intCast(rc);
+                },
+                .INTR => continue,
+                .AGAIN => return true,
+                else => return false,
+            }
+        }
+        c.woff = 0;
+        c.wlen = 0;
+        return true;
+    }
+
+    while (c.woff < c.wlen or ext.off < ext.slice.len) {
+        var iov: [2]posix.iovec_const = undefined;
+        var iov_len: usize = 0;
+        if (c.woff < c.wlen) {
+            const head_slice = wbuf[c.woff..c.wlen];
+            iov[iov_len] = .{ .base = head_slice.ptr, .len = head_slice.len };
+            iov_len += 1;
+        }
+        if (ext.off < ext.slice.len) {
+            const body_slice = ext.slice[ext.off..];
+            iov[iov_len] = .{ .base = body_slice.ptr, .len = body_slice.len };
+            iov_len += 1;
+        }
+        const rc = posix.system.writev(c.fd, &iov, @intCast(iov_len));
+        switch (posix.errno(rc)) {
+            .SUCCESS => {
+                var written: usize = @intCast(rc);
+                if (c.woff < c.wlen) {
+                    const head_rem = c.wlen - c.woff;
+                    const take = @min(written, head_rem);
+                    c.woff += take;
+                    written -= take;
+                }
+                if (written > 0 and ext.off < ext.slice.len) {
+                    ext.off += written;
+                }
             },
             .INTR => continue,
             .AGAIN => return true,
@@ -626,5 +535,8 @@ fn flushWrites(c: *ConnMeta, wbuf: *[write_cap]u8) bool {
     }
     c.woff = 0;
     c.wlen = 0;
+    ext.slice = "";
+    ext.off = 0;
+    c.has_ext_body = false;
     return true;
 }

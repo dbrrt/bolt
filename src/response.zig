@@ -9,6 +9,7 @@ pub const Response = struct {
     headers_len: usize = 0,
     body: []const u8 = "",
     close: bool = false,
+    chunked: bool = false,
     overflowed_headers: bool = false,
     scratch: []u8,
 
@@ -21,10 +22,23 @@ pub const Response = struct {
         self.headers_len += 1;
     }
 
+    pub fn setDateHeader(self: *Response) error{TooManyHeaders}!void {
+        return self.setHeader("date", cachedHttpDate());
+    }
+
     pub fn formatBody(self: *Response, comptime fmt: []const u8, args: anytype) []u8 {
         const out = std.fmt.bufPrint(self.scratch, fmt, args) catch unreachable;
         self.body = out;
         return out;
+    }
+
+    /// Encodes a slice of chunks using RFC 9112 §7.1 `Transfer-Encoding: chunked`
+    /// into `self.scratch` and marks the response as `chunked = true` so
+    /// `serializeResponse` emits `transfer-encoding: chunked` instead of `content-length`.
+    pub fn setChunkedChunks(self: *Response, chunks: []const []const u8) error{NoSpaceLeft}!void {
+        const n = encodeChunked(self.scratch, chunks) orelse return error.NoSpaceLeft;
+        self.body = self.scratch[0..n];
+        self.chunked = true;
     }
 };
 
@@ -67,12 +81,91 @@ pub fn serializeResponse(
     is_head_method: bool,
     keep_alive: bool,
 ) ?usize {
-    const status_line = statusLineWire(resp.status);
-    var pos: usize = 0;
+    // Fast path for standard 200 OK keep-alive response with 1 header (e.g. content-type)
+    if (resp.status == 200 and resp.headers_len == 1 and keep_alive and !resp.close and !resp.chunked) {
+        const h = resp.headers_buf[0];
+        const body_len = if (is_head_method) 0 else resp.body.len;
+        const max_needed = 17 + h.name.len + 2 + h.value.len + 2 + 16 + 20 + 4 + body_len;
+        if (max_needed <= dst.len) {
+            var pos: usize = 0;
+            @memcpy(dst[0..17], "HTTP/1.1 200 OK\r\n");
+            pos = 17;
+            @memcpy(dst[pos..][0..h.name.len], h.name);
+            pos += h.name.len;
+            @memcpy(dst[pos..][0..2], ": ");
+            pos += 2;
+            @memcpy(dst[pos..][0..h.value.len], h.value);
+            pos += h.value.len;
+            @memcpy(dst[pos..][0..18], "\r\ncontent-length: ");
+            pos += 18;
+            pos += writeUsizeDecimal(dst[pos..], resp.body.len);
+            @memcpy(dst[pos..][0..4], "\r\n\r\n");
+            pos += 4;
+            if (body_len > 0) {
+                @memcpy(dst[pos..][0..body_len], resp.body);
+                pos += body_len;
+            }
+            return pos;
+        }
+    }
 
-    if (pos + status_line.len > dst.len) return null;
-    @memcpy(dst[pos..][0..status_line.len], status_line);
-    pos += status_line.len;
+    var pos: usize = writeStatusLine(dst, resp.status) orelse return null;
+
+    for (resp.headers_buf[0..resp.headers_len]) |h| {
+        const needed = h.name.len + 2 + h.value.len + 2;
+        if (pos + needed > dst.len) return null;
+        @memcpy(dst[pos..][0..h.name.len], h.name);
+        pos += h.name.len;
+        @memcpy(dst[pos..][0..2], ": ");
+        pos += 2;
+        @memcpy(dst[pos..][0..h.value.len], h.value);
+        pos += h.value.len;
+        @memcpy(dst[pos..][0..2], "\r\n");
+        pos += 2;
+    }
+
+    if (resp.chunked) {
+        const te_chunked = "transfer-encoding: chunked";
+        if (pos + te_chunked.len > dst.len) return null;
+        @memcpy(dst[pos..][0..te_chunked.len], te_chunked);
+        pos += te_chunked.len;
+    } else {
+        const cl_prefix = "content-length: ";
+        if (pos + cl_prefix.len + 24 > dst.len) return null;
+        @memcpy(dst[pos..][0..cl_prefix.len], cl_prefix);
+        pos += cl_prefix.len;
+        pos += writeUsizeDecimal(dst[pos..], resp.body.len);
+    }
+
+    if (!keep_alive or resp.close) {
+        const conn_close = "\r\nconnection: close\r\n\r\n";
+        if (pos + conn_close.len > dst.len) return null;
+        @memcpy(dst[pos..][0..conn_close.len], conn_close);
+        pos += conn_close.len;
+    } else {
+        if (pos + 4 > dst.len) return null;
+        @memcpy(dst[pos..][0..4], "\r\n\r\n");
+        pos += 4;
+    }
+
+    if (!is_head_method and resp.body.len > 0) {
+        if (pos + resp.body.len > dst.len) return null;
+        @memcpy(dst[pos..][0..resp.body.len], resp.body);
+        pos += resp.body.len;
+    }
+
+    return pos;
+}
+
+/// Serializes only the HTTP response status line and headers (including
+/// `Content-Length` from `resp.body.len`) into `dst`, leaving `resp.body` to be
+/// sent zero-copy via vectored I/O (`writev`).
+pub fn serializeResponseHead(
+    dst: []u8,
+    resp: *const Response,
+    keep_alive: bool,
+) ?usize {
+    var pos: usize = writeStatusLine(dst, resp.status) orelse return null;
 
     for (resp.headers_buf[0..resp.headers_len]) |h| {
         const needed = h.name.len + 2 + h.value.len + 2;
@@ -102,12 +195,6 @@ pub fn serializeResponse(
         if (pos + 4 > dst.len) return null;
         @memcpy(dst[pos..][0..4], "\r\n\r\n");
         pos += 4;
-    }
-
-    if (!is_head_method and resp.body.len > 0) {
-        if (pos + resp.body.len > dst.len) return null;
-        @memcpy(dst[pos..][0..resp.body.len], resp.body);
-        pos += resp.body.len;
     }
 
     return pos;
@@ -142,18 +229,162 @@ pub inline fn writeUsizeDecimal(dst: []u8, value: usize) usize {
     return len;
 }
 
-inline fn statusLineWire(status: u16) []const u8 {
+pub inline fn writeStatusLine(dst: []u8, status: u16) ?usize {
+    if (statusLineWire(status)) |wire| {
+        if (wire.len > dst.len) return null;
+        @memcpy(dst[0..wire.len], wire);
+        return wire.len;
+    }
+    const code: u16 = if (status >= 100 and status <= 599) status else 200;
+    const prefix = "HTTP/1.1 ";
+    const suffix = " Status\r\n";
+    const needed = prefix.len + 3 + suffix.len;
+    if (needed > dst.len) return null;
+    @memcpy(dst[0..prefix.len], prefix);
+    dst[prefix.len + 0] = @intCast('0' + (code / 100));
+    dst[prefix.len + 1] = @intCast('0' + ((code / 10) % 10));
+    dst[prefix.len + 2] = @intCast('0' + (code % 10));
+    @memcpy(dst[prefix.len + 3 ..][0..suffix.len], suffix);
+    return needed;
+}
+
+inline fn statusLineWire(status: u16) ?[]const u8 {
     return switch (status) {
         200 => "HTTP/1.1 200 OK\r\n",
         201 => "HTTP/1.1 201 Created\r\n",
+        202 => "HTTP/1.1 202 Accepted\r\n",
         204 => "HTTP/1.1 204 No Content\r\n",
+        301 => "HTTP/1.1 301 Moved Permanently\r\n",
+        302 => "HTTP/1.1 302 Found\r\n",
+        304 => "HTTP/1.1 304 Not Modified\r\n",
+        307 => "HTTP/1.1 307 Temporary Redirect\r\n",
+        308 => "HTTP/1.1 308 Permanent Redirect\r\n",
         400 => "HTTP/1.1 400 Bad Request\r\n",
+        401 => "HTTP/1.1 401 Unauthorized\r\n",
+        403 => "HTTP/1.1 403 Forbidden\r\n",
         404 => "HTTP/1.1 404 Not Found\r\n",
         405 => "HTTP/1.1 405 Method Not Allowed\r\n",
+        408 => "HTTP/1.1 408 Request Timeout\r\n",
+        409 => "HTTP/1.1 409 Conflict\r\n",
         413 => "HTTP/1.1 413 Payload Too Large\r\n",
+        415 => "HTTP/1.1 415 Unsupported Media Type\r\n",
         417 => "HTTP/1.1 417 Expectation Failed\r\n",
+        418 => "HTTP/1.1 418 I'm a teapot\r\n",
+        422 => "HTTP/1.1 422 Unprocessable Content\r\n",
+        429 => "HTTP/1.1 429 Too Many Requests\r\n",
         431 => "HTTP/1.1 431 Request Header Fields Too Large\r\n",
         500 => "HTTP/1.1 500 Internal Server Error\r\n",
-        else => "HTTP/1.1 200 OK\r\n",
+        501 => "HTTP/1.1 501 Not Implemented\r\n",
+        502 => "HTTP/1.1 502 Bad Gateway\r\n",
+        503 => "HTTP/1.1 503 Service Unavailable\r\n",
+        504 => "HTTP/1.1 504 Gateway Timeout\r\n",
+        else => null,
     };
 }
+
+/// Encodes `chunks` into RFC 9112 §7.1 chunked transfer-coding format inside `dst`,
+/// ending with `"0\r\n\r\n"`. Returns total bytes written or `null` if `dst` is too small.
+pub fn encodeChunked(dst: []u8, chunks: []const []const u8) ?usize {
+    var pos: usize = 0;
+    for (chunks) |chunk| {
+        if (chunk.len == 0) continue;
+        if (pos + 20 + chunk.len + 2 > dst.len) return null;
+        pos += writeUsizeHex(dst[pos..], chunk.len);
+        dst[pos] = '\r';
+        dst[pos + 1] = '\n';
+        pos += 2;
+        @memcpy(dst[pos..][0..chunk.len], chunk);
+        pos += chunk.len;
+        dst[pos] = '\r';
+        dst[pos + 1] = '\n';
+        pos += 2;
+    }
+    if (pos + 5 > dst.len) return null;
+    @memcpy(dst[pos..][0..5], "0\r\n\r\n");
+    return pos + 5;
+}
+
+inline fn writeUsizeHex(dst: []u8, value: usize) usize {
+    const hex = "0123456789abcdef";
+    if (value < 16) {
+        dst[0] = hex[value];
+        return 1;
+    }
+    var tmp: [16]u8 = undefined;
+    var v = value;
+    var i: usize = 16;
+    while (v > 0) {
+        i -= 1;
+        tmp[i] = hex[v & 0xF];
+        v >>= 4;
+    }
+    const len = 16 - i;
+    @memcpy(dst[0..len], tmp[i..16]);
+    return len;
+}
+
+threadlocal var tls_date_sec: i64 = -1;
+threadlocal var tls_date_buf: [29]u8 = "Thu, 01 Jan 1970 00:00:00 GMT".*;
+
+/// Returns a thread-local per-second cached RFC 9110 IMF-fixdate string
+/// (e.g. `"Thu, 03 Dec 2026 12:00:00 GMT"`), recomputing at most once per second.
+pub fn cachedHttpDate() []const u8 {
+    var ts: std.posix.timespec = undefined;
+    _ = std.posix.system.clock_gettime(.REALTIME, &ts);
+    if (ts.sec != tls_date_sec) {
+        tls_date_sec = ts.sec;
+        const secs: u64 = if (ts.sec >= 0) @intCast(ts.sec) else 0;
+        _ = formatImfFixdate(secs, &tls_date_buf);
+    }
+    return &tls_date_buf;
+}
+
+/// Formats a Unix epoch timestamp (`epoch_secs`) into RFC 9110 §5.6.7 IMF-fixdate
+/// format (`"Day, DD Mon YYYY HH:MM:SS GMT"`, exactly 29 bytes).
+pub fn formatImfFixdate(epoch_secs: u64, out: *[29]u8) []const u8 {
+    const day_names = [_]*const [3]u8{ "Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed" };
+    const month_names = [_]*const [3]u8{
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    };
+
+    const epoch_seconds = std.time.epoch.EpochSeconds{ .secs = epoch_secs };
+    const epoch_day = epoch_seconds.getEpochDay();
+    const day_seconds = epoch_seconds.getDaySeconds();
+    const year_day = epoch_day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+
+    const wday = day_names[@intCast(epoch_day.day % 7)];
+    const mname = month_names[month_day.month.numeric() - 1];
+    const day_num: u8 = month_day.day_index + 1;
+    const year: u16 = year_day.year;
+    const hour: u8 = day_seconds.getHoursIntoDay();
+    const minute: u8 = day_seconds.getMinutesIntoHour();
+    const second: u8 = day_seconds.getSecondsIntoMinute();
+
+    @memcpy(out[0..3], wday);
+    out[3] = ',';
+    out[4] = ' ';
+    write2Digits(out[5..7], day_num);
+    out[7] = ' ';
+    @memcpy(out[8..11], mname);
+    out[11] = ' ';
+    out[12] = @intCast('0' + ((year / 1000) % 10));
+    out[13] = @intCast('0' + ((year / 100) % 10));
+    out[14] = @intCast('0' + ((year / 10) % 10));
+    out[15] = @intCast('0' + (year % 10));
+    out[16] = ' ';
+    write2Digits(out[17..19], hour);
+    out[19] = ':';
+    write2Digits(out[20..22], minute);
+    out[22] = ':';
+    write2Digits(out[23..25], second);
+    @memcpy(out[25..29], " GMT");
+    return out;
+}
+
+inline fn write2Digits(dst: *[2]u8, val: u8) void {
+    dst[0] = '0' + (val / 10);
+    dst[1] = '0' + (val % 10);
+}
+

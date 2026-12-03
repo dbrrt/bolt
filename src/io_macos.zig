@@ -1,0 +1,226 @@
+const builtin = @import("builtin");
+const std = @import("std");
+const posix = std.posix;
+
+const conn_mod = @import("conn.zig");
+const server = @import("server.zig");
+
+pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
+    if (builtin.os.tag != .macos) return;
+
+    const kq = std.Io.Kqueue.createFileDescriptor() catch return;
+    defer _ = posix.system.close(kq);
+
+    const gpa = std.heap.page_allocator;
+    var slab = server.ConnSlab.init(gpa, server.max_conns) catch return;
+    defer slab.deinit();
+
+    const body_buf = gpa.alloc(u8, srv.limits.max_body_len) catch return;
+    defer gpa.free(body_buf);
+
+    const stream_cap = srv.limits.max_head_len + srv.limits.max_body_len + 64;
+    const stream_buf = gpa.alloc(u8, stream_cap) catch return;
+    defer gpa.free(stream_buf);
+    var stream_owner: ?usize = null;
+
+    if (worker_id == 0 and srv.bound_lfd >= 0) {
+        const add_listen = [1]posix.Kevent{.{
+            .ident = @intCast(srv.bound_lfd),
+            .filter = std.c.EVFILT.READ,
+            .flags = std.c.EV.ADD | std.c.EV.ENABLE,
+            .fflags = 0,
+            .data = 0,
+            .udata = server.listen_tag,
+        }};
+        _ = std.Io.Kqueue.kevent(kq, &add_listen, &.{}, null) catch return;
+    }
+
+    const inbox_rfd = srv.inbox_rfds[worker_id];
+    if (inbox_rfd >= 0) {
+        const add_inbox = [1]posix.Kevent{.{
+            .ident = @intCast(inbox_rfd),
+            .filter = std.c.EVFILT.READ,
+            .flags = std.c.EV.ADD | std.c.EV.ENABLE,
+            .fflags = 0,
+            .data = 0,
+            .udata = server.inbox_tag,
+        }};
+        _ = std.Io.Kqueue.kevent(kq, &add_inbox, &.{}, null) catch return;
+    }
+
+    var events: [128]posix.Kevent = undefined;
+    var changes: [128]posix.Kevent = undefined;
+    var change_len: usize = 0;
+    var incomplete_count: usize = 0;
+    var rr_next: usize = 0;
+    const use_fast = (srv.handler == &conn_mod.benchmarkHandler);
+    const timeout_ms: i64 = @intCast(srv.limits.idle_timeout_ms);
+    const ts_storage: posix.timespec = .{
+        .sec = @intCast(@divTrunc(@max(@as(i64, 1), timeout_ms), 1000)),
+        .nsec = @intCast(@mod(@max(@as(i64, 1), timeout_ms), 1000) * 1_000_000),
+    };
+
+    while (!srv.stop_flag.load(.acquire)) {
+        const ts_ptr: ?*const posix.timespec = if (incomplete_count > 0) &ts_storage else null;
+
+        const n = std.Io.Kqueue.kevent(kq, changes[0..change_len], &events, ts_ptr) catch continue;
+        change_len = 0;
+
+        for (events[0..n]) |ev| {
+            if (ev.udata == server.inbox_tag) {
+                if ((ev.flags & std.c.EV.EOF) != 0 and srv.stop_flag.load(.acquire)) return;
+                var fd_bytes: [4]u8 = undefined;
+                while (true) {
+                    const rc = posix.system.read(inbox_rfd, &fd_bytes, 4);
+                    if (posix.errno(rc) != .SUCCESS) break;
+                    if (rc == 0) {
+                        if (srv.stop_flag.load(.acquire)) return;
+                        break;
+                    }
+                    if (rc != 4) break;
+                    const cfd: posix.fd_t = @bitCast(fd_bytes);
+                    const slot = slab.acquire() orelse {
+                        _ = posix.system.close(cfd);
+                        continue;
+                    };
+                    slab.metas[slot] = .{ .fd = cfd };
+                    if (change_len == changes.len) {
+                        _ = std.Io.Kqueue.kevent(kq, &changes, &.{}, null) catch {};
+                        change_len = 0;
+                    }
+                    changes[change_len] = .{
+                        .ident = @intCast(cfd),
+                        .filter = std.c.EVFILT.READ,
+                        .flags = std.c.EV.ADD | std.c.EV.ENABLE,
+                        .fflags = 0,
+                        .data = 0,
+                        .udata = slot,
+                    };
+                    change_len += 1;
+                }
+                continue;
+            }
+
+            if (ev.udata == server.listen_tag) {
+                while (true) {
+                    const rc = posix.system.accept(srv.bound_lfd, null, null);
+                    if (posix.errno(rc) != .SUCCESS) break;
+                    const cfd: posix.fd_t = @intCast(rc);
+                    if (!server.configureAcceptedSocket(cfd)) {
+                        _ = posix.system.close(cfd);
+                        continue;
+                    }
+                    const target = (rr_next / 32) % srv.worker_count;
+                    rr_next +%= 1;
+
+                    if (target != worker_id and server.dispatchToWorker(srv, target, cfd)) {
+                        continue;
+                    }
+
+                    const slot = slab.acquire() orelse {
+                        _ = posix.system.close(cfd);
+                        continue;
+                    };
+                    slab.metas[slot] = .{ .fd = cfd };
+
+                    if (change_len == changes.len) {
+                        _ = std.Io.Kqueue.kevent(kq, &changes, &.{}, null) catch {};
+                        change_len = 0;
+                    }
+                    changes[change_len] = .{
+                        .ident = @intCast(cfd),
+                        .filter = std.c.EVFILT.READ,
+                        .flags = std.c.EV.ADD | std.c.EV.ENABLE,
+                        .fflags = 0,
+                        .data = 0,
+                        .udata = slot,
+                    };
+                    change_len += 1;
+                }
+                continue;
+            }
+
+            const slot = ev.udata;
+            const c = &slab.metas[slot];
+            if (c.fd < 0) continue;
+            const b = &slab.bufs[slot];
+            const ext = &slab.exts[slot];
+
+            var dead = (ev.flags & std.c.EV.ERROR) != 0;
+
+            if (!dead and ev.filter == std.c.EVFILT.READ) {
+                const was_incomplete = (c.incomplete_since_ms != 0);
+                if (!server.readAndProcessConn(
+                    gpa,
+                    slot,
+                    c,
+                    b,
+                    ext,
+                    body_buf,
+                    stream_buf,
+                    &stream_owner,
+                    srv.limits,
+                    srv.handler,
+                    use_fast,
+                )) {
+                    dead = true;
+                }
+
+                if (c.rlen > 0 and !c.close_after and !dead) {
+                    c.incomplete_since_ms = server.monotonicMs();
+                    if (!was_incomplete) incomplete_count += 1;
+                } else if (was_incomplete) {
+                    c.incomplete_since_ms = 0;
+                    incomplete_count -= 1;
+                }
+            }
+
+            if (c.hasPendingWrite()) {
+                if (!server.flushWrites(c, &b.wbuf, ext)) dead = true;
+            }
+
+            if (!dead and c.hasPendingWrite() and !c.write_armed and change_len < changes.len) {
+                c.write_armed = true;
+                changes[change_len] = .{
+                    .ident = @intCast(c.fd),
+                    .filter = std.c.EVFILT.WRITE,
+                    .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+                    .fflags = 0,
+                    .data = 0,
+                    .udata = slot,
+                };
+                change_len += 1;
+            } else if (!c.hasPendingWrite()) {
+                c.write_armed = false;
+            }
+
+            if (c.close_after and !c.hasPendingWrite()) dead = true;
+
+            if (dead) {
+                if (c.incomplete_since_ms != 0) {
+                    c.incomplete_since_ms = 0;
+                    incomplete_count -= 1;
+                }
+                server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                _ = posix.system.close(c.fd);
+                c.fd = -1;
+                slab.release(slot);
+            }
+        }
+
+        if (incomplete_count > 0) {
+            const now_ms = server.monotonicMs();
+            for (slab.metas, 0..) |*c, slot| {
+                if (c.fd >= 0 and c.incomplete_since_ms != 0 and (now_ms - c.incomplete_since_ms) >= timeout_ms) {
+                    c.incomplete_since_ms = 0;
+                    incomplete_count -= 1;
+                    server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                    _ = posix.system.close(c.fd);
+                    c.fd = -1;
+                    slab.release(slot);
+                    if (incomplete_count == 0) break;
+                }
+            }
+        }
+    }
+}

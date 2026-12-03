@@ -3,66 +3,8 @@ const Io = std.Io;
 const posix = std.posix;
 
 const bolt = @import("bolt");
-
-const plaintext_req =
-    "GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-const document_req =
-    "GET /document HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-const document_expected = "{\"message\":\"Hello, World!\"}";
-
-const max_samples_per_conn = 16384;
-
-const Workload = enum {
-    plaintext_keepalive,
-    document_keepalive,
-    plaintext_pipeline,
-    document_pipeline,
-
-    fn name(w: Workload) []const u8 {
-        return switch (w) {
-            .plaintext_keepalive => "plaintext-keepalive",
-            .document_keepalive => "document-keepalive",
-            .plaintext_pipeline => "plaintext-pipeline",
-            .document_pipeline => "document-pipeline",
-        };
-    }
-
-    fn requestBytes(w: Workload) []const u8 {
-        return switch (w) {
-            .plaintext_keepalive, .plaintext_pipeline => plaintext_req,
-            .document_keepalive, .document_pipeline => document_req,
-        };
-    }
-
-    fn expectedBody(w: Workload) []const u8 {
-        return switch (w) {
-            .plaintext_keepalive, .plaintext_pipeline => bolt.plaintext_body,
-            .document_keepalive, .document_pipeline => document_expected,
-        };
-    }
-
-    fn pipelineDepth(w: Workload) usize {
-        return switch (w) {
-            .plaintext_keepalive, .document_keepalive => 1,
-            .plaintext_pipeline, .document_pipeline => 8,
-        };
-    }
-};
-
-const Config = struct {
-    name: []const u8 = "target",
-    addr: posix.sockaddr.in,
-    connections: usize = 64,
-    warmup_ns: i96 = 1 * std.time.ns_per_s,
-    duration_ns: i96 = 3 * std.time.ns_per_s,
-    duration_s: f64 = 3.0,
-};
-
-const WorkerResult = struct {
-    completed: u64 = 0,
-    failed: u64 = 0,
-    samples: std.ArrayList(u64) = .empty,
-};
+const loadgen = bolt.loadgen;
+const Workload = loadgen.Workload;
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -116,15 +58,6 @@ pub fn main(init: std.process.Init) !void {
         .addr = @bitCast(ip4.bytes),
     };
 
-    const cfg: Config = .{
-        .name = name,
-        .addr = addr,
-        .connections = connections,
-        .warmup_ns = @as(i96, warmup_s) * std.time.ns_per_s,
-        .duration_ns = @as(i96, duration_s) * std.time.ns_per_s,
-        .duration_s = @floatFromInt(duration_s),
-    };
-
     var out_buf: [4096]u8 = undefined;
     var out_writer: Io.File.Writer = .init(.stdout(), io, &out_buf);
     const out = &out_writer.interface;
@@ -137,196 +70,20 @@ pub fn main(init: std.process.Init) !void {
     };
 
     for (workloads) |w| {
-        try runWorkload(gpa, io, out, cfg, w);
-        try out.flush();
-    }
-}
-
-fn runWorkload(
-    gpa: std.mem.Allocator,
-    io: Io,
-    out: *Io.Writer,
-    cfg: Config,
-    workload: Workload,
-) !void {
-    const results = try gpa.alloc(WorkerResult, cfg.connections);
-    defer {
-        for (results) |*r| r.samples.deinit(gpa);
-        gpa.free(results);
-    }
-    for (results) |*r| r.* = .{};
-
-    const start = Io.Clock.awake.now(io);
-    const measure_from = start.addDuration(.{ .nanoseconds = cfg.warmup_ns });
-    const stop_at = measure_from.addDuration(.{ .nanoseconds = cfg.duration_ns });
-
-    const threads = try gpa.alloc(std.Thread, cfg.connections);
-    defer gpa.free(threads);
-
-    var spawned: usize = 0;
-    for (results, 0..) |*slot, idx| {
-        threads[idx] = try std.Thread.spawn(.{}, runConnection, .{
+        const m = try loadgen.runLoad(
             gpa,
             io,
-            cfg.addr,
-            workload,
-            measure_from,
-            stop_at,
-            slot,
-        });
-        spawned += 1;
+            addr,
+            connections,
+            @as(i96, warmup_s) * std.time.ns_per_s,
+            @as(i96, duration_s) * std.time.ns_per_s,
+            @floatFromInt(duration_s),
+            w,
+        );
+        try out.print(
+            "{s:<16} {s:<20} {d:>10.0} req/s   p50 {d:>6.2} ms   p99 {d:>6.2} ms   errors {d}\n",
+            .{ name, w.name(), m.rps, m.p50_ms, m.p99_ms, m.errors },
+        );
+        try out.flush();
     }
-    for (threads[0..spawned]) |th| th.join();
-
-    var completed: u64 = 0;
-    var failed: u64 = 0;
-    var sample_count: usize = 0;
-    for (results) |r| {
-        completed += r.completed;
-        failed += r.failed;
-        sample_count += r.samples.items.len;
-    }
-
-    const all_samples = try gpa.alloc(u64, sample_count);
-    defer gpa.free(all_samples);
-    var cursor: usize = 0;
-    for (results) |r| {
-        @memcpy(all_samples[cursor..][0..r.samples.items.len], r.samples.items);
-        cursor += r.samples.items.len;
-    }
-    std.mem.sortUnstable(u64, all_samples, {}, std.sort.asc(u64));
-
-    const rps = @as(f64, @floatFromInt(completed)) / cfg.duration_s;
-    const p50_ms = percentileMs(all_samples, 50);
-    const p99_ms = percentileMs(all_samples, 99);
-
-    try out.print(
-        "{s:<16} {s:<20} {d:>10.0} req/s   p50 {d:>6.2} ms   p99 {d:>6.2} ms   errors {d}\n",
-        .{ cfg.name, workload.name(), rps, p50_ms, p99_ms, failed },
-    );
-}
-
-fn percentileMs(sorted_ns: []const u64, pct: usize) f64 {
-    if (sorted_ns.len == 0) return 0;
-    const idx = @min(sorted_ns.len - 1, (sorted_ns.len * pct) / 100);
-    return @as(f64, @floatFromInt(sorted_ns[idx])) / @as(f64, std.time.ns_per_ms);
-}
-
-fn runConnection(
-    gpa: std.mem.Allocator,
-    io: Io,
-    addr: posix.sockaddr.in,
-    workload: Workload,
-    measure_from: Io.Timestamp,
-    stop_at: Io.Timestamp,
-    result: *WorkerResult,
-) void {
-    const depth = workload.pipelineDepth();
-    const single_req = workload.requestBytes();
-    const expected = workload.expectedBody();
-
-    var batch_buf: [512]u8 = undefined;
-    var batch_len: usize = 0;
-    for (0..depth) |_| {
-        @memcpy(batch_buf[batch_len..][0..single_req.len], single_req);
-        batch_len += single_req.len;
-    }
-    const batch = batch_buf[0..batch_len];
-
-    const rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
-    if (posix.errno(rc) != .SUCCESS) {
-        result.failed += 1;
-        return;
-    }
-    const fd: posix.fd_t = @intCast(rc);
-    defer _ = posix.system.close(fd);
-
-    const one: c_int = 1;
-    posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
-    if (@hasDecl(posix.SO, "NOSIGPIPE")) {
-        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
-    }
-
-    if (posix.errno(posix.system.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in))) != .SUCCESS) {
-        result.failed += 1;
-        return;
-    }
-
-    var rbuf: [8192]u8 = undefined;
-    var rcursor: usize = 0;
-    var rlen: usize = 0;
-
-    while (true) {
-        const t0 = Io.Clock.awake.now(io);
-        if (t0.nanoseconds >= stop_at.nanoseconds) break;
-
-        var woff: usize = 0;
-        while (woff < batch.len) {
-            const wrc = posix.system.write(fd, batch[woff..].ptr, batch.len - woff);
-            switch (posix.errno(wrc)) {
-                .SUCCESS => woff += @intCast(wrc),
-                .INTR => continue,
-                else => {
-                    result.failed += 1;
-                    return;
-                },
-            }
-        }
-
-        var done: usize = 0;
-        while (done < depth) {
-            if (consumeOneResponse(rbuf[rcursor..rlen], expected)) |consumed| {
-                rcursor += consumed;
-                if (rcursor == rlen) {
-                    rcursor = 0;
-                    rlen = 0;
-                }
-                done += 1;
-                continue;
-            }
-            if (rcursor > 0) {
-                const remain = rlen - rcursor;
-                if (remain > 0) {
-                    std.mem.copyForwards(u8, rbuf[0..remain], rbuf[rcursor..rlen]);
-                }
-                rlen = remain;
-                rcursor = 0;
-            }
-            const rrc = posix.system.read(fd, rbuf[rlen..].ptr, rbuf.len - rlen);
-            switch (posix.errno(rrc)) {
-                .SUCCESS => {
-                    const got: usize = @intCast(rrc);
-                    if (got == 0) {
-                        result.failed += 1;
-                        return;
-                    }
-                    rlen += got;
-                },
-                .INTR => continue,
-                else => {
-                    result.failed += 1;
-                    return;
-                },
-            }
-        }
-
-        const t1 = Io.Clock.awake.now(io);
-        if (t0.nanoseconds >= measure_from.nanoseconds and t1.nanoseconds <= stop_at.nanoseconds) {
-            result.completed += depth;
-            if (result.samples.items.len < max_samples_per_conn) {
-                const elapsed: u64 = @intCast(@max(0, t1.nanoseconds - t0.nanoseconds));
-                result.samples.append(gpa, elapsed) catch {};
-            }
-        }
-    }
-}
-
-fn consumeOneResponse(buf: []const u8, expected_body: []const u8) ?usize {
-    const hdr_end = bolt.parse.findHeaderEnd(buf) orelse return null;
-    const body_start = hdr_end + 4;
-    if (buf.len < body_start + expected_body.len) return null;
-    if (!std.mem.startsWith(u8, buf, "HTTP/1.1 200")) return null;
-    const body = buf[body_start .. body_start + expected_body.len];
-    if (!std.mem.eql(u8, body, expected_body)) return null;
-    return body_start + expected_body.len;
 }
