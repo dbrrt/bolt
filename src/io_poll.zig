@@ -54,8 +54,16 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
     defer udp.deinit();
     if (ufd >= 0) udp = server.UdpSlot.init(gpa, ufd) catch return;
 
+    const lfd: posix.fd_t = if (worker_id == 0)
+        srv.bound_lfd
+    else
+        (server.bindListener(srv.bound_addr) orelse -1);
+    defer if (worker_id != 0 and lfd >= 0) {
+        _ = posix.system.close(lfd);
+    };
+
     const inbox_rfd = srv.inbox_rfds[worker_id];
-    pfds[0] = .{ .fd = if (worker_id == 0) srv.bound_lfd else -1, .events = posix.POLL.IN, .revents = 0 };
+    pfds[0] = .{ .fd = lfd, .events = posix.POLL.IN, .revents = 0 };
     pfds[1] = .{ .fd = inbox_rfd, .events = posix.POLL.IN, .revents = 0 };
     pfds[2] = .{ .fd = ufd, .events = posix.POLL.IN, .revents = 0 };
 
@@ -106,9 +114,9 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
             }
         }
 
-        if (worker_id == 0 and (pfds[0].revents & posix.POLL.IN) != 0) {
+        if (lfd >= 0 and (pfds[0].revents & posix.POLL.IN) != 0) {
             while (true) {
-                const rc = posix.system.accept(srv.bound_lfd, null, null);
+                const rc = posix.system.accept(lfd, null, null);
                 if (posix.errno(rc) != .SUCCESS) break;
                 const cfd: posix.fd_t = @intCast(rc);
                 if (!server.configureAcceptedSocket(cfd)) {

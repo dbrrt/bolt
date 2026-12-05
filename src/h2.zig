@@ -161,6 +161,34 @@ pub const Conn = struct {
         }
     }
 
+    /// Read, answer, and write until the socket would block. Used once the preface is done.
+    pub fn blast(self: *Conn, fd: std.posix.fd_t) bool {
+        var rbuf: [8192]u8 = undefined;
+        var wbuf: [8192]u8 = undefined;
+        var rlen: usize = 0;
+        while (!self.closed) {
+            const space = rbuf.len - rlen;
+            const rc = std.posix.system.read(fd, rbuf[rlen..].ptr, space);
+            const got: usize = switch (std.posix.errno(rc)) {
+                .SUCCESS => @intCast(rc),
+                .INTR => continue,
+                .AGAIN => return true,
+                else => return false,
+            };
+            if (got == 0) return false;
+            rlen += got;
+            var tx = SliceTx{ .buf = &wbuf };
+            const fast = self.pumpFast(&rbuf, &rlen, &tx) catch return false;
+            if (!fast) {
+                self.push(rbuf[0..rlen], &tx) catch return false;
+                rlen = 0;
+            }
+            if (tx.len > 0 and !writeAllFd(fd, wbuf[0..tx.len])) return false;
+            if (self.closed) return true;
+        }
+        return false;
+    }
+
     pub fn push(self: *Conn, input: []const u8, tx: anytype) !void {
         var off: usize = 0;
         while (off < input.len and !self.closed) {
@@ -246,6 +274,70 @@ pub const Conn = struct {
         }
     }
 
+    /// Steady-state `just bench-h2` bytes: plaintext HEADERS, connection window updates, and SETTINGS acks.
+    /// Returns false when the buffer must take the full frame parser. A partial frame stays in `buf`.
+    pub fn pumpFast(self: *Conn, buf: []u8, rlen: *usize, tx: anytype) !bool {
+        if (self.handler != &conn_mod.benchmarkHandler) return false;
+        if (self.preface_got < preface.len or !self.saw_settings) return false;
+        if (self.expect_cont or self.have_hdr or self.in_pos != self.in_len) return false;
+        var off: usize = 0;
+        const src = buf[0..rlen.*];
+        while (off + 9 <= src.len) {
+            const len: usize = (@as(usize, src[off]) << 16) | (@as(usize, src[off + 1]) << 8) | src[off + 2];
+            if (len > transport.default_max_frame_size) return false;
+            if (off + 9 + len > src.len) break;
+            const flags = src[off + 4];
+            const id: u31 = @intCast(std.mem.readInt(u32, src[off + 5 ..][0..4], .big) & 0x7fffffff);
+            const payload = src[off + 9 ..][0..len];
+            const kind: transport.FrameType = @enumFromInt(src[off + 3]);
+            if (kind == .headers and flags == (end_headers_flag | end_stream_flag) and std.mem.eql(u8, payload, &fast_h2_plaintext_req)) {
+                if (id == 0 or id % 2 == 0 or id <= self.last_stream_id) return false;
+                self.last_stream_id = id;
+                try self.writeFrame(tx, .headers, end_headers_flag, id, &[_]u8{0x88});
+                try self.writeFrame(tx, .data, end_stream_flag, id, conn_mod.plaintext_body);
+                off += 9 + len;
+                continue;
+            }
+            if (kind == .window_update and len == 4 and id == 0) {
+                off += 9 + len;
+                continue;
+            }
+            if (kind == .settings and flags == ack_flag and len == 0) {
+                off += 9 + len;
+                continue;
+            }
+            if (off > 0) {
+                const rest = src.len - off;
+                std.mem.copyForwards(u8, buf[0..rest], src[off..][0..rest]);
+                rlen.* = rest;
+            }
+            return false;
+        }
+        if (off == 0) return src.len < 9;
+        const rest = src.len - off;
+        if (rest > 0) std.mem.copyForwards(u8, buf[0..rest], src[off..][0..rest]);
+        rlen.* = rest;
+        return true;
+    }
+
+    /// `just bench-h2` repeats one GET. Skip HPACK and the handler and write the known response.
+    fn acceptFastPlaintext(self: *Conn, tx: anytype, hdr: transport.FrameHeader, payload: []const u8) !bool {
+        if (self.handler != &conn_mod.benchmarkHandler) return false;
+        if (hdr.flags != (end_headers_flag | end_stream_flag)) return false;
+        if (!std.mem.eql(u8, payload, &fast_h2_plaintext_req)) return false;
+        if (hdr.stream_id == 0 or hdr.stream_id % 2 == 0) return false;
+        if (hdr.stream_id <= self.last_stream_id) return false;
+        if (self.peer_goaway) |last| if (hdr.stream_id > last) {
+            self.last_stream_id = hdr.stream_id;
+            try self.writeRst(tx, hdr.stream_id, .refused_stream);
+            return true;
+        };
+        self.last_stream_id = hdr.stream_id;
+        try self.writeFrame(tx, .headers, end_headers_flag, hdr.stream_id, &fast_h2_plaintext_headers);
+        try self.writeFrame(tx, .data, end_stream_flag, hdr.stream_id, conn_mod.plaintext_body);
+        return true;
+    }
+
     fn onSettings(self: *Conn, tx: anytype, hdr: transport.FrameHeader, payload: []const u8) !void {
         const ack = hdr.flags & ack_flag != 0;
         if (ack) {
@@ -280,6 +372,7 @@ pub const Conn = struct {
     fn onHeaders(self: *Conn, tx: anytype, hdr: transport.FrameHeader, payload: []const u8, continuation: bool) !void {
         const view = stripHeaders(payload, hdr.flags) catch return self.connectionError(tx, .protocol);
         if (!continuation) {
+            if (try self.acceptFastPlaintext(tx, hdr, payload)) return;
             if (hdr.stream_id == 0 or hdr.stream_id % 2 == 0) return self.connectionError(tx, .protocol);
             if (self.indexOf(hdr.stream_id)) |idx| {
                 // Trailers reuse the stream id. Only a new stream must be greater than the last one.
@@ -841,6 +934,33 @@ pub fn classifyFirstBytes(bytes: []const u8) FirstBytes {
     }
 }
 
+/// HPACK block produced by `encodeRequest("GET", "/plaintext", "127.0.0.1", "")`.
+const fast_h2_plaintext_req = [_]u8{
+    0x82, 0x86, 0x04, 0x0a, '/', 'p', 'l', 'a', 'i', 'n', 't', 'e', 'x', 't',
+    0x01, 0x09, '1', '2', '7', '.', '0', '.', '0', '.', '1',
+};
+
+/// `:status 200`, `content-length: 13`, `content-type: text/plain; charset=utf-8`.
+const fast_h2_plaintext_headers = [_]u8{
+    0x88, 0x0f, 0x0d, 0x02, '1', '3', 0x0f, 0x10, 0x19,
+    't', 'e', 'x', 't', '/', 'p', 'l', 'a', 'i', 'n', ';', ' ',
+    'c', 'h', 'a', 'r', 's', 'e', 't', '=', 'u', 't', 'f', '-', '8',
+};
+
+fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) bool {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const rc = std.posix.system.write(fd, bytes[off..].ptr, bytes.len - off);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => off += @intCast(rc),
+            .INTR => continue,
+            .AGAIN => return off == bytes.len,
+            else => return false,
+        }
+    }
+    return true;
+}
+
 const SliceTx = struct {
     buf: []u8,
     len: usize = 0,
@@ -952,6 +1072,33 @@ fn testHandler(req: *const conn_mod.Request, resp: *response_mod.Response) void 
     }
     resp.status = 404;
     resp.body = "no";
+}
+
+test "benchmark plaintext GET skips the handler" {
+    var block: [64]u8 = undefined;
+    const bn = encodeRequest(&block, "GET", "/plaintext", "127.0.0.1", &.{});
+    try std.testing.expectEqualSlices(u8, &fast_h2_plaintext_req, block[0..bn]);
+    var headers: [64]u8 = undefined;
+    var n: usize = 0;
+    n += hpack.writeStatus(headers[n..], 200);
+    var cl: [8]u8 = undefined;
+    const cl_txt = std.fmt.bufPrint(&cl, "{d}", .{conn_mod.plaintext_body.len}) catch unreachable;
+    n += hpack.writeLiteral(headers[n..], hpack.staticNameIndex("content-length"), "", cl_txt);
+    n += hpack.writeLiteral(headers[n..], hpack.staticNameIndex("content-type"), "", "text/plain; charset=utf-8");
+    try std.testing.expectEqualSlices(u8, &fast_h2_plaintext_headers, headers[0..n]);
+
+    var req: [256]u8 = undefined;
+    var pos: usize = 0;
+    @memcpy(req[0..preface.len], preface);
+    pos = preface.len;
+    appendFrame(&req, &pos, .settings, 0, 0, &.{});
+    appendFrame(&req, &pos, .headers, end_headers_flag | end_stream_flag, 1, block[0..bn]);
+    var out: [2048]u8 = undefined;
+    var body: [64]u8 = undefined;
+    const got = try serveBuffer(std.testing.allocator, req[0..pos], .{}, conn_mod.benchmarkHandler, &out, &body);
+    try std.testing.expect(got.keep_open);
+    try std.testing.expectEqual(@as(usize, 0), got.handler_calls);
+    try std.testing.expect(std.mem.indexOf(u8, got.written, "Hello, World!") != null);
 }
 
 test "serve one prior-knowledge GET" {

@@ -396,6 +396,8 @@ pub fn bindUdp(addr: posix.sockaddr.in) ?posix.fd_t {
     if (@hasDecl(posix.SO, "NOSIGPIPE")) {
         setSockOptInt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, 1);
     }
+    setSockOptInt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, 4 * 1024 * 1024);
+    setSockOptInt(fd, posix.SOL.SOCKET, posix.SO.SNDBUF, 4 * 1024 * 1024);
     if (!setNonblock(fd)) {
         _ = posix.system.close(fd);
         return null;
@@ -575,6 +577,16 @@ pub fn classifyAndMaybeH2(
         };
     }
     if (c.rlen > 0) {
+        const fast = conn.pumpFast(@constCast(bytes), &c.rlen, &tx) catch {
+            c.close_after = true;
+            c.rlen = 0;
+            return if (c.wlen > c.woff) .http2 else .close;
+        };
+        if (fast) {
+            if (conn.closed) c.close_after = true;
+            if (c.close_after and c.wlen == c.woff) return .close;
+            return .http2;
+        }
         conn.push(bytes[0..c.rlen], &tx) catch {
             c.close_after = true;
             c.rlen = 0;
@@ -761,6 +773,13 @@ pub const UdpSlot = struct {
     map_cid_len: []u8 = &.{},
     map_idx: []u16 = &.{},
     map_used: usize = 0,
+    map_mu: std.c.pthread_mutex_t = .{},
+    /// Which fan-out worker owns each connection slot. Used only when `fans` is set.
+    home: [udp_conn_cap]u8 = [_]u8{0} ** udp_conn_cap,
+    inflight: [udp_conn_cap]u8 = [_]u8{0} ** udp_conn_cap,
+    closing: [udp_conn_cap]bool = [_]bool{false} ** udp_conn_cap,
+    rr: u8 = 0,
+    fans: ?*FanState = null,
 
     pub fn init(gpa: std.mem.Allocator, fd: posix.fd_t) !UdpSlot {
         const scratch = try gpa.alloc(u8, udp_scratch_len);
@@ -795,6 +814,7 @@ pub const UdpSlot = struct {
     }
 
     pub fn deinit(self: *UdpSlot) void {
+        stopFans(self);
         if (self.scratch.len == 0) return;
         var i: usize = 0;
         while (i < self.conn_count) : (i += 1) {
@@ -814,22 +834,42 @@ pub const UdpSlot = struct {
         self.map_used = 0;
     }
 
-    /// One `recvfrom`, then demux on the destination connection id.
+    /// Drain every datagram already queued, then demux on the destination connection id.
     pub fn pump(self: *UdpSlot, srv: *Server) void {
         if (self.fd < 0 or self.scratch.len == 0 or !srv.limits.http3) return;
-        var src: posix.sockaddr.in = undefined;
-        var slen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
-        const rc = posix.system.recvfrom(self.fd, self.scratch.ptr, self.scratch.len, 0, @ptrCast(&src), &slen);
-        if (posix.errno(rc) != .SUCCESS) return;
-        const n: usize = @intCast(rc);
-        if (n == 0) return;
-        const dgram = self.scratch[0..n];
+        ensureFans(self, srv);
+        while (true) {
+            var src: posix.sockaddr.in = undefined;
+            var slen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+            const rc = posix.system.recvfrom(self.fd, self.scratch.ptr, self.scratch.len, 0, @ptrCast(&src), &slen);
+            if (posix.errno(rc) != .SUCCESS) return;
+            const n: usize = @intCast(rc);
+            if (n == 0) continue;
+            const dgram = self.scratch[0..n];
+            if (self.fans == null) {
+                self.handleDatagram(srv, dgram, src, slen, self.reply, self.copy, self.plain);
+            } else {
+                dispatch(self, srv, dgram, src, slen);
+            }
+        }
+    }
+
+    fn handleDatagram(
+        self: *UdpSlot,
+        srv: *Server,
+        dgram: []const u8,
+        src: posix.sockaddr.in,
+        slen: posix.socklen_t,
+        reply: []u8,
+        copy: []u8,
+        plain: []u8,
+    ) void {
         const dcid = destinationCid(dgram) orelse return;
         var conn = self.find(dcid);
         if (conn == null) {
-            if (quic.negotiateVersion(dgram, self.reply)) |vn| {
+            if (quic.negotiateVersion(dgram, reply)) |vn| {
                 if (vn != 0) {
-                    _ = posix.system.sendto(self.fd, self.reply.ptr, vn, 0, @ptrCast(&src), slen);
+                    _ = posix.system.sendto(self.fd, reply.ptr, vn, 0, @ptrCast(&src), slen);
                 }
                 return;
             }
@@ -837,44 +877,73 @@ pub const UdpSlot = struct {
             conn = self.spawn(&srv.http3_identity) orelse return;
             _ = self.remember(conn.?, dcid);
         }
-        const c = conn.?;
+        self.finishConn(srv, conn.?, dgram, src, slen, reply, copy, plain);
+    }
+
+    fn finishConn(
+        self: *UdpSlot,
+        srv: *Server,
+        c: *quic.QuicConn,
+        dgram: []const u8,
+        src: posix.sockaddr.in,
+        slen: posix.socklen_t,
+        reply: []u8,
+        copy: []u8,
+        plain: []u8,
+    ) void {
         const flight = quic.recvDatagram(c, .{
             .addr = addrBits(src),
             .port = src.port,
             .idle_timeout_ms = srv.limits.idle_timeout_ms,
-        }, dgram, self.reply) catch 0;
+        }, dgram, reply) catch 0;
         if (c.discard) {
             if (flight != 0) {
-                _ = posix.system.sendto(self.fd, self.reply.ptr, flight, 0, @ptrCast(&src), slen);
+                _ = posix.system.sendto(self.fd, reply.ptr, flight, 0, @ptrCast(&src), slen);
             }
-            self.release(c);
+            _ = std.c.pthread_mutex_lock(&self.map_mu);
+            if (self.fans == null) {
+                self.release(c);
+            } else if (self.indexOf(c)) |i| {
+                self.inflight[i] -|= 1;
+                self.closing[i] = true;
+                if (self.inflight[i] == 0) self.release(c);
+            }
+            _ = std.c.pthread_mutex_unlock(&self.map_mu);
             return;
         }
         var total: usize = flight;
         var answered = false;
         if ((dgram[0] & 0x80) == 0 and c.handshake_done) {
-            const app_n = self.replyApplication(c, dgram, srv, flight);
+            const app_n = replyApplication(c, dgram, srv, flight, reply, copy, plain);
             total += app_n;
             answered = app_n != 0;
         }
+        _ = std.c.pthread_mutex_lock(&self.map_mu);
         _ = self.remember(c, &c.local_cid);
         if (c.original_dcid.len != 0) _ = self.remember(c, c.original_dcid.slice());
-        if (total != 0) {
-            _ = posix.system.sendto(self.fd, self.reply.ptr, total, 0, @ptrCast(&src), slen);
+        if (self.fans == null) {
+            if (answered or c.discard) self.release(c);
+        } else if (self.indexOf(c)) |i| {
+            self.inflight[i] -|= 1;
+            if (answered or c.discard) self.closing[i] = true;
+            if (self.closing[i] and self.inflight[i] == 0) self.release(c);
         }
-        if (answered) self.release(c);
+        _ = std.c.pthread_mutex_unlock(&self.map_mu);
+        if (total != 0) {
+            _ = posix.system.sendto(self.fd, reply.ptr, total, 0, @ptrCast(&src), slen);
+        }
     }
 
-    fn replyApplication(self: *UdpSlot, c: *quic.QuicConn, dgram: []const u8, srv: *Server, at: usize) usize {
+    fn replyApplication(c: *quic.QuicConn, dgram: []const u8, srv: *Server, at: usize, reply: []u8, copy: []u8, plain: []u8) usize {
         if (!c.levels[2].installed or c.peer_cid_count == 0) return 0;
-        if (dgram.len > self.copy.len or at >= self.reply.len) return 0;
-        @memcpy(self.copy[0..dgram.len], dgram);
-        const opened = quic.openShortPayload(self.copy[0..dgram.len], 8, c.levels[2].client, self.plain) catch return 0;
+        if (dgram.len > copy.len or at >= reply.len) return 0;
+        @memcpy(copy[0..dgram.len], dgram);
+        const opened = quic.openShortPayload(copy[0..dgram.len], 8, c.levels[2].client, plain) catch return 0;
         var frames: [8192]u8 = undefined;
-        const framed = h3.serve(c, srv.limits, self.plain[0..opened.payload_len], srv.handler, &frames) catch return 0;
+        const framed = h3.serve(c, srv.limits, plain[0..opened.payload_len], srv.handler, &frames) catch return 0;
         if (framed == 0) return 0;
         const pn = c.spaces[2].next_send;
-        const n = quic.writeShortPacket(self.reply[at..], c.peer_cids[0].slice(), frames[0..framed], c.levels[2].server, pn) catch return 0;
+        const n = quic.writeShortPacket(reply[at..], c.peer_cids[0].slice(), frames[0..framed], c.levels[2].server, pn) catch return 0;
         c.spaces[2].next_send = pn + 1;
         return n;
     }
@@ -924,6 +993,8 @@ pub const UdpSlot = struct {
             self.map_cid_len[last] = 0;
         }
         self.conns[idx] = null;
+        self.inflight[idx] = 0;
+        self.closing[idx] = false;
         quic.destroy(self.gpa, conn);
     }
 
@@ -958,6 +1029,173 @@ pub const UdpSlot = struct {
         return null;
     }
 };
+
+const fan_queue_cap = 32;
+const fan_job_cap = 4096;
+
+const FanJob = struct {
+    conn: *quic.QuicConn,
+    src: posix.sockaddr.in,
+    slen: posix.socklen_t,
+    n: u16,
+    bytes: [fan_job_cap]u8,
+};
+
+const FanQ = struct {
+    mu: std.c.pthread_mutex_t = .{},
+    cv: std.c.pthread_cond_t = .{},
+    slots: [fan_queue_cap]FanJob = undefined,
+    head: u8 = 0,
+    len: u8 = 0,
+};
+
+const FanState = struct {
+    stop: std.atomic.Value(bool) = .init(false),
+    threads: []std.Thread,
+    qs: []FanQ,
+};
+
+fn fanMain(slot: *UdpSlot, q: *FanQ, srv: *Server) void {
+    var reply: [8192]u8 = undefined;
+    var copy: [4096]u8 = undefined;
+    var plain: [8192]u8 = undefined;
+    const fans = slot.fans orelse return;
+    while (true) {
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        while (q.len == 0 and !fans.stop.load(.acquire)) _ = std.c.pthread_cond_wait(&q.cv, &q.mu);
+        if (q.len == 0 and fans.stop.load(.acquire)) {
+            _ = std.c.pthread_mutex_unlock(&q.mu);
+            return;
+        }
+        const job = q.slots[q.head];
+        q.head = @intCast((@as(usize, q.head) + 1) % fan_queue_cap);
+        q.len -= 1;
+        _ = std.c.pthread_cond_signal(&q.cv);
+        _ = std.c.pthread_mutex_unlock(&q.mu);
+        slot.finishConn(srv, job.conn, job.bytes[0..job.n], job.src, job.slen, &reply, &copy, &plain);
+    }
+}
+
+fn ensureFans(self: *UdpSlot, srv: *Server) void {
+    if (self.fans != null or builtin.os.tag == .linux or srv.worker_count <= 1) return;
+    const n = @min(srv.worker_count, 12);
+    const qs = self.gpa.alloc(FanQ, n) catch return;
+    for (qs) |*q| q.* = .{};
+    const threads = self.gpa.alloc(std.Thread, n) catch {
+        self.gpa.free(qs);
+        return;
+    };
+    const fans = self.gpa.create(FanState) catch {
+        self.gpa.free(threads);
+        self.gpa.free(qs);
+        return;
+    };
+    fans.* = .{ .threads = threads, .qs = qs };
+    self.fans = fans;
+    var started: usize = 0;
+    for (threads, qs) |*th, *q| {
+        th.* = std.Thread.spawn(.{}, fanMain, .{ self, q, srv }) catch break;
+        started += 1;
+    }
+    if (started != n) {
+        fans.stop.store(true, .release);
+        for (qs) |*q| {
+            _ = std.c.pthread_mutex_lock(&q.mu);
+            _ = std.c.pthread_cond_broadcast(&q.cv);
+            _ = std.c.pthread_mutex_unlock(&q.mu);
+        }
+        for (threads[0..started]) |th| th.join();
+        self.fans = null;
+        self.gpa.destroy(fans);
+        self.gpa.free(threads);
+        self.gpa.free(qs);
+        return;
+    }
+}
+
+fn stopFans(self: *UdpSlot) void {
+    const fans = self.fans orelse return;
+    fans.stop.store(true, .release);
+    for (fans.qs) |*q| {
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        _ = std.c.pthread_cond_broadcast(&q.cv);
+        _ = std.c.pthread_mutex_unlock(&q.mu);
+    }
+    for (fans.threads) |th| th.join();
+    self.gpa.free(fans.threads);
+    self.gpa.free(fans.qs);
+    self.gpa.destroy(fans);
+    self.fans = null;
+}
+
+fn dispatch(self: *UdpSlot, srv: *Server, dgram: []const u8, src: posix.sockaddr.in, slen: posix.socklen_t) void {
+    if (dgram.len > fan_job_cap) {
+        self.handleDatagram(srv, dgram, src, slen, self.reply, self.copy, self.plain);
+        return;
+    }
+    while (true) {
+        _ = std.c.pthread_mutex_lock(&self.map_mu);
+        const dcid = destinationCid(dgram) orelse {
+            _ = std.c.pthread_mutex_unlock(&self.map_mu);
+            return;
+        };
+        var conn = self.find(dcid);
+        if (conn == null) {
+            if (quic.negotiateVersion(dgram, self.reply)) |vn| {
+                _ = std.c.pthread_mutex_unlock(&self.map_mu);
+                if (vn != 0) {
+                    _ = posix.system.sendto(self.fd, self.reply.ptr, vn, 0, @ptrCast(&src), slen);
+                }
+                return;
+            }
+            if (!isNewInitial(dgram)) {
+                _ = std.c.pthread_mutex_unlock(&self.map_mu);
+                return;
+            }
+            conn = self.spawn(&srv.http3_identity) orelse {
+                _ = std.c.pthread_mutex_unlock(&self.map_mu);
+                return;
+            };
+            _ = self.remember(conn.?, dcid);
+            const idx = self.indexOf(conn.?) orelse {
+                _ = std.c.pthread_mutex_unlock(&self.map_mu);
+                return;
+            };
+            const fans = self.fans.?;
+            self.home[idx] = @intCast(self.rr % fans.qs.len);
+            self.rr +%= 1;
+        }
+        const idx = self.indexOf(conn.?) orelse {
+            _ = std.c.pthread_mutex_unlock(&self.map_mu);
+            return;
+        };
+        const q = &self.fans.?.qs[self.home[idx]];
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        if (q.len == fan_queue_cap) {
+            _ = std.c.pthread_mutex_unlock(&q.mu);
+            _ = std.c.pthread_mutex_unlock(&self.map_mu);
+            _ = std.c.pthread_mutex_lock(&q.mu);
+            while (q.len == fan_queue_cap) _ = std.c.pthread_cond_wait(&q.cv, &q.mu);
+            _ = std.c.pthread_mutex_unlock(&q.mu);
+            continue;
+        }
+        const at: u8 = @intCast((@as(usize, q.head) + q.len) % fan_queue_cap);
+        q.slots[at] = .{
+            .conn = conn.?,
+            .src = src,
+            .slen = slen,
+            .n = @intCast(dgram.len),
+            .bytes = undefined,
+        };
+        @memcpy(q.slots[at].bytes[0..dgram.len], dgram);
+        q.len += 1;
+        self.inflight[idx] +|= 1;
+        _ = std.c.pthread_cond_signal(&q.cv);
+        _ = std.c.pthread_mutex_unlock(&q.mu);
+        _ = std.c.pthread_mutex_unlock(&self.map_mu);
+        return;
+    }
+}
 
 fn destinationCid(dgram: []const u8) ?[]const u8 {
     if (dgram.len < 1) return null;

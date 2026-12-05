@@ -11,6 +11,14 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
     const kq = std.Io.Kqueue.createFileDescriptor() catch return;
     defer _ = posix.system.close(kq);
 
+    const lfd: posix.fd_t = if (worker_id == 0)
+        srv.bound_lfd
+    else
+        (server.bindListener(srv.bound_addr) orelse -1);
+    defer if (worker_id != 0 and lfd >= 0) {
+        _ = posix.system.close(lfd);
+    };
+
     const gpa = std.heap.page_allocator;
     var slab = server.ConnSlab.init(gpa, server.max_conns) catch return;
     defer slab.deinit();
@@ -32,9 +40,9 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
     defer gpa.free(stream_buf);
     var stream_owner: ?usize = null;
 
-    if (worker_id == 0 and srv.bound_lfd >= 0) {
+    if (lfd >= 0) {
         const add_listen = [1]posix.Kevent{.{
-            .ident = @intCast(srv.bound_lfd),
+            .ident = @intCast(lfd),
             .filter = std.c.EVFILT.READ,
             .flags = std.c.EV.ADD | std.c.EV.ENABLE,
             .fflags = 0,
@@ -138,7 +146,7 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
 
             if (ev.udata == server.listen_tag) {
                 while (true) {
-                    const rc = posix.system.accept(srv.bound_lfd, null, null);
+                    const rc = posix.system.accept(lfd, null, null);
                     if (posix.errno(rc) != .SUCCESS) break;
                     const cfd: posix.fd_t = @intCast(rc);
                     if (!server.configureAcceptedSocket(cfd)) {
@@ -187,7 +195,11 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
 
             if (!dead and ev.filter == std.c.EVFILT.READ) {
                 const was_incomplete = (c.incomplete_since_ms != 0);
-                if (!server.readAndProcessConn(
+                if (phases[slot] == 2) {
+                    if (h2s[slot]) |hc| {
+                        if (!hc.blast(c.fd)) dead = true;
+                    } else dead = true;
+                } else if (!server.readAndProcessConn(
                     gpa,
                     slot,
                     c,

@@ -110,6 +110,7 @@ fn h2Connection(
     var next_id: u32 = 1;
     var rbuf: [32768]u8 = undefined;
     var rlen: usize = 0;
+    var pending_window: u32 = 0;
     while (true) {
         const t0 = Io.Clock.awake.now(io);
         if (t0.nanoseconds >= stop_at.nanoseconds) break;
@@ -118,6 +119,12 @@ fn h2Connection(
         var slots: [8]H2Slot = undefined;
         var batch: [1024]u8 = undefined;
         var pos: usize = 0;
+        if (pending_window > 0) {
+            var win: [4]u8 = undefined;
+            std.mem.writeInt(u32, &win, pending_window, .big);
+            h2.appendFrame(&batch, &pos, .window_update, 0, 0, &win);
+            pending_window = 0;
+        }
         const nstream = @min(depth, slots.len);
         for (0..nstream) |i| {
             const id: u31 = @intCast(next_id);
@@ -137,7 +144,7 @@ fn h2Connection(
             var i = cursor;
             if (h2.nextFrame(rbuf[0..rlen], &i)) |fr| {
                 cursor = i;
-                noteFrame(fd, fr, slots[0..nstream], &done, &good);
+                noteFrame(fd, fr, slots[0..nstream], &done, &good, &pending_window);
                 continue;
             }
             if (cursor > 0) {
@@ -188,7 +195,7 @@ fn h2Connection(
     }
 }
 
-fn noteFrame(fd: posix.fd_t, fr: h2.Parsed, slots: []H2Slot, done: *usize, good: *usize) void {
+fn noteFrame(fd: posix.fd_t, fr: h2.Parsed, slots: []H2Slot, done: *usize, good: *usize, pending_window: *u32) void {
     if (fr.kind == .settings and (fr.flags & 0x1) == 0) {
         var frame: [9]u8 = undefined;
         var n: usize = 0;
@@ -196,12 +203,7 @@ fn noteFrame(fd: posix.fd_t, fr: h2.Parsed, slots: []H2Slot, done: *usize, good:
         _ = writeAllFd(fd, frame[0..n]);
     }
     if (fr.kind == .data and fr.payload.len > 0) {
-        var win: [4]u8 = undefined;
-        std.mem.writeInt(u32, &win, @intCast(fr.payload.len), .big);
-        var frame: [13]u8 = undefined;
-        var n: usize = 0;
-        h2.appendFrame(&frame, &n, .window_update, 0, 0, &win);
-        _ = writeAllFd(fd, frame[0..n]);
+        pending_window.* +|= @intCast(fr.payload.len);
     }
     var slot: ?*H2Slot = null;
     for (slots) |*s| {

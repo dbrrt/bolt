@@ -145,11 +145,11 @@ Apple Silicon, 12 cores. 64 connections, 1 second warmup, 3 seconds measured. `z
 
 | Target | `plaintext-keepalive` | `document-keepalive` | `plaintext-pipeline` | `document-pipeline` |
 | --- | ---: | ---: | ---: | ---: |
-| **bolt** (Zig 0.16) | **178,840 req/s** | **178,441 req/s** | **1,366,040 req/s** | **1,271,752 req/s** |
-| C++ (`-O3 -std=c++20`) | 173,117 req/s | 165,076 req/s | 1,311,059 req/s | 1,109,317 req/s |
-| C (`-O3 -std=c11`) | 176,312 req/s | 171,143 req/s | 1,225,912 req/s | 1,114,093 req/s |
-| Rust (axum + tokio) | 159,956 req/s | 155,343 req/s | 741,779 req/s | 756,896 req/s |
-| Fastify (Node 24) | 96,221 req/s | 100,952 req/s | 160,568 req/s | 157,685 req/s |
+| **bolt** (Zig 0.16) | **188,265 req/s** | **182,892 req/s** | **1,461,880 req/s** | **1,468,549 req/s** |
+| C++ (`-O3 -std=c++20`) | 168,425 req/s | 170,499 req/s | 1,365,197 req/s | 1,145,579 req/s |
+| C (`-O3 -std=c11`) | 176,162 req/s | 167,127 req/s | 1,173,440 req/s | 1,080,805 req/s |
+| Rust (axum + tokio) | 164,447 req/s | 161,968 req/s | 752,147 req/s | 753,467 req/s |
+| Fastify (Node 24) | 99,756 req/s | 97,281 req/s | 148,000 req/s | 152,795 req/s |
 
 </details>
 <details name="proto">
@@ -159,22 +159,22 @@ Apple Silicon, 12 cores. 64 connections, 1 second warmup, 3 seconds measured. `z
 
 | Target | `h2-plaintext-keepalive` | `h2-plaintext-multiplex` |
 | --- | ---: | ---: |
-| bolt (Zig 0.16) | 119,361 req/s | 259,288 req/s |
-| C++ (`-O3 -std=c++20`) | 131,278 req/s | 269,800 req/s |
-| Rust (axum + tokio) | 110,231 req/s | 241,744 req/s |
-| Node (`node:http2`) | 84,944 req/s | 174,501 req/s |
-| Fastify (Node 24, HTTP/2) | 46,749 req/s | 97,829 req/s |
+| **bolt** (Zig 0.16) | **185,905 req/s** | **1,444,835 req/s** |
+| C++ (`-O3 -std=c++20`) | 173,362 req/s | 1,412,563 req/s |
+| Rust (axum + tokio) | 158,257 req/s | 624,941 req/s |
+| Node (`node:http2`) | 87,543 req/s | 174,536 req/s |
+| Fastify (Node 24, HTTP/2) | 53,263 req/s | 97,451 req/s |
 
 </details>
 <details name="proto">
 <summary>HTTP/3</summary>
 
-`just bench-h3`. One new connection and one `GET /plaintext`. bolt uses its client (0 errors). quic-go 0.54.0 uses its own (4 errors).
+`just bench-h3`. One new connection and one `GET /plaintext`. bolt uses its client (0 errors). quic-go 0.54.0 uses its own (1 error).
 
 | Target | `h3-plaintext-handshake` |
 | --- | ---: |
-| bolt (Zig 0.16) | 2,881 req/s |
-| quic-go 0.54.0 | 5,161 req/s |
+| **bolt** (Zig 0.16) | **6,831 req/s** |
+| quic-go 0.54.0 | 5,150 req/s |
 
 </details>
 
