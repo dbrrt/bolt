@@ -19,7 +19,7 @@
 
 [bolt](https://github.com/dbrrt/bolt) takes an IPv4 address, a port, and a handler. Parsing and writing use buffers the connection already owns. Linux uses `io_uring`, macOS uses `kqueue`, and other targets use `poll`. Keep-alive, pipelining, chunked bodies, and `Expect: 100-continue` are implemented. Ambiguous framing is rejected before the handler runs.
 
-The same listener serves HTTP/1.1 and cleartext prior-knowledge HTTP/2. A TLS client hello on that port is refused. `zig build rank` is still the four HTTP/1.1 workloads. `zig build rank -- --protocol h2` prints an HTTP/2 measurement and is not a speed claim. HTTP/3 over QUIC is specified and is the next wave to implement ([spec](specs/004-http3-quic/spec.md)). After it: TCP TLS ([spec](specs/005-tcp-tls/spec.md)), a client ([spec](specs/006-client-api/spec.md)), and QUIC extensions ([spec](specs/007-quic-extensions/spec.md)). Unary gRPC on cleartext HTTP/2 and, once HTTP/3 can send trailers, on QUIC is specified ([spec](specs/008-grpc/spec.md)) and is not implemented.
+The same listener serves HTTP/1.1 and cleartext prior-knowledge HTTP/2. A TLS client hello on that port is refused. `zig build rank` is still the four HTTP/1.1 workloads. `zig build rank -- --protocol h2` prints an HTTP/2 measurement and is not a speed claim. HTTP/3 over QUIC is off unless the operator passes `--http3` ([spec](specs/004-http3-quic/spec.md)). `just bench-h3` is a local handshake measurement and is not a speed claim. After it: TCP TLS ([spec](specs/005-tcp-tls/spec.md)), a client ([spec](specs/006-client-api/spec.md)), and QUIC extensions ([spec](specs/007-quic-extensions/spec.md)). Unary gRPC on cleartext HTTP/2 and, once HTTP/3 can send trailers, on QUIC is specified ([spec](specs/008-grpc/spec.md)) and is not implemented.
 
 `build.zig.zon` is version `0.0.0`. `zig fetch --save` pins the commit it resolves.
 
@@ -128,34 +128,55 @@ zig build test
 | Recipe | Description |
 | --- | --- |
 | `just dev [address] [port]` | ReleaseFast example server. Defaults to `127.0.0.1:8080` |
-| `just bench` | Measure bolt, C, C++, Rust (axum), and Fastify on HTTP/1.1 |
-| `just bench-h2` | Cleartext HTTP/2 side by side: bolt, Node, C++, Rust (axum), and Fastify. A local measurement, not a ranking claim |
+| `just bench` | HTTP/1.1 sample |
+| `just bench-h2` | Cleartext HTTP/2 sample |
+| `just bench-h3` | HTTP/3 handshake sample |
 | `zig build test` | Framing, pipelining, keep-alive, chunked bodies, smuggling rejection |
 | `zig build rank` | Linux ranking report ([contract](specs/001-fast-http-library/contracts/ranking.md)) |
 
 ## Benchmarks
 
-Linux is the ranking platform (`zig build rank`). This table is one local `just bench` on Apple Silicon (12 cores): 64 connections, 1 second warmup, 3 seconds measured. Keep-alive sends one request at a time. Pipeline sends 8 requests per connection. A response counts only as `HTTP/1.1 200` with the expected body.
+Apple Silicon, 12 cores. 64 connections, 1 second warmup, 3 seconds measured. `zig build rank` on Linux is the ranking report. These samples are not a speed claim.
+
+<details name="proto" open>
+<summary>HTTP/1</summary>
+
+`just bench`. Keep-alive is one request. Pipeline is 8. A response counts only as `HTTP/1.1 200` with the expected body. 0 errors.
 
 | Target | `plaintext-keepalive` | `document-keepalive` | `plaintext-pipeline` | `document-pipeline` |
 | --- | ---: | ---: | ---: | ---: |
-| **bolt** (Zig 0.16) | **206,608 req/s** | **207,515 req/s** | **1,620,096 req/s** | **1,638,301 req/s** |
-| C++ (`-O3 -std=c++20`) | 184,427 req/s | 181,082 req/s | 1,433,843 req/s | 1,282,760 req/s |
-| C (`-O3 -std=c11`) | 181,181 req/s | 183,045 req/s | 1,356,827 req/s | 1,364,779 req/s |
-| Rust (axum + tokio) | 163,269 req/s | 162,234 req/s | 770,016 req/s | 767,669 req/s |
-| Fastify (Node 24) | 126,195 req/s | 119,832 req/s | 187,019 req/s | 180,152 req/s |
+| **bolt** (Zig 0.16) | **178,840 req/s** | **178,441 req/s** | **1,366,040 req/s** | **1,271,752 req/s** |
+| C++ (`-O3 -std=c++20`) | 173,117 req/s | 165,076 req/s | 1,311,059 req/s | 1,109,317 req/s |
+| C (`-O3 -std=c11`) | 176,312 req/s | 171,143 req/s | 1,225,912 req/s | 1,114,093 req/s |
+| Rust (axum + tokio) | 159,956 req/s | 155,343 req/s | 741,779 req/s | 756,896 req/s |
+| Fastify (Node 24) | 96,221 req/s | 100,952 req/s | 160,568 req/s | 157,685 req/s |
 
-`just bench-h2` is a local cleartext prior-knowledge HTTP/2 measurement on the same machine and load: 64 connections, 1 second warmup, 3 seconds measured. Keep-alive uses one stream at a time. Multiplex uses 8 streams on the connection. A sample counts only when the status is 200 and the body is `Hello, World!`. This table is not a ranking claim, and `zig build rank` is unchanged.
+</details>
+<details name="proto">
+<summary>HTTP/2</summary>
 
-The C server from `just bench` speaks HTTP/1.1 only. The C++ HTTP/2 server is a specialized prior-knowledge bench server, the same kind of program as the HTTP/1.1 C++ server. Node uses `node:http2`. Fastify listens with `--http2`. Rust is axum with the `http2` feature. Errors on this run were 0. `just bench-h2` also prints p99.
+`just bench-h2`. Cleartext prior knowledge. One stream, then 8. Status 200 and body `Hello, World!`. 0 errors.
 
 | Target | `h2-plaintext-keepalive` | `h2-plaintext-multiplex` |
 | --- | ---: | ---: |
-| bolt (Zig 0.16) | 112,758 req/s | 251,629 req/s |
-| C++ (`-O3 -std=c++20`) | 127,491 req/s | 247,789 req/s |
-| Rust (axum + tokio) | 105,397 req/s | 235,955 req/s |
-| Node (`node:http2`) | 79,483 req/s | 177,216 req/s |
-| Fastify (Node 24, HTTP/2) | 46,067 req/s | 97,776 req/s |
+| bolt (Zig 0.16) | 119,361 req/s | 259,288 req/s |
+| C++ (`-O3 -std=c++20`) | 131,278 req/s | 269,800 req/s |
+| Rust (axum + tokio) | 110,231 req/s | 241,744 req/s |
+| Node (`node:http2`) | 84,944 req/s | 174,501 req/s |
+| Fastify (Node 24, HTTP/2) | 46,749 req/s | 97,829 req/s |
+
+</details>
+<details name="proto">
+<summary>HTTP/3</summary>
+
+`just bench-h3`. One new connection and one `GET /plaintext`. bolt uses its client (0 errors). quic-go 0.54.0 uses its own (4 errors).
+
+| Target | `h3-plaintext-handshake` |
+| --- | ---: |
+| bolt (Zig 0.16) | 2,881 req/s |
+| quic-go 0.54.0 | 5,161 req/s |
+
+</details>
 
 ## License
 
