@@ -11,6 +11,7 @@ pub fn main(init: std.process.Init) !void {
     var address_text: []const u8 = default_address;
     var port: u16 = default_port;
     var backend: bolt.Backend = .auto;
+    var http3 = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -35,9 +36,11 @@ pub fn main(init: std.process.Init) !void {
             } else {
                 return error.BadBackend;
             }
+        } else if (std.mem.eql(u8, arg, "--http3")) {
+            http3 = true;
         } else if (std.mem.eql(u8, arg, "--help")) {
             std.log.info(
-                "usage: bolt [--address {s}] [--port {d}] [--backend auto|poll|kqueue|io_uring]",
+                "usage: bolt [--address {s}] [--port {d}] [--backend auto|poll|kqueue|io_uring] [--http3]",
                 .{ default_address, default_port },
             );
             return;
@@ -47,12 +50,34 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var srv = bolt.Server.init(address_text, port, &bolt.benchmarkHandler, .{});
+    var limits: bolt.Limits = .{};
+    if (http3) {
+        limits.http3 = true;
+        limits.http3_cert_pem = try readPem(arena, init.io, "src/fixtures/http3_cert.pem");
+        limits.http3_key_pem = try readPem(arena, init.io, "src/fixtures/http3_key.pem");
+    }
+    var srv = bolt.Server.init(address_text, port, &bolt.benchmarkHandler, limits);
     srv.backend = backend;
 
-    std.log.info(
-        "benchmark server on http://{s}:{d}/  GET /plaintext  GET /document",
-        .{ address_text, port },
-    );
+    if (http3) {
+        std.log.info(
+            "benchmark server on https://{s}:{d}/  HTTP/3  GET /plaintext  GET /document",
+            .{ address_text, port },
+        );
+    } else {
+        std.log.info(
+            "benchmark server on http://{s}:{d}/  GET /plaintext  GET /document",
+            .{ address_text, port },
+        );
+    }
     try srv.run();
+}
+
+fn readPem(arena: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const buf = try arena.alloc(u8, 4096);
+    const n = try file.readPositionalAll(io, buf, 0);
+    if (n == 0 or n == buf.len) return error.Crypto;
+    return buf[0..n];
 }

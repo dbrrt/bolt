@@ -3,7 +3,13 @@ const posix = std.posix;
 const conn = @import("conn.zig");
 const server = @import("server.zig");
 const h2 = @import("h2.zig");
+const h3 = @import("h3.zig");
+const h3_fixture = @import("h3_fixture.zig");
+const h3_test_client = @import("h3_test_client.zig");
 const hpack = @import("hpack.zig");
+const qpack = @import("qpack.zig");
+const quic = @import("quic.zig");
+const quic_tls = @import("quic_tls.zig");
 const transport = @import("transport.zig");
 
 const large_static_asset = [_]u8{'A'} ** 65536;
@@ -1219,6 +1225,748 @@ test "HTTP/2 listener: several workers and a second stream on the same connectio
     var buf2: [2048]u8 = undefined;
     const n2 = try readFor(fd, &buf2, "Hello, World!");
     try std.testing.expect(std.mem.indexOf(u8, buf2[0..n2], "Hello, World!") != null);
+}
+
+threadlocal var h3_seen: [96]u8 = undefined;
+threadlocal var h3_seen_len: usize = 0;
+
+fn h3Capture(req: *const conn.Request, resp: *conn.Response) void {
+    const host = req.header("host") orelse "";
+    if (req.header(":method") != null or req.header(":path") != null or req.header(":scheme") != null or req.header(":authority") != null) {
+        h3_seen_len = 0;
+        resp.body = "";
+        return;
+    }
+    const line = std.fmt.bufPrint(&h3_seen, "{s} {s} {s} {s}", .{
+        @tagName(req.method),
+        req.target,
+        host,
+        @tagName(req.version),
+    }) catch unreachable;
+    h3_seen_len = line.len;
+    resp.body = conn.plaintext_body;
+}
+
+test "HTTP/3 one retrieval and HTTP/1.1 still answers while UDP stays unbound" {
+    var body: [64]u8 = undefined;
+    const got = try h3_test_client.get(h3Capture, "/plaintext", "localhost", &body);
+    try std.testing.expectEqual(@as(u16, 200), got.status);
+    try std.testing.expectEqualStrings(conn.plaintext_body, got.body);
+    try std.testing.expectEqualStrings("GET /plaintext localhost http_3", h3_seen[0..h3_seen_len]);
+
+    var out: [512]u8 = undefined;
+    const buffered = drive("GET /plaintext HTTP/1.1\r\nHost: a\r\n\r\n", .{ .http3 = false }, &out);
+    try std.testing.expect(std.mem.startsWith(u8, buffered.written, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, buffered.written, conn.plaintext_body));
+
+    const port: u16 = 19196;
+    var srv = server.Server.init("127.0.0.1", port, testHandler, .{ .workers = 1, .http3 = false });
+    try srv.listen();
+    try std.testing.expect(srv.udp_fd < 0);
+    try std.testing.expect(srv.bound_lfd >= 0);
+    const th = try std.Thread.spawn(.{}, runTestServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+    const fd = try tcpConnect(port);
+    defer _ = posix.system.close(fd);
+    try writeAllFd(fd, "GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var buf: [512]u8 = undefined;
+    const n = try readFor(fd, &buf, conn.plaintext_body);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, buf[0..n], conn.plaintext_body));
+}
+
+const mismatch_p256_key =
+    \\-----BEGIN PRIVATE KEY-----
+    \\MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgZ7OLWCPQHmj/5PrC
+    \\/X+JpCBnXwKMPh2B6A+BpzpdHDGhRANCAARVo4EpE7FcZR1WZ5Pd8i+95HubAZI8
+    \\bGSysWQOHtw3qdR0IlPBjfDuUYzhAHqrYzXd1v+/zSeKa8xsePOVl613
+    \\-----END PRIVATE KEY-----
+;
+const p384_key =
+    \\-----BEGIN PRIVATE KEY-----
+    \\MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDBgKi0uQc/6FodOHu6G
+    \\xcPOmh8duu5f5mEtx78AGPhZfKPRXD17Zq75Cx5LOLUpMz+hZANiAAR0FMnmrBRu
+    \\1kTV/MOn4jufM7j7SN3GiRMfPdJFQs6Wa4JO6LxiqiNTWiD1Pop58rynHaEBYbkz
+    \\I4mJ2g+8k8Uasu6SMcQG8Uib3aLlmSd/cg6vRrGuvlRbEOkccPp9z0Y=
+    \\-----END PRIVATE KEY-----
+;
+
+test "HTTP/3 listen rejects a bad certificate before bind" {
+    const fixture = @import("h3_fixture.zig");
+    const cases = [_]conn.Limits{
+        .{ .http3 = true },
+        .{ .http3 = true, .http3_cert_pem = fixture.cert_pem, .http3_key_pem = "not-a-key" },
+        .{ .http3 = true, .http3_cert_pem = "not-a-cert", .http3_key_pem = fixture.key_pem },
+        .{ .http3 = true, .http3_cert_pem = fixture.cert_pem, .http3_key_pem = mismatch_p256_key },
+        .{ .http3 = true, .http3_cert_pem = fixture.cert_pem, .http3_key_pem = p384_key },
+    };
+    for (cases) |limits| {
+        var srv = server.Server.init("127.0.0.1", 0, testHandler, limits);
+        try std.testing.expectError(error.Crypto, srv.listen());
+        try std.testing.expect(srv.bound_lfd < 0);
+        try std.testing.expect(srv.udp_fd < 0);
+        try std.testing.expectEqual(@as(u16, 0), srv.http3_identity.cert_len);
+    }
+
+    var off = server.Server.init("127.0.0.1", 0, testHandler, .{ .http3 = false, .http3_cert_pem = "not-a-key" });
+    try off.listen();
+    defer if (off.bound_lfd >= 0) {
+        _ = posix.system.close(off.bound_lfd);
+    };
+    try std.testing.expect(off.bound_lfd >= 0);
+    try std.testing.expectEqual(@as(u16, 0), off.http3_identity.cert_len);
+
+    var on = server.Server.init("127.0.0.1", 0, testHandler, .{
+        .http3 = true,
+        .http3_cert_pem = fixture.cert_pem,
+        .http3_key_pem = fixture.key_pem,
+    });
+    try on.listen();
+    defer {
+        if (on.bound_lfd >= 0) _ = posix.system.close(on.bound_lfd);
+        if (on.udp_fd >= 0) _ = posix.system.close(on.udp_fd);
+    }
+    try std.testing.expect(on.bound_lfd >= 0);
+    try std.testing.expect(on.udp_fd >= 0);
+    try std.testing.expect(on.http3_identity.cert_len > 64);
+    try std.testing.expectEqual(@as(u8, 0x04), on.http3_identity.public_sec1[0]);
+    try std.testing.expect(std.mem.bigToNative(u16, on.bound_addr.port) != 0);
+    var udp_addr: posix.sockaddr.in = undefined;
+    var udp_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expect(posix.errno(posix.system.getsockname(on.udp_fd, @ptrCast(&udp_addr), &udp_len)) == .SUCCESS);
+    try std.testing.expectEqual(on.bound_addr.port, udp_addr.port);
+}
+
+test "HTTP/3 UDP retrieval and TCP on the same port stays HTTP/1.1" {
+    const fixture = @import("h3_fixture.zig");
+    var srv = server.Server.init("127.0.0.1", 0, h3Capture, .{
+        .workers = 1,
+        .http3 = true,
+        .http3_cert_pem = fixture.cert_pem,
+        .http3_key_pem = fixture.key_pem,
+    });
+    try srv.listen();
+    try std.testing.expect(srv.udp_fd >= 0);
+    const port = std.mem.bigToNative(u16, srv.bound_addr.port);
+    const th = try std.Thread.spawn(.{}, runTestServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    var body: [64]u8 = undefined;
+    const got = try h3_test_client.fetch(port, "/plaintext", "localhost", &body);
+    try std.testing.expectEqual(@as(u16, 200), got.status);
+    try std.testing.expectEqualStrings(conn.plaintext_body, got.body);
+
+    const fd = try tcpConnect(port);
+    defer _ = posix.system.close(fd);
+    try writeAllFd(fd, "GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var buf: [512]u8 = undefined;
+    const n = try readFor(fd, &buf, conn.plaintext_body);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, buf[0..n], conn.plaintext_body));
+}
+
+test "HTTP/3 enabled leaves cleartext HTTP/2 and HTTP/1.1 on TCP" {
+    var srv = server.Server.init("127.0.0.1", 0, testHandler, .{
+        .workers = 1,
+        .http3 = true,
+        .http3_cert_pem = h3_fixture.cert_pem,
+        .http3_key_pem = h3_fixture.key_pem,
+    });
+    try srv.listen();
+    const port = std.mem.bigToNative(u16, srv.bound_addr.port);
+    const th = try std.Thread.spawn(.{}, runTestServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    const h2fd = try tcpConnect(port);
+    defer _ = posix.system.close(h2fd);
+    var open_buf: [80]u8 = undefined;
+    var op: usize = 0;
+    @memcpy(open_buf[0..h2.preface.len], h2.preface);
+    op = h2.preface.len;
+    h2.appendFrame(&open_buf, &op, .settings, 0, 0, &.{});
+    var grant = [_]u8{ 0x00, 0x10, 0x00, 0x00 };
+    h2.appendFrame(&open_buf, &op, .window_update, 0, 0, &grant);
+    try writeAllFd(h2fd, open_buf[0..op]);
+    var block: [64]u8 = undefined;
+    const bn = h2.encodeRequest(&block, "GET", "/plaintext", "127.0.0.1", &.{});
+    var batch: [128]u8 = undefined;
+    var pos: usize = 0;
+    h2.appendFrame(&batch, &pos, .headers, h2_end_headers | h2_end_stream, 1, block[0..bn]);
+    try writeAllFd(h2fd, batch[0..pos]);
+    var h2buf: [2048]u8 = undefined;
+    const hn = try readFor(h2fd, &h2buf, "Hello, World!");
+    try std.testing.expect(std.mem.indexOf(u8, h2buf[0..hn], "Hello, World!") != null);
+
+    const fd = try tcpConnect(port);
+    defer _ = posix.system.close(fd);
+    try writeAllFd(fd, "GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var buf: [512]u8 = undefined;
+    const n = try readFor(fd, &buf, conn.plaintext_body);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, buf[0..n], conn.plaintext_body));
+}
+
+fn foreignLong(dst: []u8, version: u32, dcid: []const u8, scid: []const u8) usize {
+    dst[0] = 0xc0;
+    std.mem.writeInt(u32, dst[1..5], version, .big);
+    dst[5] = @intCast(dcid.len);
+    @memcpy(dst[6..][0..dcid.len], dcid);
+    var p: usize = 6 + dcid.len;
+    dst[p] = @intCast(scid.len);
+    p += 1;
+    @memcpy(dst[p..][0..scid.len], scid);
+    p += scid.len;
+    dst[p] = 0;
+    p += 1;
+    dst[p] = 0;
+    p += 1;
+    return p;
+}
+
+fn bootQuic(id: *const quic_tls.Identity, local: [8]u8) !*quic.QuicConn {
+    const c = try quic.create(std.testing.allocator);
+    errdefer quic.destroy(std.testing.allocator, c);
+    try quic.startServer(c, id, local, [_]u8{0x22} ** 32, [_]u8{0x31} ** 32);
+    return c;
+}
+
+fn sealClientInitial(client: *quic_tls.Handshake, original: *const [8]u8, client_cid: *const [8]u8, packet: []u8) !usize {
+    var frame: [1400]u8 = undefined;
+    const flen = try quic.writeCrypto(&frame, client.initial_send[0..client.initial_send_len]);
+    const keys = quic_tls.initialLevel(original);
+    return quic.writeLongPacket(packet, .initial, original, client_cid, frame[0..flen], keys.client, 0, 1200);
+}
+
+fn takeServerFlight(client: *quic_tls.Handshake, original: [8]u8, reply: []const u8) !void {
+    var off: usize = 0;
+    var plain: [2048]u8 = undefined;
+    var crypto_buf: [2048]u8 = undefined;
+    while (off < reply.len) {
+        const hdr = try quic.peekLong(reply[off..]);
+        const end = off + hdr.pn_offset + @as(usize, @intCast(hdr.length));
+        var copy: [2048]u8 = undefined;
+        const plen = end - off;
+        @memcpy(copy[0..plen], reply[off..end]);
+        if (hdr.scid.len == 8) client.peer_cid = hdr.scid[0..8].*;
+        if (hdr.kind == .initial) {
+            const keys = quic_tls.initialLevel(&original);
+            const opened = try quic.openLongPayload(copy[0..plen], keys.server, &plain);
+            const n = try quic.readCrypto(plain[0..opened.payload_len], &crypto_buf);
+            try client.acceptInitial(crypto_buf[0..n]);
+        } else if (hdr.kind == .handshake) {
+            const keys = quic_tls.quicKeys(client.server_hs_secret, client.suite);
+            const opened = try quic.openLongPayload(copy[0..plen], keys, &plain);
+            const n = try quic.readCrypto(plain[0..opened.payload_len], &crypto_buf);
+            try client.acceptHandshake(crypto_buf[0..n]);
+        }
+        off = end;
+    }
+}
+
+fn expectQuicClose(packet: []const u8, original: [8]u8, client: *const quic_tls.Handshake) !void {
+    var copy: [2048]u8 = undefined;
+    try std.testing.expect(packet.len <= copy.len);
+    @memcpy(copy[0..packet.len], packet);
+    var plain: [256]u8 = undefined;
+    const opened = if ((packet[0] & 0x80) == 0) blk: {
+        const keys = quic_tls.quicKeys(client.server_app_secret, client.suite);
+        break :blk try quic.openShortPayload(copy[0..packet.len], 8, keys, &plain);
+    } else blk: {
+        const hdr = try quic.peekLong(packet);
+        const keys = if (hdr.kind == .handshake)
+            quic_tls.quicKeys(client.server_hs_secret, client.suite)
+        else
+            quic_tls.initialLevel(&original).server;
+        break :blk try quic.openLongPayload(copy[0..packet.len], keys, &plain);
+    };
+    try std.testing.expect(opened.payload_len > 0);
+    try std.testing.expect(plain[0] == 0x1c or plain[0] == 0x1d);
+}
+
+fn qStream(dst: []u8, id: u64, data: []const u8, fin: bool) !usize {
+    dst[0] = 0x0e | @as(u8, @intFromBool(fin));
+    var n: usize = 1;
+    n += try quic.writeVarint(dst[n..], id);
+    n += try quic.writeVarint(dst[n..], 0);
+    n += try quic.writeVarint(dst[n..], data.len);
+    @memcpy(dst[n..][0..data.len], data);
+    return n + data.len;
+}
+
+fn h3Frame(dst: []u8, ty: u64, data: []const u8) !usize {
+    var n: usize = try quic.writeVarint(dst, ty);
+    n += try quic.writeVarint(dst[n..], data.len);
+    @memcpy(dst[n..][0..data.len], data);
+    return n + data.len;
+}
+
+fn h3Request(dst: []u8, fields: []const qpack.Header, body: []const u8) !usize {
+    var section: [1024]u8 = undefined;
+    const slen = try qpack.encodeSection(fields, &section);
+    var framed: [1200]u8 = undefined;
+    var flen = try h3Frame(&framed, 0x01, section[0..slen]);
+    if (body.len != 0) flen += try h3Frame(framed[flen..], 0x00, body);
+    var n = try qStream(dst, 2, &[_]u8{ 0x00, 0x04, 0x00 }, false);
+    n += try qStream(dst[n..], 6, &[_]u8{0x02}, false);
+    n += try qStream(dst[n..], 10, &[_]u8{0x03}, false);
+    n += try qStream(dst[n..], 0, framed[0..flen], true);
+    return n;
+}
+
+fn h3RawHeaders(dst: []u8, block: []const u8) !usize {
+    var framed: [64]u8 = undefined;
+    const flen = try h3Frame(&framed, 0x01, block);
+    var n = try qStream(dst, 2, &[_]u8{ 0x00, 0x04, 0x00 }, false);
+    n += try qStream(dst[n..], 6, &[_]u8{0x02}, false);
+    n += try qStream(dst[n..], 10, &[_]u8{0x03}, false);
+    n += try qStream(dst[n..], 0, framed[0..flen], true);
+    return n;
+}
+
+fn isStreamReset(payload: []const u8) bool {
+    return payload.len > 0 and (payload[0] == 0x04 or payload[0] == 0x05);
+}
+
+fn isConnClose(payload: []const u8) bool {
+    return payload.len > 0 and (payload[0] == 0x1c or payload[0] == 0x1d);
+}
+
+fn udpClient() !posix.fd_t {
+    const rc = posix.system.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+    if (posix.errno(rc) != .SUCCESS) return error.Socket;
+    const fd: posix.fd_t = @intCast(rc);
+    _ = posix.system.fcntl(fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC));
+    const fl = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+    if (posix.errno(fl) != .SUCCESS) {
+        _ = posix.system.close(fd);
+        return error.Socket;
+    }
+    const nonblock_bit: usize = 1 << @bitOffsetOf(posix.O, "NONBLOCK");
+    const set = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(fl)) | nonblock_bit);
+    if (posix.errno(set) != .SUCCESS) {
+        _ = posix.system.close(fd);
+        return error.Socket;
+    }
+    return fd;
+}
+
+fn udpOnce(port: u16, pkt: []const u8, out: []u8, wait_ms: i32, tries: usize) !?[]u8 {
+    const fd = try udpClient();
+    defer _ = posix.system.close(fd);
+    const ip4 = std.Io.net.Ip4Address.parse("127.0.0.1", port) catch return error.Socket;
+    const addr: posix.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, ip4.port),
+        .addr = @bitCast(ip4.bytes),
+    };
+    var i: usize = 0;
+    while (i < tries) : (i += 1) {
+        const sent = posix.system.sendto(fd, pkt.ptr, pkt.len, 0, @ptrCast(&addr), @sizeOf(posix.sockaddr.in));
+        if (posix.errno(sent) != .SUCCESS) return error.Socket;
+        var pfd = [1]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        const ready = posix.poll(&pfd, wait_ms) catch return error.Socket;
+        if (ready == 0) continue;
+        var src: posix.sockaddr.in = undefined;
+        var slen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+        const got = posix.system.recvfrom(fd, out.ptr, out.len, 0, @ptrCast(&src), &slen);
+        if (posix.errno(got) != .SUCCESS) return error.Socket;
+        const n: usize = @intCast(got);
+        if (n == 0) continue;
+        return out[0..n];
+    }
+    return null;
+}
+
+const h3_pseudo = [_]qpack.Header{
+    .{ .name = ":method", .value = "GET" },
+    .{ .name = ":scheme", .value = "https" },
+    .{ .name = ":path", .value = "/plaintext" },
+    .{ .name = ":authority", .value = "localhost" },
+};
+
+fn fieldBytes(fields: []const qpack.Header) usize {
+    var n: usize = 0;
+    for (fields) |f| n += f.name.len + f.value.len;
+    return n;
+}
+
+test "HTTP/3 version negotiation stays inside the send budget" {
+    const id = try quic_tls.loadIdentity(h3_fixture.cert_pem, h3_fixture.key_pem);
+    const local = [_]u8{ 9, 9, 9, 9, 9, 9, 9, 9 };
+    const slot = try bootQuic(&id, local);
+    defer quic.destroy(std.testing.allocator, slot);
+    const dcid = [_]u8{0x11} ** 8;
+    const scid = [_]u8{0x22} ** 8;
+    var dgram: [64]u8 = undefined;
+    const dn = foreignLong(&dgram, 0x1a2a3a4a, &dcid, &scid);
+    var out: [128]u8 = undefined;
+    const reply = try quic.recvDatagram(slot, .{ .addr = 1, .port = 2 }, dgram[0..dn], &out);
+    try std.testing.expect(reply > 0);
+    try std.testing.expect(reply <= 3 * dn);
+    const hdr = try quic.peekLong(out[0..reply]);
+    try std.testing.expectEqual(quic.Header.Kind.version_negotiation, hdr.kind);
+    try std.testing.expectEqualSlices(u8, &scid, hdr.dcid);
+    try std.testing.expectEqualSlices(u8, &dcid, hdr.scid);
+    try std.testing.expectEqual(quic.version_1, std.mem.readInt(u32, out[hdr.pn_offset..][0..4], .big));
+    try std.testing.expect(!slot.handshake_done);
+
+    const spent = try bootQuic(&id, local);
+    defer quic.destroy(std.testing.allocator, spent);
+    spent.amp_sent = 1_000_000;
+    const quiet = try quic.recvDatagram(spent, .{ .addr = 1, .port = 2 }, dgram[0..dn], &out);
+    try std.testing.expectEqual(@as(usize, 0), quiet);
+    try std.testing.expectEqual(@as(u64, 1_000_000), spent.amp_sent);
+}
+
+test "HTTP/3 drops an unknown connection id and still answers a retrieval" {
+    var srv = server.Server.init("127.0.0.1", 0, testHandler, .{
+        .workers = 1,
+        .http3 = true,
+        .http3_cert_pem = h3_fixture.cert_pem,
+        .http3_key_pem = h3_fixture.key_pem,
+    });
+    try srv.listen();
+    const port = std.mem.bigToNative(u16, srv.bound_addr.port);
+    const th = try std.Thread.spawn(.{}, runTestServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    var body: [64]u8 = undefined;
+    const first = try h3_test_client.fetch(port, "/plaintext", "localhost", &body);
+    try std.testing.expectEqual(@as(u16, 200), first.status);
+
+    var unknown = [_]u8{0x40} ++ [_]u8{0xab} ** 8 ++ [_]u8{ 0, 1, 2, 3 };
+    var got: [256]u8 = undefined;
+    const reply = try udpOnce(port, &unknown, &got, 40, 1);
+    try std.testing.expect(reply == null);
+
+    var foreign: [64]u8 = undefined;
+    const fn_len = foreignLong(&foreign, 0x1a2a3a4a, &[_]u8{0x31} ** 8, &[_]u8{0x32} ** 8);
+    const vn = (try udpOnce(port, foreign[0..fn_len], &got, 50, 8)) orelse return error.Timeout;
+    const hdr = try quic.peekLong(vn);
+    try std.testing.expectEqual(quic.Header.Kind.version_negotiation, hdr.kind);
+    try std.testing.expectEqual(quic.version_1, std.mem.readInt(u32, vn[hdr.pn_offset..][0..4], .big));
+
+    const second = try h3_test_client.fetch(port, "/plaintext", "localhost", &body);
+    try std.testing.expectEqual(@as(u16, 200), second.status);
+    try std.testing.expectEqualStrings(conn.plaintext_body, second.body);
+}
+
+test "HTTP/3 refuses a handshake that does not authenticate and an ALPN other than h3" {
+    const id = try quic_tls.loadIdentity(h3_fixture.cert_pem, h3_fixture.key_pem);
+    const local = [_]u8{ 3, 3, 3, 3, 3, 3, 3, 3 };
+    const client_cid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const original = [_]u8{ 8, 7, 6, 5, 4, 3, 2, 1 };
+    const source = quic.Source{ .addr = 0x7f000001, .port = 9 };
+
+    const alpn_conn = try bootQuic(&id, local);
+    defer quic.destroy(std.testing.allocator, alpn_conn);
+    var alpn_client = try quic_tls.Handshake.initClient([_]u8{0x11} ** 32, [_]u8{0x21} ** 32, client_cid, original);
+    try alpn_client.writeClientHello();
+    const alpn_at = std.mem.indexOf(u8, alpn_client.initial_send[0..alpn_client.initial_send_len], "h3") orelse return error.Crypto;
+    alpn_client.initial_send[alpn_at + 1] = '2';
+    var packet: [1500]u8 = undefined;
+    const alpn_n = try sealClientInitial(&alpn_client, &original, &client_cid, &packet);
+    var out: [2048]u8 = undefined;
+    const alpn_reply = try quic.recvDatagram(alpn_conn, source, packet[0..alpn_n], &out);
+    try std.testing.expect(alpn_reply > 0);
+    try std.testing.expect(alpn_reply <= 3 * alpn_n);
+    try std.testing.expect(alpn_conn.closed);
+    try std.testing.expect(alpn_conn.discard);
+    try std.testing.expect(!alpn_conn.handshake_done);
+    try expectQuicClose(out[0..alpn_reply], original, &alpn_client);
+
+    const bad = try bootQuic(&id, local);
+    defer quic.destroy(std.testing.allocator, bad);
+    var client = try quic_tls.Handshake.initClient([_]u8{0x12} ** 32, [_]u8{0x22} ** 32, client_cid, original);
+    try client.writeClientHello();
+    const initial_n = try sealClientInitial(&client, &original, &client_cid, &packet);
+    const flight = try quic.recvDatagram(bad, source, packet[0..initial_n], &out);
+    try std.testing.expect(flight > 0);
+    try std.testing.expect(flight <= 3 * initial_n);
+    try std.testing.expect(bad.amp_sent <= 3 * bad.amp_recv);
+    try takeServerFlight(&client, original, out[0..flight]);
+    var finished = client.handshake_send;
+    finished[client.handshake_send_len - 1] ^= 0xff;
+    var frame: [256]u8 = undefined;
+    const flen = try quic.writeCrypto(&frame, finished[0..client.handshake_send_len]);
+    const hs_keys = quic_tls.quicKeys(client.client_hs_secret, client.suite);
+    const fin_n = try quic.writeLongPacket(&packet, .handshake, &local, &client_cid, frame[0..flen], hs_keys, 0, 0);
+    const fin_reply = try quic.recvDatagram(bad, source, packet[0..fin_n], &out);
+    try std.testing.expect(fin_reply > 0);
+    try std.testing.expect(bad.closed);
+    try std.testing.expect(!bad.handshake_done);
+    try expectQuicClose(out[0..fin_reply], original, &client);
+
+    const Calls = struct {
+        var n: usize = 0;
+        fn handle(_: *const conn.Request, resp: *conn.Response) void {
+            n += 1;
+            resp.body = conn.plaintext_body;
+        }
+    };
+    Calls.n = 0;
+    const good = try bootQuic(&id, [_]u8{ 4, 4, 4, 4, 4, 4, 4, 4 });
+    defer quic.destroy(std.testing.allocator, good);
+    var good_client = try quic_tls.Handshake.initClient([_]u8{0x13} ** 32, [_]u8{0x23} ** 32, client_cid, original);
+    good_client.peer_cid = [_]u8{ 4, 4, 4, 4, 4, 4, 4, 4 };
+    try good_client.writeClientHello();
+    const good_n = try sealClientInitial(&good_client, &original, &client_cid, &packet);
+    const good_flight = try quic.recvDatagram(good, source, packet[0..good_n], &out);
+    try takeServerFlight(&good_client, original, out[0..good_flight]);
+    const good_fin = try quic.writeCrypto(&frame, good_client.handshake_send[0..good_client.handshake_send_len]);
+    const good_keys = quic_tls.quicKeys(good_client.client_hs_secret, good_client.suite);
+    const good_fin_n = try quic.writeLongPacket(&packet, .handshake, &[_]u8{ 4, 4, 4, 4, 4, 4, 4, 4 }, &client_cid, frame[0..good_fin], good_keys, 0, 0);
+    _ = try quic.recvDatagram(good, source, packet[0..good_fin_n], &out);
+    try std.testing.expect(good.handshake_done);
+    var req: [512]u8 = undefined;
+    const rn = try h3.writeGet(&req, "/plaintext", "localhost");
+    var resp: [2048]u8 = undefined;
+    const sn = try h3.serve(good, .{}, req[0..rn], Calls.handle, &resp);
+    var reply_body: [64]u8 = undefined;
+    const parsed = try h3.readReply(resp[0..sn], &reply_body);
+    try std.testing.expectEqual(@as(u16, 200), parsed.status);
+    try std.testing.expectEqual(@as(usize, 1), Calls.n);
+    try std.testing.expectEqualStrings(conn.plaintext_body, reply_body[0..parsed.body_len]);
+}
+
+test "HTTP/3 discards 0-RTT, closes on a path change, and drops an idle handshake" {
+    const id = try quic_tls.loadIdentity(h3_fixture.cert_pem, h3_fixture.key_pem);
+    const local = [_]u8{ 5, 5, 5, 5, 5, 5, 5, 5 };
+    const client_cid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const original = [_]u8{ 8, 7, 6, 5, 4, 3, 2, 1 };
+    const source = quic.Source{ .addr = 0x7f000001, .port = 9 };
+    const slot = try bootQuic(&id, local);
+    defer quic.destroy(std.testing.allocator, slot);
+    slot.streams[0] = .{ .id = 0, .active = true, .recv_off = 4 };
+    slot.stream_count = 1;
+    const zero_rtt = [_]u8{
+        0xd0, 0x00, 0x00, 0x00, 0x01, 8, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 0x00,
+    };
+    var out: [2048]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try quic.recvDatagram(slot, source, &zero_rtt, &out));
+    try std.testing.expectEqual(@as(u64, 4), slot.streams[0].recv_off);
+    try std.testing.expect(!slot.handshake_done);
+
+    var client = try quic_tls.Handshake.initClient([_]u8{0x14} ** 32, [_]u8{0x24} ** 32, client_cid, original);
+    try client.writeClientHello();
+    var packet: [1500]u8 = undefined;
+    const initial_n = try sealClientInitial(&client, &original, &client_cid, &packet);
+    var coalesced: [1600]u8 = undefined;
+    @memcpy(coalesced[0..zero_rtt.len], &zero_rtt);
+    @memcpy(coalesced[zero_rtt.len..][0..initial_n], packet[0..initial_n]);
+    const flight = try quic.recvDatagram(slot, source, coalesced[0 .. zero_rtt.len + initial_n], &out);
+    try std.testing.expect(flight > 0);
+    try std.testing.expect(flight <= 3 * (zero_rtt.len + initial_n));
+    try std.testing.expectEqual(@as(u64, 4), slot.streams[0].recv_off);
+    try takeServerFlight(&client, original, out[0..flight]);
+    var frame: [256]u8 = undefined;
+    const fin = try quic.writeCrypto(&frame, client.handshake_send[0..client.handshake_send_len]);
+    const keys = quic_tls.quicKeys(client.client_hs_secret, client.suite);
+    const fin_n = try quic.writeLongPacket(&packet, .handshake, &local, &client_cid, frame[0..fin], keys, 0, 0);
+    _ = try quic.recvDatagram(slot, source, packet[0..fin_n], &out);
+    try std.testing.expect(slot.handshake_done);
+    try std.testing.expect(slot.path.verified);
+    try std.testing.expectEqual(@as(u64, 4), slot.streams[0].recv_off);
+
+    var moved = [_]u8{0x41} ++ client_cid ++ [_]u8{ 0, 1, 2, 3 };
+    const other = quic.Source{ .addr = source.addr, .port = source.port + 1 };
+    const closed = try quic.recvDatagram(slot, other, &moved, &out);
+    try std.testing.expect(closed > 0);
+    try std.testing.expect(slot.closed);
+    try std.testing.expect(slot.discard);
+    try expectQuicClose(out[0..closed], original, &client);
+    try std.testing.expectEqual(@as(u64, 4), slot.streams[0].recv_off);
+
+    const idle = try bootQuic(&id, local);
+    defer quic.destroy(std.testing.allocator, idle);
+    var idle_client = try quic_tls.Handshake.initClient([_]u8{0x15} ** 32, [_]u8{0x25} ** 32, client_cid, original);
+    try idle_client.writeClientHello();
+    const idle_n = try sealClientInitial(&idle_client, &original, &client_cid, &packet);
+    const idle_flight = try quic.recvDatagram(idle, source, packet[0..idle_n], &out);
+    try std.testing.expect(idle_flight > 0);
+    try std.testing.expect(!idle.handshake_done);
+    try takeServerFlight(&idle_client, original, out[0..idle_flight]);
+    idle.idle_deadline_ms = 1;
+    const late = try quic.writeCrypto(&frame, idle_client.handshake_send[0..idle_client.handshake_send_len]);
+    const late_keys = quic_tls.quicKeys(idle_client.client_hs_secret, idle_client.suite);
+    const late_n = try quic.writeLongPacket(&packet, .handshake, &local, &client_cid, frame[0..late], late_keys, 0, 0);
+    const dropped = try quic.recvDatagram(idle, source, packet[0..late_n], &out);
+    try std.testing.expectEqual(@as(usize, 0), dropped);
+    try std.testing.expect(idle.discard);
+    try std.testing.expect(!idle.handshake_done);
+    const again = try quic.recvDatagram(idle, source, packet[0..late_n], &out);
+    try std.testing.expectEqual(@as(usize, 0), again);
+    try std.testing.expect(!idle.handshake_done);
+}
+
+test "HTTP/3 refuses a bad field section, an over-limit body, a second control stream, and a push stream" {
+    const Calls = struct {
+        var n: usize = 0;
+        fn handle(_: *const conn.Request, resp: *conn.Response) void {
+            n += 1;
+            resp.body = conn.plaintext_body;
+        }
+    };
+    const gpa = std.testing.allocator;
+    var req: [1500]u8 = undefined;
+    var resp: [2048]u8 = undefined;
+
+    const cases = [_][]const qpack.Header{
+        &.{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":path", .value = "/plaintext" },
+            .{ .name = ":authority", .value = "localhost" },
+        },
+        &.{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":scheme", .value = "http" },
+            .{ .name = ":path", .value = "/plaintext" },
+            .{ .name = ":authority", .value = "localhost" },
+        },
+        &.{
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":path", .value = "/plaintext" },
+            .{ .name = ":authority", .value = "localhost" },
+        },
+        &.{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":authority", .value = "localhost" },
+        },
+    };
+    for (cases) |fields| {
+        const qconn = try quic.create(gpa);
+        defer quic.destroy(gpa, qconn);
+        const rn = try h3Request(&req, fields, &.{});
+        Calls.n = 0;
+        const sn = h3.serve(qconn, .{}, req[0..rn], Calls.handle, &resp) catch 0;
+        try std.testing.expectEqual(@as(usize, 0), Calls.n);
+        try std.testing.expect(isStreamReset(resp[0..sn]));
+        try std.testing.expect(!qconn.closed);
+    }
+
+    const sized = fieldBytes(&h3_pseudo);
+    {
+        const qconn = try quic.create(gpa);
+        defer quic.destroy(gpa, qconn);
+        const rn = try h3Request(&req, &h3_pseudo, &.{});
+        Calls.n = 0;
+        const sn = try h3.serve(qconn, .{ .max_head_len = sized }, req[0..rn], Calls.handle, &resp);
+        var body: [64]u8 = undefined;
+        const reply = try h3.readReply(resp[0..sn], &body);
+        try std.testing.expectEqual(@as(u16, 200), reply.status);
+        try std.testing.expectEqual(@as(usize, 1), Calls.n);
+        try std.testing.expectEqualStrings(conn.plaintext_body, body[0..reply.body_len]);
+    }
+    {
+        const qconn = try quic.create(gpa);
+        defer quic.destroy(gpa, qconn);
+        const rn = try h3Request(&req, &h3_pseudo, &.{});
+        Calls.n = 0;
+        const sn = h3.serve(qconn, .{ .max_head_len = sized - 1 }, req[0..rn], Calls.handle, &resp) catch 0;
+        try std.testing.expectEqual(@as(usize, 0), Calls.n);
+        try std.testing.expect(isStreamReset(resp[0..sn]));
+    }
+
+    const with_len = h3_pseudo ++ [_]qpack.Header{.{ .name = "content-length", .value = "1" }};
+    {
+        const qconn = try quic.create(gpa);
+        defer quic.destroy(gpa, qconn);
+        const rn = try h3Request(&req, &with_len, "zz");
+        Calls.n = 0;
+        const sn = h3.serve(qconn, .{}, req[0..rn], Calls.handle, &resp) catch 0;
+        try std.testing.expectEqual(@as(usize, 0), Calls.n);
+        try std.testing.expect(isStreamReset(resp[0..sn]));
+    }
+    {
+        const qconn = try quic.create(gpa);
+        defer quic.destroy(gpa, qconn);
+        const rn = try h3Request(&req, &h3_pseudo, "abcd");
+        Calls.n = 0;
+        const sn = try h3.serve(qconn, .{ .max_body_len = 4 }, req[0..rn], Calls.handle, &resp);
+        try std.testing.expectEqual(@as(usize, 1), Calls.n);
+        _ = sn;
+    }
+    {
+        const qconn = try quic.create(gpa);
+        defer quic.destroy(gpa, qconn);
+        const rn = try h3Request(&req, &h3_pseudo, "abcde");
+        Calls.n = 0;
+        const sn = h3.serve(qconn, .{ .max_body_len = 4 }, req[0..rn], Calls.handle, &resp) catch 0;
+        try std.testing.expectEqual(@as(usize, 0), Calls.n);
+        try std.testing.expect(isStreamReset(resp[0..sn]));
+    }
+
+    {
+        const qconn = try quic.create(gpa);
+        defer quic.destroy(gpa, qconn);
+        const rn = try h3RawHeaders(&req, &[_]u8{ 0x00, 0x80, 0x81 });
+        Calls.n = 0;
+        const sn = h3.serve(qconn, .{}, req[0..rn], Calls.handle, &resp) catch 0;
+        try std.testing.expectEqual(@as(usize, 0), Calls.n);
+        try std.testing.expect(isConnClose(resp[0..sn]));
+        try std.testing.expect(qconn.closed);
+    }
+    {
+        const qconn = try quic.create(gpa);
+        defer quic.destroy(gpa, qconn);
+        var n = try h3Request(&req, &h3_pseudo, &.{});
+        n += try qStream(req[n..], 14, &[_]u8{0x00}, false);
+        Calls.n = 0;
+        const sn = h3.serve(qconn, .{}, req[0..n], Calls.handle, &resp) catch 0;
+        try std.testing.expectEqual(@as(usize, 0), Calls.n);
+        try std.testing.expect(isConnClose(resp[0..sn]));
+    }
+    {
+        const qconn = try quic.create(gpa);
+        defer quic.destroy(gpa, qconn);
+        var n = try h3Request(&req, &h3_pseudo, &.{});
+        n += try qStream(req[n..], 14, &[_]u8{0x01}, false);
+        Calls.n = 0;
+        const sn = h3.serve(qconn, .{}, req[0..n], Calls.handle, &resp) catch 0;
+        try std.testing.expectEqual(@as(usize, 0), Calls.n);
+        try std.testing.expect(isConnClose(resp[0..sn]));
+    }
+
+    const neighbor = try quic.create(gpa);
+    defer quic.destroy(gpa, neighbor);
+    const rn = try h3.writeGet(&req, "/plaintext", "localhost");
+    Calls.n = 0;
+    const sn = try h3.serve(neighbor, .{}, req[0..rn], Calls.handle, &resp);
+    var body: [64]u8 = undefined;
+    const reply = try h3.readReply(resp[0..sn], &body);
+    try std.testing.expectEqual(@as(u16, 200), reply.status);
+    try std.testing.expectEqual(@as(usize, 1), Calls.n);
+    try std.testing.expectEqualStrings(conn.plaintext_body, body[0..reply.body_len]);
+}
+
+test "HTTP/3 closes when the handler sets a 33rd response header" {
+    const gpa = std.testing.allocator;
+    const qconn = try quic.create(gpa);
+    defer quic.destroy(gpa, qconn);
+    var req: [512]u8 = undefined;
+    const rn = try h3.writeGet(&req, "/plaintext", "localhost");
+    var resp: [512]u8 = undefined;
+    const Many = struct {
+        fn handle(_: *const conn.Request, response: *conn.Response) void {
+            var i: usize = 0;
+            while (i < 33) : (i += 1) response.setHeader("x", "y") catch {};
+        }
+    };
+    const sn = try h3.serve(qconn, .{}, req[0..rn], Many.handle, &resp);
+    try std.testing.expect(isConnClose(resp[0..sn]));
+    try std.testing.expect(qconn.closed);
 }
 
 

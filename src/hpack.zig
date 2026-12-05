@@ -620,7 +620,12 @@ pub fn encodeHuffman(src: []const u8, dst: []u8) ?usize {
     return pos;
 }
 
-fn decodeHuffman(src: []const u8, dst: []u8) ?usize {
+pub fn staticEntry(index: usize) ?struct { name: []const u8, value: []const u8 } {
+    if (index == 0 or index >= static_name.len) return null;
+    return .{ .name = static_name[index], .value = static_value[index] };
+}
+
+pub fn decodeHuffman(src: []const u8, dst: []u8) ?usize {
     var acc: u32 = 0;
     var acc_bits: usize = 0;
     var out: usize = 0;

@@ -1,7 +1,12 @@
 .zig-cache/
 zig-out/
+.DS_Store
+*.tmp
+*.swp
+.idea/
 bench/c/bolt-bench-c
 bench/cpp/bolt-bench-cpp
 bench/cpp/bolt-bench-cpp-h2
 bench/fastify/node_modules/
 bench/rust/target/
+bench/h3go/bolt-bench-h3-go

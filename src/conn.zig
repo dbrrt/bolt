@@ -51,6 +51,12 @@ pub const Limits = struct {
     allow_extended_methods: bool = false,
     /// Advertised `SETTINGS_MAX_CONCURRENT_STREAMS`. Values above 128 are clamped.
     max_concurrent_streams: u32 = 128,
+    /// `false` means no UDP socket is bound.
+    http3: bool = false,
+    /// Caller-owned PEM. Required when `http3` is true. ECDSA P-256. Parsed in `listen`.
+    http3_cert_pem: []const u8 = "",
+    /// Caller-owned PEM. Required when `http3` is true. Must match the certificate.
+    http3_key_pem: []const u8 = "",
 };
 
 pub const plaintext_response_wire =

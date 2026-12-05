@@ -13,6 +13,10 @@ pub const router = @import("router.zig");
 pub const transport = @import("transport.zig");
 pub const hpack = @import("hpack.zig");
 pub const h2 = @import("h2.zig");
+pub const quic = @import("quic.zig");
+pub const quic_tls = @import("quic_tls.zig");
+pub const qpack = @import("qpack.zig");
+pub const h3 = @import("h3.zig");
 pub const conformance = @import("conformance.zig");
 
 pub const Server = server.Server;
@@ -27,6 +31,19 @@ pub const Header = conn.Header;
 pub const Router = router.Router;
 pub const Route = router.Route;
 pub const Params = router.Params;
+
+const h3_test_client = @import("h3_test_client.zig");
+
+/// Handshake-per-request HTTP/3 load. The test client stays unexported.
+pub fn runH3HandshakeLoad(
+    allocator: std.mem.Allocator,
+    port: u16,
+    connections: usize,
+    warmup_s: u32,
+    duration_s: u32,
+) !h3_test_client.LoadResult {
+    return h3_test_client.runLoad(allocator, port, connections, warmup_s, duration_s);
+}
 
 pub const plaintext_body = conn.plaintext_body;
 pub const documentBody = conn.documentBody;
@@ -50,4 +67,10 @@ test {
     _ = h2;
     _ = h2load;
     _ = conformance;
+    _ = quic;
+    _ = quic_tls;
+    _ = qpack;
+    _ = h3;
+    _ = @import("h3_test_client.zig");
+    _ = @import("h3_fixture.zig");
 }

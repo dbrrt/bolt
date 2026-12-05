@@ -55,6 +55,7 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
     const tag_write: u64 = 1 << 60;
     const tag_inbox: u64 = 1 << 59;
     const tag_timer: u64 = 1 << 58;
+    const tag_udp: u64 = 1 << 57;
     const use_fast = (srv.handler == &conn_mod.benchmarkHandler);
 
     const timeout_ms: i64 = @intCast(srv.limits.idle_timeout_ms);
@@ -77,12 +78,31 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
         };
     }
 
+    var owned_udp: posix.fd_t = -1;
+    defer if (owned_udp >= 0) {
+        _ = posix.system.close(owned_udp);
+    };
+    const ufd = server.workerUdpFd(srv, worker_id, &owned_udp);
+    var udp: server.UdpSlot = .{};
+    defer udp.deinit();
+    if (ufd >= 0) {
+        udp = server.UdpSlot.init(gpa, ufd) catch return;
+        _ = ring.poll_add(tag_udp, ufd, posix.POLL.IN) catch {};
+    }
+
     var cqes: [256]linux.io_uring_cqe = undefined;
     while (!srv.stop_flag.load(.acquire)) {
         _ = ring.submit_and_wait(1) catch continue;
         const count = ring.copy_cqes(&cqes, 0) catch continue;
 
         for (cqes[0..count]) |cqe| {
+            if (cqe.user_data == tag_udp) {
+                if (cqe.res >= 0) udp.pump(srv);
+                if (ufd >= 0 and !srv.stop_flag.load(.acquire)) {
+                    _ = ring.poll_add(tag_udp, ufd, posix.POLL.IN) catch {};
+                }
+                continue;
+            }
             if (cqe.user_data == tag_inbox) {
                 if (cqe.res <= 0) {
                     if (srv.stop_flag.load(.acquire)) return;

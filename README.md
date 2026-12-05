@@ -19,7 +19,7 @@
 
 [bolt](https://github.com/dbrrt/bolt) takes an IPv4 address, a port, and a handler. Parsing and writing use buffers the connection already owns. Linux uses `io_uring`, macOS uses `kqueue`, and other targets use `poll`. Keep-alive, pipelining, chunked bodies, and `Expect: 100-continue` are implemented. Ambiguous framing is rejected before the handler runs.
 
-The same listener serves HTTP/1.1 and cleartext prior-knowledge HTTP/2. A TLS client hello on that port is refused. `zig build rank` is still the four HTTP/1.1 workloads. `zig build rank -- --protocol h2` prints an HTTP/2 measurement and is not a speed claim. HTTP/3 over QUIC is specified and is the next wave to implement ([spec](specs/004-http3-quic/spec.md)). After it: TCP TLS ([spec](specs/005-tcp-tls/spec.md)), a client ([spec](specs/006-client-api/spec.md)), and QUIC extensions ([spec](specs/007-quic-extensions/spec.md)).
+The same listener serves HTTP/1.1 and cleartext prior-knowledge HTTP/2. A TLS client hello on that port is refused. `zig build rank` is still the four HTTP/1.1 workloads. `zig build rank -- --protocol h2` prints an HTTP/2 measurement and is not a speed claim. HTTP/3 over QUIC is specified and is the next wave to implement ([spec](specs/004-http3-quic/spec.md)). After it: TCP TLS ([spec](specs/005-tcp-tls/spec.md)), a client ([spec](specs/006-client-api/spec.md)), and QUIC extensions ([spec](specs/007-quic-extensions/spec.md)). Unary gRPC on cleartext HTTP/2 and, once HTTP/3 can send trailers, on QUIC is specified ([spec](specs/008-grpc/spec.md)) and is not implemented.
 
 `build.zig.zon` is version `0.0.0`. `zig fetch --save` pins the commit it resolves.
 

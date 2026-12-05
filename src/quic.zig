@@ -1,0 +1,1130 @@
+const builtin = @import("builtin");
+const std = @import("std");
+const posix = std.posix;
+const quic_tls = @import("quic_tls.zig");
+
+pub const Error = error{
+    Packet,
+    Version,
+    Closed,
+    Amplification,
+    FlowControl,
+    Protocol,
+    NoSpace,
+    State,
+};
+
+pub const version_1: u32 = 0x00000001;
+
+pub const Cid = struct {
+    len: u8 = 0,
+    bytes: [20]u8 = [_]u8{0} ** 20,
+
+    pub fn slice(self: *const Cid) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+pub const Path = struct {
+    addr: u32 = 0,
+    port: u16 = 0,
+    verified: bool = false,
+};
+
+pub const PnSpace = struct {
+    next_send: u64 = 0,
+    largest_recv: u64 = 0,
+    recv_seen: bool = false,
+    ack_eliciting_recv: bool = false,
+    crypto_recv: [16384]u8 = undefined,
+    crypto_recv_len: usize = 0,
+    crypto_send: [16384]u8 = undefined,
+    crypto_send_len: usize = 0,
+    crypto_send_off: usize = 0,
+};
+
+pub const Recovery = struct {
+    bytes_in_flight: u64 = 0,
+    cwnd: u64 = 12000,
+    ssthresh: u64 = std.math.maxInt(u64),
+    min_rtt_ms: i64 = 0,
+    smoothed_rtt_ms: i64 = 333,
+    rttvar_ms: i64 = 166,
+    loss_time_ms: i64 = 0,
+    pto_count: u8 = 0,
+};
+
+pub const StreamSlot = struct {
+    id: u64 = 0,
+    active: bool = false,
+    unidirectional: bool = false,
+    recv_off: u64 = 0,
+    send_off: u64 = 0,
+    recv_max: u64 = 0,
+    send_max: u64 = 0,
+};
+
+pub const max_streams = 132;
+
+/// One QUIC connection. Heap-allocated from the worker freelist. Not embedded in `ConnMeta`.
+pub const QuicConn = struct {
+    used: bool = false,
+    role_server: bool = true,
+    local_cid: [8]u8 = [_]u8{0} ** 8,
+    peer_cids: [4]Cid = [_]Cid{.{}} ** 4,
+    peer_cid_count: u8 = 0,
+    original_dcid: Cid = .{},
+    path: Path = .{},
+    spaces: [3]PnSpace = [_]PnSpace{.{}} ** 3,
+    levels: [3]quic_tls.LevelKeys = [_]quic_tls.LevelKeys{.{}} ** 3,
+    recovery: Recovery = .{},
+    amp_recv: u64 = 0,
+    amp_sent: u64 = 0,
+    handshake_done: bool = false,
+    streams: [max_streams]StreamSlot = [_]StreamSlot{.{}} ** max_streams,
+    stream_count: u16 = 0,
+    header_arena: [64 * 1024]u8 = undefined,
+    header_arena_used: usize = 0,
+    idle_deadline_ms: i64 = 0,
+    last_progress_ms: i64 = 0,
+    closed: bool = false,
+    /// The slot must be freed. A later datagram is not this request.
+    discard: bool = false,
+    /// A request was answered or refused. Idle no longer treats the slot as unfinished.
+    request_done: bool = false,
+    hs: quic_tls.Handshake = .{},
+
+    pub fn wipe(self: *QuicConn) void {
+        self.levels = [_]quic_tls.LevelKeys{.{}} ** 3;
+        self.spaces = [_]PnSpace{.{}} ** 3;
+        self.header_arena_used = 0;
+        self.used = false;
+        self.handshake_done = false;
+        self.closed = false;
+        self.discard = false;
+        self.request_done = false;
+        self.idle_deadline_ms = 0;
+        self.last_progress_ms = 0;
+        self.amp_recv = 0;
+        self.amp_sent = 0;
+        self.peer_cid_count = 0;
+        self.peer_cids = [_]Cid{.{}} ** 4;
+        self.original_dcid = .{};
+        self.local_cid = [_]u8{0} ** 8;
+        self.stream_count = 0;
+        self.path = .{};
+        self.recovery = .{};
+        self.hs = .{};
+    }
+};
+
+pub const Source = struct {
+    addr: u32 = 0,
+    port: u16 = 0,
+    /// Idle timer reset after a packet that belongs to this connection. `0` disables the update.
+    idle_timeout_ms: u64 = 60_000,
+};
+
+/// Fill `buf` from the platform CSPRNG. A counter is the fallback.
+var fallback_nonce: std.atomic.Value(u64) = .init(1);
+
+pub fn randomBytes(buf: []u8) void {
+    if (@hasDecl(posix.system, "arc4random_buf") and @TypeOf(posix.system.arc4random_buf) != void) {
+        posix.system.arc4random_buf(buf.ptr, buf.len);
+        return;
+    }
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.getrandom(buf.ptr, buf.len, 0);
+        if (std.os.linux.errno(rc) == .SUCCESS and rc == buf.len) return;
+    }
+    const n = fallback_nonce.fetchAdd(1, .monotonic);
+    var x: u64 = n +% 0x9E3779B97F4A7C15;
+    for (buf) |*b| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        b.* = @truncate(x);
+    }
+}
+
+pub fn create(gpa: std.mem.Allocator) !*QuicConn {
+    const conn = try gpa.create(QuicConn);
+    conn.* = .{};
+    return conn;
+}
+
+pub fn destroy(gpa: std.mem.Allocator, conn: *QuicConn) void {
+    conn.wipe();
+    gpa.destroy(conn);
+}
+
+/// Copy Initial, Handshake, and Application keys onto the slot. 0-RTT keys are not installed.
+pub fn installKeys(conn: *QuicConn, hs: *const quic_tls.Handshake) void {
+    conn.levels[0] = quic_tls.initialLevel(&hs.original_dcid);
+    if (hs.hs_keys_ready) {
+        conn.levels[1] = .{
+            .client = quic_tls.quicKeys(hs.client_hs_secret, hs.suite),
+            .server = quic_tls.quicKeys(hs.server_hs_secret, hs.suite),
+            .installed = true,
+        };
+    }
+    if (hs.app_keys_ready) {
+        conn.levels[2] = .{
+            .client = quic_tls.quicKeys(hs.client_app_secret, hs.suite),
+            .server = quic_tls.quicKeys(hs.server_app_secret, hs.suite),
+            .installed = true,
+        };
+    }
+}
+
+/// Choose the slot's 8-byte connection id and start the server handshake. The id does not change until `wipe`.
+pub fn startServer(
+    conn: *QuicConn,
+    identity: *const quic_tls.Identity,
+    local_cid: [8]u8,
+    seed: [32]u8,
+    random_bytes: [32]u8,
+) Error!void {
+    conn.wipe();
+    conn.used = true;
+    conn.role_server = true;
+    conn.local_cid = local_cid;
+    conn.hs = quic_tls.Handshake.initServer(identity, seed, random_bytes, local_cid) catch |e| return mapTls(e);
+    conn.recovery = .{};
+}
+
+/// One lossless datagram. A 0-RTT packet is skipped. An unknown version draws a Version Negotiation packet while the 3× budget allows it. The reply is otherwise Initial and Handshake packets, or empty when the budget cannot hold a whole packet. Retry and `NEW_CONNECTION_ID` are not produced.
+pub fn recvDatagram(conn: *QuicConn, source: Source, datagram: []const u8, out: []u8) Error!usize {
+    if (!conn.used or conn.discard or datagram.len == 0) return 0;
+    conn.amp_recv +|= datagram.len;
+    if (idleExpired(conn)) {
+        conn.discard = true;
+        conn.closed = true;
+        conn.handshake_done = false;
+        return 0;
+    }
+    if (conn.path.verified and (source.addr != conn.path.addr or source.port != conn.path.port)) {
+        conn.discard = true;
+        conn.closed = true;
+        return writeTransportClose(conn, out);
+    }
+    if (negotiateVersion(datagram, out)) |n| {
+        if (n == 0 or !clampSend(conn, n)) return 0;
+        return n;
+    }
+    var offset: usize = 0;
+    while (offset < datagram.len) {
+        if (datagram[offset] & 0x80 == 0) break;
+        const hdr = peekLong(datagram[offset..]) catch break;
+        if (hdr.kind == .version_negotiation or hdr.kind == .retry) break;
+        if (hdr.version != version_1) break;
+        const packet_len = hdr.pn_offset + @as(usize, @intCast(hdr.length));
+        if (packet_len == 0 or offset + packet_len > datagram.len) break;
+        if (hdr.kind == .zero_rtt) {
+            offset += packet_len;
+            continue;
+        }
+        if (hdr.kind != .initial and hdr.kind != .handshake) break;
+        ingestLong(conn, source, hdr, datagram[offset .. offset + packet_len]) catch |e| switch (e) {
+            error.Protocol => {
+                conn.hs.abandon();
+                conn.discard = true;
+                conn.closed = true;
+                conn.handshake_done = false;
+                return writeTransportClose(conn, out);
+            },
+            else => return e,
+        };
+        offset += packet_len;
+    }
+    noteProgress(conn, source);
+    return writeFlight(conn, out);
+}
+
+fn monotonicMs() i64 {
+    var ts: posix.timespec = undefined;
+    switch (posix.errno(posix.system.clock_gettime(.MONOTONIC, &ts))) {
+        .SUCCESS => return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000),
+        else => return 0,
+    }
+}
+
+fn idleExpired(conn: *const QuicConn) bool {
+    if (conn.idle_deadline_ms == 0) return false;
+    if (monotonicMs() < conn.idle_deadline_ms) return false;
+    return !conn.handshake_done or !conn.request_done;
+}
+
+fn noteProgress(conn: *QuicConn, source: Source) void {
+    if (source.idle_timeout_ms == 0) return;
+    const now = monotonicMs();
+    conn.last_progress_ms = now;
+    const timeout: i64 = @intCast(@min(source.idle_timeout_ms, @as(u64, std.math.maxInt(i64))));
+    conn.idle_deadline_ms = now +| timeout;
+}
+
+/// Version Negotiation for a long header whose version is neither 0 nor `0x00000001`.
+/// `null` means the datagram is not that case. `0` means the 3× cap cannot hold the reply.
+pub fn negotiateVersion(datagram: []const u8, out: []u8) ?usize {
+    if (datagram.len == 0 or datagram[0] & 0x80 == 0) return null;
+    const hdr = peekLong(datagram) catch return null;
+    if (hdr.version == 0 or hdr.version == version_1) return null;
+    const n = writeVersionNegotiation(out, hdr.scid, hdr.dcid) catch return 0;
+    if (n > datagram.len *| 3) return 0;
+    return n;
+}
+
+fn writeTransportClose(conn: *QuicConn, out: []u8) Error!usize {
+    const frame = [_]u8{ 0x1c, 0x0a, 0x00, 0x00 };
+    if (conn.peer_cid_count == 0) return 0;
+    const peer = conn.peer_cids[0].slice();
+    if (conn.levels[2].installed) {
+        const pn = conn.spaces[2].next_send;
+        const n = try writeShortPacket(out, peer, &frame, conn.levels[2].server, pn);
+        if (!clampSend(conn, n)) return 0;
+        conn.spaces[2].next_send = pn + 1;
+        return n;
+    }
+    if (conn.levels[1].installed) {
+        const pn = conn.spaces[1].next_send;
+        const n = try writeLongPacket(out, .handshake, peer, &conn.local_cid, &frame, conn.levels[1].server, pn, 0);
+        if (!clampSend(conn, n)) return 0;
+        conn.spaces[1].next_send = pn + 1;
+        return n;
+    }
+    if (conn.original_dcid.len != 8) return 0;
+    const keys = quic_tls.initialLevel(conn.original_dcid.slice());
+    const pn = conn.spaces[0].next_send;
+    const n = try writeLongPacket(out, .initial, peer, &conn.local_cid, &frame, keys.server, pn, 0);
+    if (!clampSend(conn, n)) return 0;
+    conn.spaces[0].next_send = pn + 1;
+    return n;
+}
+
+fn ingestLong(conn: *QuicConn, source: Source, hdr: Header, packet: []const u8) Error!void {
+    var dcid_buf: [20]u8 = undefined;
+    var scid_buf: [20]u8 = undefined;
+    if (hdr.dcid.len > 20 or hdr.scid.len > 20) return error.Packet;
+    @memcpy(dcid_buf[0..hdr.dcid.len], hdr.dcid);
+    @memcpy(scid_buf[0..hdr.scid.len], hdr.scid);
+    const dcid = dcid_buf[0..hdr.dcid.len];
+    const scid = scid_buf[0..hdr.scid.len];
+
+    if (hdr.kind == .initial) {
+        if (conn.original_dcid.len == 0) {
+            if (dcid.len != 8 or scid.len != 8) return error.Packet;
+            conn.original_dcid.len = 8;
+            @memcpy(conn.original_dcid.bytes[0..8], dcid);
+            conn.hs.original_dcid = dcid_buf[0..8].*;
+            conn.hs.peer_cid = scid_buf[0..8].*;
+            rememberPeer(conn, scid);
+        } else if (!addressedTo(conn, dcid)) return;
+    } else if (dcid.len != 8 or !std.mem.eql(u8, dcid, &conn.local_cid)) {
+        return;
+    } else if (scid.len != 0) {
+        rememberPeer(conn, scid);
+    }
+
+    if (packet.len > 2048) return error.Packet;
+    var copy: [2048]u8 = undefined;
+    @memcpy(copy[0..packet.len], packet);
+    var plain: [2048]u8 = undefined;
+    const opened = if (hdr.kind == .initial) blk: {
+        const level = quic_tls.initialLevel(conn.original_dcid.slice());
+        break :blk try openLongPayload(copy[0..packet.len], level.client, &plain);
+    } else blk: {
+        if (!conn.levels[1].installed) return error.State;
+        break :blk try openLongPayload(copy[0..packet.len], conn.levels[1].client, &plain);
+    };
+    var crypto_buf: [2048]u8 = undefined;
+    const n = try readCrypto(plain[0..opened.payload_len], &crypto_buf);
+    if (hdr.kind == .initial) {
+        if (conn.hs.got_ch) return;
+        conn.hs.acceptInitial(crypto_buf[0..n]) catch return error.Protocol;
+    } else {
+        conn.hs.acceptHandshake(crypto_buf[0..n]) catch return error.Protocol;
+        if (conn.hs.done) {
+            conn.handshake_done = true;
+            conn.path = .{ .addr = source.addr, .port = source.port, .verified = true };
+        }
+    }
+    installConnKeys(conn);
+}
+
+fn installConnKeys(conn: *QuicConn) void {
+    const hs = conn.hs;
+    installKeys(conn, &hs);
+}
+
+fn addressedTo(conn: *const QuicConn, dcid: []const u8) bool {
+    if (dcid.len == 8 and std.mem.eql(u8, dcid, &conn.local_cid)) return true;
+    return conn.original_dcid.len == dcid.len and std.mem.eql(u8, conn.original_dcid.slice(), dcid);
+}
+
+fn rememberPeer(conn: *QuicConn, cid: []const u8) void {
+    if (cid.len == 0 or cid.len > 20) return;
+    var i: usize = 0;
+    while (i < conn.peer_cid_count) : (i += 1) {
+        const have = conn.peer_cids[i];
+        if (have.len == cid.len and std.mem.eql(u8, have.slice(), cid)) return;
+    }
+    if (conn.peer_cid_count >= conn.peer_cids.len) return;
+    conn.peer_cids[conn.peer_cid_count] = .{ .len = @intCast(cid.len) };
+    @memcpy(conn.peer_cids[conn.peer_cid_count].bytes[0..cid.len], cid);
+    conn.peer_cid_count += 1;
+}
+
+fn writeFlight(conn: *QuicConn, out: []u8) Error!usize {
+    var n: usize = 0;
+    if (conn.spaces[0].next_send == 0 and conn.hs.initial_send_len > 0) {
+        n += try sealFlight(conn, 0, .initial, conn.hs.initial_send[0..conn.hs.initial_send_len], out[n..]);
+    }
+    if (conn.spaces[1].next_send == 0 and conn.hs.handshake_send_len > 0 and conn.levels[1].installed) {
+        n += try sealFlight(conn, 1, .handshake, conn.hs.handshake_send[0..conn.hs.handshake_send_len], out[n..]);
+    }
+    return n;
+}
+
+fn sealFlight(conn: *QuicConn, space: usize, kind: LongKind, crypto: []const u8, out: []u8) Error!usize {
+    if (conn.peer_cid_count == 0) return 0;
+    var frame: [3072]u8 = undefined;
+    const flen = try writeCrypto(&frame, crypto);
+    var sealed: [4096]u8 = undefined;
+    const keys = if (space == 0) conn.levels[0].server else conn.levels[1].server;
+    const peer = conn.peer_cids[0].slice();
+    const pn = conn.spaces[space].next_send;
+    const n = try writeLongPacket(&sealed, kind, peer, &conn.local_cid, frame[0..flen], keys, pn, 0);
+    if (n > out.len) return error.NoSpace;
+    if (!clampSend(conn, n)) return 0;
+    @memcpy(out[0..n], sealed[0..n]);
+    conn.spaces[space].next_send = pn + 1;
+    return n;
+}
+
+/// Bytes still allowed before the peer's address is verified. The cap is 3 × bytes received.
+fn clampSend(conn: *QuicConn, n: usize) bool {
+    if (n == 0) return false;
+    if (!conn.path.verified) {
+        const cap = std.math.mul(u64, conn.amp_recv, 3) catch return false;
+        if (conn.amp_sent + n > cap) return false;
+    }
+    conn.amp_sent += n;
+    return true;
+}
+
+/// A 0-RTT datagram is ignored. `conn` is not written, so stream offsets stay put.
+pub fn discardZeroRtt(conn: *const QuicConn, datagram: []const u8) Error!bool {
+    _ = conn;
+    if (datagram.len == 0 or datagram[0] & 0x80 == 0) return false;
+    const hdr = try peekLong(datagram);
+    return hdr.kind == .zero_rtt;
+}
+
+pub fn readVarint(buf: []const u8, pos: *usize) Error!u64 {
+    if (pos.* >= buf.len) return error.Packet;
+    const first = buf[pos.*];
+    const len: usize = @as(usize, 1) << @intCast(first >> 6);
+    if (pos.* + len > buf.len) return error.Packet;
+    var value: u64 = first & 0x3f;
+    var i: usize = 1;
+    while (i < len) : (i += 1) {
+        value = (value << 8) | buf[pos.* + i];
+    }
+    pos.* += len;
+    return value;
+}
+
+pub const Header = struct {
+    kind: Kind,
+    version: u32 = 0,
+    dcid: []const u8 = &.{},
+    scid: []const u8 = &.{},
+    token: []const u8 = &.{},
+    length: u64 = 0,
+    pn_offset: usize = 0,
+
+    pub const Kind = enum { initial, zero_rtt, handshake, retry, version_negotiation, one_rtt };
+};
+
+/// Long-header fields up to the packet number. Version 0 is a Version Negotiation packet.
+pub fn peekLong(buf: []const u8) Error!Header {
+    if (buf.len < 7 or buf[0] & 0x80 == 0) return error.Packet;
+    const version = std.mem.readInt(u32, buf[1..5], .big);
+    var pos: usize = 5;
+    const dcil: usize = buf[pos];
+    pos += 1;
+    if (dcil > 20 or pos + dcil > buf.len) return error.Packet;
+    const dcid = buf[pos .. pos + dcil];
+    pos += dcil;
+    if (pos >= buf.len) return error.Packet;
+    const scil: usize = buf[pos];
+    pos += 1;
+    if (scil > 20 or pos + scil > buf.len) return error.Packet;
+    const scid = buf[pos .. pos + scil];
+    pos += scil;
+    if (version == 0) {
+        return .{
+            .kind = .version_negotiation,
+            .version = 0,
+            .dcid = dcid,
+            .scid = scid,
+            .pn_offset = pos,
+        };
+    }
+    const type_bits: u8 = (buf[0] & 0x30) >> 4;
+    const kind: Header.Kind = switch (type_bits) {
+        0 => .initial,
+        1 => .zero_rtt,
+        2 => .handshake,
+        3 => .retry,
+        else => unreachable,
+    };
+    var token: []const u8 = &.{};
+    if (kind == .initial) {
+        const token_len = try readVarint(buf, &pos);
+        if (pos + token_len > buf.len) return error.Packet;
+        token = buf[pos .. pos + @as(usize, @intCast(token_len))];
+        pos += @intCast(token_len);
+    }
+    if (kind == .retry) {
+        if (pos + 16 > buf.len) return error.Packet;
+        return .{
+            .kind = kind,
+            .version = version,
+            .dcid = dcid,
+            .scid = scid,
+            .token = buf[pos .. buf.len - 16],
+            .pn_offset = pos,
+        };
+    }
+    const length = try readVarint(buf, &pos);
+    return .{
+        .kind = kind,
+        .version = version,
+        .dcid = dcid,
+        .scid = scid,
+        .token = token,
+        .length = length,
+        .pn_offset = pos,
+    };
+}
+
+pub fn peekShort(buf: []const u8, dcid_len: usize) Error!Header {
+    if (buf.len < 1 + dcid_len or buf[0] & 0xc0 != 0x40) return error.Packet;
+    return .{
+        .kind = .one_rtt,
+        .dcid = buf[1 .. 1 + dcid_len],
+        .pn_offset = 1 + dcid_len,
+    };
+}
+
+/// Version Negotiation. `dcid` is the source id of the packet that triggered it.
+pub fn writeVersionNegotiation(dst: []u8, dcid: []const u8, scid: []const u8) Error!usize {
+    if (dcid.len > 20 or scid.len > 20) return error.Packet;
+    const total = 7 + dcid.len + scid.len + 4;
+    if (dst.len < total) return error.NoSpace;
+    dst[0] = 0x80;
+    std.mem.writeInt(u32, dst[1..5], 0, .big);
+    dst[5] = @intCast(dcid.len);
+    @memcpy(dst[6 .. 6 + dcid.len], dcid);
+    var pos = 6 + dcid.len;
+    dst[pos] = @intCast(scid.len);
+    pos += 1;
+    @memcpy(dst[pos .. pos + scid.len], scid);
+    pos += scid.len;
+    std.mem.writeInt(u32, dst[pos..][0..4], version_1, .big);
+    return total;
+}
+
+pub const LongKind = enum { initial, handshake };
+
+fn varintSize(value: u64) usize {
+    if (value <= 63) return 1;
+    if (value <= 16383) return 2;
+    if (value <= 1_073_741_823) return 4;
+    return 8;
+}
+
+fn mapTls(err: quic_tls.Error) Error {
+    return switch (err) {
+        error.Packet => error.Packet,
+        error.Crypto, error.AuthenticationFailed => error.Protocol,
+    };
+}
+
+/// Seal one Initial or Handshake packet. `plain` is the frame payload. `min_datagram` pads with zeros.
+pub fn writeLongPacket(
+    out: []u8,
+    kind: LongKind,
+    dcid: []const u8,
+    scid: []const u8,
+    plain: []const u8,
+    keys: quic_tls.DirectionalKeys,
+    pn: u64,
+    min_datagram: usize,
+) Error!usize {
+    if (dcid.len > 20 or scid.len > 20 or pn > 65535) return error.Packet;
+    const pn_len: usize = 2;
+    const type_byte: u8 = (if (kind == .initial) @as(u8, 0xc0) else 0xe0) | 0x01;
+    var len_size: usize = 1;
+    var payload_len: usize = plain.len;
+    var header_len: usize = 0;
+    var spins: u8 = 0;
+    while (spins < 4) : (spins += 1) {
+        const token_len: usize = if (kind == .initial) 1 else 0;
+        header_len = 1 + 4 + 1 + dcid.len + 1 + scid.len + token_len + len_size + pn_len;
+        if (header_len + 16 > out.len) return error.NoSpace;
+        payload_len = plain.len;
+        const overhead = header_len + 16;
+        if (min_datagram > overhead + payload_len) payload_len = min_datagram - overhead;
+        if (payload_len > out.len - overhead) return error.NoSpace;
+        const length_val: u64 = @intCast(pn_len + payload_len + 16);
+        const need = varintSize(length_val);
+        if (need == len_size) break;
+        len_size = need;
+    } else return error.Packet;
+
+    var hdr: [80]u8 = undefined;
+    if (header_len > hdr.len) return error.Packet;
+    hdr[0] = type_byte;
+    std.mem.writeInt(u32, hdr[1..5], version_1, .big);
+    var p: usize = 5;
+    hdr[p] = @intCast(dcid.len);
+    p += 1;
+    @memcpy(hdr[p..][0..dcid.len], dcid);
+    p += dcid.len;
+    hdr[p] = @intCast(scid.len);
+    p += 1;
+    @memcpy(hdr[p..][0..scid.len], scid);
+    p += scid.len;
+    if (kind == .initial) {
+        hdr[p] = 0;
+        p += 1;
+    }
+    const length_val: u64 = @intCast(pn_len + payload_len + 16);
+    p += try writeVarint(hdr[p..], length_val);
+    const pn_off = p;
+    hdr[p] = @intCast((pn >> 8) & 0xff);
+    hdr[p + 1] = @intCast(pn & 0xff);
+    p += 2;
+    if (p != header_len) return error.Packet;
+
+    var plain_buf: [4096]u8 = undefined;
+    if (payload_len > plain_buf.len) return error.NoSpace;
+    @memcpy(plain_buf[0..plain.len], plain);
+    if (payload_len > plain.len) @memset(plain_buf[plain.len..payload_len], 0);
+    return writeLongPacketSeal(hdr[0..header_len], pn_off, plain_buf[0..payload_len], out, keys, pn);
+}
+
+fn writeLongPacketSeal(hdr: []const u8, pn_off: usize, plain: []const u8, out: []u8, keys: quic_tls.DirectionalKeys, pn: u64) Error!usize {
+    return quic_tls.sealLong(hdr, pn_off, plain, out, keys, pn) catch |e| return mapTls(e);
+}
+
+pub fn writeShortPacket(out: []u8, dcid: []const u8, plain: []const u8, keys: quic_tls.DirectionalKeys, pn: u64) Error!usize {
+    if (dcid.len > 20 or pn > 65535) return error.Packet;
+    var hdr: [24]u8 = undefined;
+    hdr[0] = 0x41;
+    @memcpy(hdr[1..][0..dcid.len], dcid);
+    const pn_off = 1 + dcid.len;
+    hdr[pn_off] = @intCast((pn >> 8) & 0xff);
+    hdr[pn_off + 1] = @intCast(pn & 0xff);
+    const header_len = pn_off + 2;
+    return quic_tls.sealShort(hdr[0..header_len], pn_off, plain, out, keys, pn) catch |e| return mapTls(e);
+}
+
+pub fn openLongPayload(packet: []u8, keys: quic_tls.DirectionalKeys, out: []u8) Error!quic_tls.Opened {
+    return quic_tls.openLong(packet, keys, out) catch |e| return mapTls(e);
+}
+
+pub fn openShortPayload(packet: []u8, dcid_len: usize, keys: quic_tls.DirectionalKeys, out: []u8) Error!quic_tls.Opened {
+    return quic_tls.openShort(packet, dcid_len, keys, out) catch |e| return mapTls(e);
+}
+
+pub fn writeCrypto(dst: []u8, data: []const u8) Error!usize {
+    if (dst.len < 1 + 1 + 2) return error.NoSpace;
+    dst[0] = 0x06;
+    var n: usize = 1;
+    n += try writeVarint(dst[n..], 0);
+    n += try writeVarint(dst[n..], data.len);
+    if (n + data.len > dst.len) return error.NoSpace;
+    @memcpy(dst[n..][0..data.len], data);
+    return n + data.len;
+}
+
+pub fn readCrypto(payload: []const u8, dst: []u8) Error!usize {
+    var pos: usize = 0;
+    var used: usize = 0;
+    while (pos < payload.len) {
+        if (try skipAuxFrame(payload, &pos)) continue;
+        if (payload[pos] != 0x06) return error.Packet;
+        pos += 1;
+        const off = try readVarint(payload, &pos);
+        const len = try readVarint(payload, &pos);
+        if (pos + len > payload.len) return error.Packet;
+        const start: usize = @intCast(off);
+        const n: usize = @intCast(len);
+        if (start + n > dst.len) return error.NoSpace;
+        @memcpy(dst[start..][0..n], payload[pos..][0..n]);
+        used = @max(used, start + n);
+        pos += n;
+    }
+    return used;
+}
+
+/// PADDING, PING, ACK, HANDSHAKE_DONE, and flow-control frames. CRYPTO and STREAM stay put.
+pub fn skipAuxFrame(buf: []const u8, pos: *usize) Error!bool {
+    if (pos.* >= buf.len) return error.Packet;
+    const b = buf[pos.*];
+    if (b == 0x06 or b & 0xf8 == 0x08) return false;
+    if (b == 0x00 or b == 0x01 or b == 0x1e) {
+        pos.* += 1;
+        return true;
+    }
+    pos.* += 1;
+    switch (b) {
+        0x02, 0x03 => {
+            _ = try readVarint(buf, pos);
+            _ = try readVarint(buf, pos);
+            const ranges = try readVarint(buf, pos);
+            _ = try readVarint(buf, pos);
+            var i: u64 = 0;
+            while (i < ranges) : (i += 1) {
+                _ = try readVarint(buf, pos);
+                _ = try readVarint(buf, pos);
+            }
+            if (b == 0x03) {
+                _ = try readVarint(buf, pos);
+                _ = try readVarint(buf, pos);
+                _ = try readVarint(buf, pos);
+            }
+        },
+        0x04 => {
+            _ = try readVarint(buf, pos);
+            _ = try readVarint(buf, pos);
+            _ = try readVarint(buf, pos);
+        },
+        0x05, 0x11, 0x15 => {
+            _ = try readVarint(buf, pos);
+            _ = try readVarint(buf, pos);
+        },
+        0x07 => {
+            const n = try readVarint(buf, pos);
+            if (pos.* + n > buf.len) return error.Packet;
+            pos.* += @intCast(n);
+        },
+        0x10, 0x12, 0x13, 0x14, 0x16, 0x17, 0x19 => {
+            _ = try readVarint(buf, pos);
+        },
+        0x18 => {
+            _ = try readVarint(buf, pos);
+            _ = try readVarint(buf, pos);
+            if (pos.* >= buf.len) return error.Packet;
+            const n: usize = buf[pos.*];
+            pos.* += 1;
+            if (n > 20 or pos.* + n + 16 > buf.len) return error.Packet;
+            pos.* += n + 16;
+        },
+        0x1a, 0x1b => {
+            if (pos.* + 8 > buf.len) return error.Packet;
+            pos.* += 8;
+        },
+        0x1c, 0x1d => pos.* = buf.len,
+        else => return error.Packet,
+    }
+    return true;
+}
+
+pub fn writeVarint(dst: []u8, value: u64) Error!usize {
+    if (value <= 63) {
+        if (dst.len < 1) return error.NoSpace;
+        dst[0] = @intCast(value);
+        return 1;
+    }
+    if (value <= 16383) {
+        if (dst.len < 2) return error.NoSpace;
+        dst[0] = @intCast(0x40 | (value >> 8));
+        dst[1] = @intCast(value & 0xff);
+        return 2;
+    }
+    if (value <= 1_073_741_823) {
+        if (dst.len < 4) return error.NoSpace;
+        std.mem.writeInt(u32, dst[0..4], @intCast(value), .big);
+        dst[0] |= 0x80;
+        return 4;
+    }
+    if (dst.len < 8) return error.NoSpace;
+    std.mem.writeInt(u64, dst[0..8], value, .big);
+    dst[0] |= 0xc0;
+    return 8;
+}
+
+test "protected initial packet roundtrip" {
+    const dcid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const scid = [_]u8{ 8, 7, 6, 5, 4, 3, 2, 1 };
+    const keys = quic_tls.initialLevel(&dcid);
+    var frame: [64]u8 = undefined;
+    const msg = "client-hello";
+    const flen = try writeCrypto(&frame, msg);
+    var packet: [256]u8 = undefined;
+    const n = try writeLongPacket(&packet, .initial, &dcid, &scid, frame[0..flen], keys.client, 0, 0);
+    var plain: [256]u8 = undefined;
+    const opened = try openLongPayload(packet[0..n], keys.client, &plain);
+    var crypto_buf: [64]u8 = undefined;
+    const clen = try readCrypto(plain[0..opened.payload_len], &crypto_buf);
+    try std.testing.expectEqualStrings(msg, crypto_buf[0..clen]);
+    const hdr = try peekLong(packet[0..n]);
+    try std.testing.expectEqual(Header.Kind.initial, hdr.kind);
+    try std.testing.expectEqualSlices(u8, &dcid, hdr.dcid);
+}
+
+test "varint roundtrip" {
+    var buf: [8]u8 = undefined;
+    const n = try writeVarint(&buf, 0x049e);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    var pos: usize = 0;
+    try std.testing.expectEqual(@as(u64, 0x049e), try readVarint(buf[0..n], &pos));
+}
+
+test "long header and version negotiation" {
+    const dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+    var vn: [64]u8 = undefined;
+    const n = try writeVersionNegotiation(&vn, &dcid, &.{});
+    const hdr = try peekLong(vn[0..n]);
+    try std.testing.expectEqual(Header.Kind.version_negotiation, hdr.kind);
+    try std.testing.expectEqualSlices(u8, &dcid, hdr.dcid);
+    try std.testing.expectEqual(@as(u32, version_1), std.mem.readInt(u32, vn[hdr.pn_offset..][0..4], .big));
+
+    var initial: [64]u8 = undefined;
+    initial[0] = 0xc0;
+    std.mem.writeInt(u32, initial[1..5], version_1, .big);
+    initial[5] = 8;
+    @memcpy(initial[6..14], &dcid);
+    initial[14] = 0;
+    var pos: usize = 15;
+    pos += try writeVarint(initial[pos..], 0);
+    pos += try writeVarint(initial[pos..], 4);
+    initial[pos] = 0;
+    const parsed = try peekLong(initial[0 .. pos + 1]);
+    try std.testing.expectEqual(Header.Kind.initial, parsed.kind);
+    try std.testing.expectEqual(@as(u64, 4), parsed.length);
+    try std.testing.expectEqualSlices(u8, &dcid, parsed.dcid);
+    try std.testing.expectEqual(@as(usize, 0), parsed.token.len);
+
+    const short = [_]u8{ 0x40, 1, 2, 3, 4, 5, 6, 7, 8, 0 };
+    const sh = try peekShort(&short, 8);
+    try std.testing.expectEqual(Header.Kind.one_rtt, sh.kind);
+    try std.testing.expectEqual(@as(usize, 9), sh.pn_offset);
+}
+
+fn buildLong(
+    out: []u8,
+    pkt_type: u8,
+    dcid: []const u8,
+    scid: []const u8,
+    payload: []const u8,
+    keys: quic_tls.DirectionalKeys,
+    pn: u64,
+) !usize {
+    var header: [64]u8 = undefined;
+    var n: usize = 0;
+    header[n] = 0xc0 | (pkt_type << 4) | 0x03;
+    n += 1;
+    std.mem.writeInt(u32, header[n..][0..4], version_1, .big);
+    n += 4;
+    header[n] = @intCast(dcid.len);
+    n += 1;
+    @memcpy(header[n..][0..dcid.len], dcid);
+    n += dcid.len;
+    header[n] = @intCast(scid.len);
+    n += 1;
+    @memcpy(header[n..][0..scid.len], scid);
+    n += scid.len;
+    if (pkt_type == 0) {
+        header[n] = 0;
+        n += 1;
+    }
+    const length: u64 = payload.len + 4 + 16;
+    n += try writeVarint(header[n..], length);
+    const pn_offset = n;
+    header[n] = @intCast((pn >> 24) & 0xff);
+    header[n + 1] = @intCast((pn >> 16) & 0xff);
+    header[n + 2] = @intCast((pn >> 8) & 0xff);
+    header[n + 3] = @intCast(pn & 0xff);
+    n += 4;
+    return quic_tls.sealLong(header[0..n], pn_offset, payload, out, keys, pn);
+}
+
+fn cryptoFrame(dst: []u8, data: []const u8) !usize {
+    dst[0] = 0x06;
+    var n: usize = 1;
+    n += try writeVarint(dst[n..], 0);
+    n += try writeVarint(dst[n..], data.len);
+    @memcpy(dst[n..][0..data.len], data);
+    return n + data.len;
+}
+
+fn payloadCrypto(plain: []const u8) ![]const u8 {
+    var pos: usize = 0;
+    while (pos < plain.len and plain[pos] == 0) pos += 1;
+    if (pos >= plain.len or plain[pos] != 0x06) return error.Packet;
+    pos += 1;
+    _ = try readVarint(plain, &pos);
+    const len = try readVarint(plain, &pos);
+    return plain[pos .. pos + @as(usize, @intCast(len))];
+}
+
+test "protected handshake agrees" {
+    const cert_pem = @import("h3_fixture.zig").cert_pem;
+    const key_pem = @import("h3_fixture.zig").key_pem;
+    const id = try quic_tls.loadIdentity(cert_pem, key_pem);
+    const client_cid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const original = [_]u8{ 8, 7, 6, 5, 4, 3, 2, 1 };
+    const server_cid = [_]u8{ 9, 9, 9, 9, 9, 9, 9, 9 };
+    var client = try quic_tls.Handshake.initClient([_]u8{0x11} ** 32, [_]u8{0x21} ** 32, client_cid, original);
+    var server = try quic_tls.Handshake.initServer(&id, [_]u8{0x22} ** 32, [_]u8{0x31} ** 32, server_cid);
+    server.peer_cid = client_cid;
+    server.original_dcid = original;
+    client.peer_cid = server_cid;
+    try client.writeClientHello();
+
+    var client_payload: [1400]u8 = undefined;
+    var plen = try cryptoFrame(&client_payload, client.initial_send[0..client.initial_send_len]);
+    while (plen < 1160) : (plen += 1) client_payload[plen] = 0;
+    const initial = quic_tls.initialLevel(&original);
+    var datagram: [1400]u8 = undefined;
+    const dn = try buildLong(&datagram, 0, &original, &client_cid, client_payload[0..plen], initial.client, 0);
+    var plain: [1400]u8 = undefined;
+    const opened = try quic_tls.openLong(datagram[0..dn], initial.client, &plain);
+    const ch = try payloadCrypto(plain[0..opened.payload_len]);
+    try server.acceptInitial(ch);
+
+    var spayload: [1400]u8 = undefined;
+    const sn = try cryptoFrame(&spayload, server.initial_send[0..server.initial_send_len]);
+    const s_init_n = try buildLong(&datagram, 0, &client_cid, &server_cid, spayload[0..sn], initial.server, 0);
+    const s_opened = try quic_tls.openLong(datagram[0..s_init_n], initial.server, &plain);
+    try client.acceptInitial(try payloadCrypto(plain[0..s_opened.payload_len]));
+
+    const hs_keys = quic_tls.quicKeys(server.server_hs_secret, server.suite);
+    const hn = try cryptoFrame(&spayload, server.handshake_send[0..server.handshake_send_len]);
+    const s_hs_n = try buildLong(&datagram, 2, &client_cid, &server_cid, spayload[0..hn], hs_keys, 0);
+    const hs_opened = try quic_tls.openLong(datagram[0..s_hs_n], hs_keys, &plain);
+    try client.acceptHandshake(try payloadCrypto(plain[0..hs_opened.payload_len]));
+
+    const client_hs = quic_tls.quicKeys(client.client_hs_secret, client.suite);
+    const cn = try cryptoFrame(&spayload, client.handshake_send[0..client.handshake_send_len]);
+    const c_hs_n = try buildLong(&datagram, 2, &server_cid, &client_cid, spayload[0..cn], client_hs, 0);
+    const c_opened = try quic_tls.openLong(datagram[0..c_hs_n], client_hs, &plain);
+    try server.acceptHandshake(try payloadCrypto(plain[0..c_opened.payload_len]));
+
+    try std.testing.expect(client.done);
+    try std.testing.expect(server.done);
+    try std.testing.expectEqualSlices(u8, &client.client_app_secret, &server.client_app_secret);
+}
+
+test "freelist slot wipes keys" {
+    const gpa = std.testing.allocator;
+    const conn = try create(gpa);
+    defer destroy(gpa, conn);
+    conn.used = true;
+    conn.levels[0].installed = true;
+    conn.levels[0].client.key[0] = 0xaa;
+    conn.levels[1].installed = true;
+    conn.levels[1].server.secret[0] = 0xbb;
+    conn.levels[2].installed = true;
+    conn.levels[2].client.secret[0] = 0xcc;
+    conn.local_cid[0] = 7;
+    conn.header_arena_used = 4;
+    conn.wipe();
+    try std.testing.expect(!conn.used);
+    try std.testing.expectEqual(@as(u8, 0), conn.local_cid[0]);
+    try std.testing.expect(!conn.levels[0].installed);
+    try std.testing.expect(!conn.levels[1].installed);
+    try std.testing.expect(!conn.levels[2].installed);
+    try std.testing.expectEqual(@as(u8, 0), conn.levels[0].client.key[0]);
+    try std.testing.expectEqual(@as(u8, 0), conn.levels[1].server.secret[0]);
+    try std.testing.expectEqual(@as(u8, 0), conn.levels[2].client.secret[0]);
+    try std.testing.expectEqual(@as(usize, 0), conn.header_arena_used);
+}
+
+test "application keys install on the slot and a 0-RTT datagram does not move streams" {
+    const cert_pem = @import("h3_fixture.zig").cert_pem;
+    const key_pem = @import("h3_fixture.zig").key_pem;
+    const id = try quic_tls.loadIdentity(cert_pem, key_pem);
+    const client_cid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const original = [_]u8{ 8, 7, 6, 5, 4, 3, 2, 1 };
+    const server_cid = [_]u8{ 9, 9, 9, 9, 9, 9, 9, 9 };
+    var client = try quic_tls.Handshake.initClient([_]u8{0x11} ** 32, [_]u8{0x21} ** 32, client_cid, original);
+    var server_hs = try quic_tls.Handshake.initServer(&id, [_]u8{0x22} ** 32, [_]u8{0x31} ** 32, server_cid);
+    server_hs.peer_cid = client_cid;
+    server_hs.original_dcid = original;
+    client.peer_cid = server_cid;
+    try client.writeClientHello();
+    try server_hs.acceptInitial(client.initial_send[0..client.initial_send_len]);
+    try client.acceptInitial(server_hs.initial_send[0..server_hs.initial_send_len]);
+    try client.acceptHandshake(server_hs.handshake_send[0..server_hs.handshake_send_len]);
+    try server_hs.acceptHandshake(client.handshake_send[0..client.handshake_send_len]);
+
+    const gpa = std.testing.allocator;
+    const conn = try create(gpa);
+    defer destroy(gpa, conn);
+    conn.streams[0] = .{ .id = 0, .active = true, .recv_off = 40 };
+    conn.stream_count = 1;
+    installKeys(conn, &server_hs);
+    try std.testing.expect(conn.levels[0].installed);
+    try std.testing.expect(conn.levels[1].installed);
+    try std.testing.expect(conn.levels[2].installed);
+    try std.testing.expectEqualSlices(u8, &server_hs.client_app_secret, &conn.levels[2].client.secret);
+    try std.testing.expectEqualSlices(u8, &server_hs.server_app_secret, &conn.levels[2].server.secret);
+    try std.testing.expectEqualSlices(u8, &server_hs.client_hs_secret, &conn.levels[1].client.secret);
+    try std.testing.expectEqual(quic_tls.Suite.aes_128_gcm, conn.levels[0].client.suite);
+
+    const zero_rtt = [_]u8{
+        0xd0, 0x00, 0x00, 0x00, 0x01, 8, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 0x00,
+    };
+    const initial = [_]u8{
+        0xc0, 0x00, 0x00, 0x00, 0x01, 8, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 0x00, 0x00,
+    };
+    try std.testing.expect(try discardZeroRtt(conn, &zero_rtt));
+    try std.testing.expect(!try discardZeroRtt(conn, &initial));
+    try std.testing.expectEqual(@as(u64, 40), conn.streams[0].recv_off);
+    try std.testing.expect(conn.streams[0].active);
+    try std.testing.expectEqual(@as(u16, 1), conn.stream_count);
+    try std.testing.expectEqual(@as(usize, 0), conn.header_arena_used);
+}
+
+test "lossless handshake finishes inside the amplification budget" {
+    const cert_pem = @import("h3_fixture.zig").cert_pem;
+    const key_pem = @import("h3_fixture.zig").key_pem;
+    const id = try quic_tls.loadIdentity(cert_pem, key_pem);
+    const gpa = std.testing.allocator;
+    const conn = try create(gpa);
+    defer destroy(gpa, conn);
+    const local_cid = [_]u8{ 9, 9, 9, 9, 9, 9, 9, 9 };
+    const client_cid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const original = [_]u8{ 8, 7, 6, 5, 4, 3, 2, 1 };
+    try startServer(conn, &id, local_cid, [_]u8{0x22} ** 32, [_]u8{0x31} ** 32);
+    conn.streams[0] = .{ .id = 0, .active = true, .recv_off = 11 };
+    conn.stream_count = 1;
+
+    var client = try quic_tls.Handshake.initClient([_]u8{0x11} ** 32, [_]u8{0x21} ** 32, client_cid, original);
+    client.peer_cid = local_cid;
+    try client.writeClientHello();
+    var frame: [1400]u8 = undefined;
+    const flen = try writeCrypto(&frame, client.initial_send[0..client.initial_send_len]);
+    var packet: [1500]u8 = undefined;
+    const init_keys = quic_tls.initialLevel(&original);
+    const initial_n = try writeLongPacket(&packet, .initial, &original, &client_cid, frame[0..flen], init_keys.client, 0, 1200);
+
+    const source = Source{ .addr = 0x7f000001, .port = 4433 };
+    const zero_rtt = [_]u8{
+        0xd0, 0x00, 0x00, 0x00, 0x01, 8, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 0x00,
+    };
+    var out: [4096]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try recvDatagram(conn, source, &zero_rtt, &out));
+    try std.testing.expectEqual(@as(u64, 11), conn.streams[0].recv_off);
+    try std.testing.expectEqual(@as(u16, 1), conn.stream_count);
+    try std.testing.expect(!conn.path.verified);
+
+    const reply = try recvDatagram(conn, source, packet[0..initial_n], &out);
+    try std.testing.expect(reply > 0);
+    try std.testing.expect(reply <= 3 * initial_n);
+    try std.testing.expect(conn.amp_sent <= 3 * conn.amp_recv);
+    try std.testing.expect(!conn.path.verified);
+    try std.testing.expect(!conn.handshake_done);
+    try std.testing.expectEqualSlices(u8, &local_cid, &conn.local_cid);
+    try std.testing.expectEqual(@as(u8, 1), conn.peer_cid_count);
+    try std.testing.expectEqualSlices(u8, &client_cid, conn.peer_cids[0].slice());
+    try std.testing.expectEqual(@as(u64, 12000), conn.recovery.cwnd);
+    try std.testing.expectEqual(std.math.maxInt(u64), conn.recovery.ssthresh);
+    try std.testing.expectEqual(@as(u64, 0), conn.recovery.bytes_in_flight);
+
+    var off: usize = 0;
+    var saw_initial = false;
+    var saw_handshake = false;
+    while (off < reply) {
+        try std.testing.expect((out[off] & 0x30) != 0x30);
+        const hdr = try peekLong(out[off..]);
+        try std.testing.expect(hdr.kind != .retry);
+        try std.testing.expectEqualSlices(u8, &local_cid, hdr.scid);
+        try std.testing.expectEqualSlices(u8, &client_cid, hdr.dcid);
+        const end = off + hdr.pn_offset + @as(usize, @intCast(hdr.length));
+        try std.testing.expect(end <= reply);
+        var copy: [2048]u8 = undefined;
+        const plen = end - off;
+        try std.testing.expect(plen <= copy.len);
+        @memcpy(copy[0..plen], out[off..end]);
+        var plain: [2048]u8 = undefined;
+        if (hdr.kind == .initial) {
+            const opened = try openLongPayload(copy[0..plen], init_keys.server, &plain);
+            var crypto_buf: [2048]u8 = undefined;
+            const n = try readCrypto(plain[0..opened.payload_len], &crypto_buf);
+            try client.acceptInitial(crypto_buf[0..n]);
+            saw_initial = true;
+        } else if (hdr.kind == .handshake) {
+            const hs_keys = quic_tls.quicKeys(client.server_hs_secret, client.suite);
+            const opened = try openLongPayload(copy[0..plen], hs_keys, &plain);
+            var crypto_buf: [2048]u8 = undefined;
+            const n = try readCrypto(plain[0..opened.payload_len], &crypto_buf);
+            try client.acceptHandshake(crypto_buf[0..n]);
+            saw_handshake = true;
+        }
+        off = end;
+    }
+    try std.testing.expect(saw_initial);
+    try std.testing.expect(saw_handshake);
+    try std.testing.expect(client.done);
+
+    const fin_frame = try writeCrypto(&frame, client.handshake_send[0..client.handshake_send_len]);
+    const client_hs = quic_tls.quicKeys(client.client_hs_secret, client.suite);
+    const fin_n = try writeLongPacket(&packet, .handshake, &local_cid, &client_cid, frame[0..fin_frame], client_hs, 0, 0);
+    const again = try recvDatagram(conn, source, packet[0..fin_n], &out);
+    try std.testing.expectEqual(@as(usize, 0), again);
+    try std.testing.expect(conn.handshake_done);
+    try std.testing.expect(conn.path.verified);
+    try std.testing.expectEqual(@as(u32, 0x7f000001), conn.path.addr);
+    try std.testing.expectEqual(@as(u16, 4433), conn.path.port);
+    try std.testing.expectEqualSlices(u8, &local_cid, &conn.local_cid);
+    try std.testing.expectEqual(@as(u8, 1), conn.peer_cid_count);
+    try std.testing.expect(conn.levels[2].installed);
+    try std.testing.expectEqual(@as(u64, 11), conn.streams[0].recv_off);
+    try std.testing.expectEqual(@as(u64, 12000), conn.recovery.cwnd);
+    try std.testing.expectEqual(@as(u64, 0), conn.recovery.bytes_in_flight);
+}
+
+test "send budget withholds a server flight that would exceed three times the bytes received" {
+    const cert_pem = @import("h3_fixture.zig").cert_pem;
+    const key_pem = @import("h3_fixture.zig").key_pem;
+    const id = try quic_tls.loadIdentity(cert_pem, key_pem);
+    const gpa = std.testing.allocator;
+    const conn = try create(gpa);
+    defer destroy(gpa, conn);
+    const local_cid = [_]u8{ 4, 4, 4, 4, 4, 4, 4, 4 };
+    try startServer(conn, &id, local_cid, [_]u8{0x22} ** 32, [_]u8{0x31} ** 32);
+    conn.amp_recv = 30;
+    conn.amp_sent = 0;
+    try std.testing.expect(clampSend(conn, 90));
+    try std.testing.expect(!clampSend(conn, 1));
+    try std.testing.expectEqual(@as(u64, 90), conn.amp_sent);
+    conn.amp_sent = 0;
+    conn.path.verified = true;
+    try std.testing.expect(clampSend(conn, 1000));
+
+    conn.path.verified = false;
+    conn.amp_recv = 0;
+    conn.amp_sent = 1_000_000;
+    const client_cid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const original = [_]u8{ 8, 7, 6, 5, 4, 3, 2, 1 };
+    var client = try quic_tls.Handshake.initClient([_]u8{0x41} ** 32, [_]u8{0x51} ** 32, client_cid, original);
+    try client.writeClientHello();
+    var frame: [1400]u8 = undefined;
+    const flen = try writeCrypto(&frame, client.initial_send[0..client.initial_send_len]);
+    var packet: [1500]u8 = undefined;
+    const keys = quic_tls.initialLevel(&original);
+    const n = try writeLongPacket(&packet, .initial, &original, &client_cid, frame[0..flen], keys.client, 0, 1200);
+    var out: [4096]u8 = undefined;
+    const reply = try recvDatagram(conn, .{ .addr = 1, .port = 2 }, packet[0..n], &out);
+    try std.testing.expectEqual(@as(usize, 0), reply);
+    try std.testing.expectEqual(@as(u64, 1_000_000), conn.amp_sent);
+    try std.testing.expect(!conn.handshake_done);
+    try std.testing.expectEqualSlices(u8, &local_cid, &conn.local_cid);
+}

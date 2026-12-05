@@ -4,6 +4,9 @@ const posix = std.posix;
 
 const conn_mod = @import("conn.zig");
 const h2 = @import("h2.zig");
+const h3 = @import("h3.zig");
+const quic = @import("quic.zig");
+const quic_tls = @import("quic_tls.zig");
 const io_poll = @import("io_poll.zig");
 const io_macos = @import("io_macos.zig");
 const io_linux = @import("io_linux.zig");
@@ -16,6 +19,7 @@ pub const write_cap = 16384;
 
 pub const listen_tag: usize = std.math.maxInt(usize) - 1;
 pub const inbox_tag: usize = std.math.maxInt(usize) - 2;
+pub const udp_tag: usize = std.math.maxInt(usize) - 3;
 
 pub const Backend = enum {
     auto,
@@ -176,6 +180,10 @@ pub const Server = struct {
     backend: Backend = .auto,
     stop_flag: std.atomic.Value(bool) = .init(false),
     bound_lfd: posix.fd_t = -1,
+    /// UDP socket. Stays `-1` unless `Limits.http3` is set. `listen` does not bind it while HTTP/3 is off.
+    udp_fd: posix.fd_t = -1,
+    /// Parsed once in `listen` when `http3` is set. Workers share this value.
+    http3_identity: quic_tls.Identity = .{},
     bound_addr: posix.sockaddr.in = undefined,
     worker_count: usize = 0,
     inbox_rfds: [max_workers]posix.fd_t = [_]posix.fd_t{-1} ** max_workers,
@@ -196,9 +204,14 @@ pub const Server = struct {
     }
 
     /// Binds the primary listener socket synchronously. Returns `error.BadAddress`
-    /// or `error.AddressInUse` if the address/port cannot be bound.
+    /// or `error.AddressInUse` if the address/port cannot be bound. When `http3`
+    /// is set, a missing, non-PEM, non-P-256, or mismatched certificate fails
+    /// with `error.Crypto` before the socket is bound.
     pub fn listen(self: *Server) !void {
         if (self.bound_lfd >= 0) return;
+        if (self.limits.http3 and self.http3_identity.cert_len == 0) {
+            self.http3_identity = try quic_tls.loadIdentity(self.limits.http3_cert_pem, self.limits.http3_key_pem);
+        }
         ignoreSigpipe();
 
         const ip4 = std.Io.net.Ip4Address.parse(self.address_text, self.port) catch return error.BadAddress;
@@ -207,8 +220,20 @@ pub const Server = struct {
             .addr = @bitCast(ip4.bytes),
         };
         const lfd = bindListener(addr) orelse return error.AddressInUse;
+        var bound = addr;
+        if (!localSockAddr(lfd, &bound)) {
+            _ = posix.system.close(lfd);
+            return error.AddressInUse;
+        }
         self.bound_lfd = lfd;
-        self.bound_addr = addr;
+        self.bound_addr = bound;
+        if (!self.limits.http3) return;
+        const ufd = bindUdp(bound) orelse {
+            _ = posix.system.close(lfd);
+            self.bound_lfd = -1;
+            return error.AddressInUse;
+        };
+        self.udp_fd = ufd;
     }
 
     pub fn stop(self: *Server) void {
@@ -225,6 +250,10 @@ pub const Server = struct {
             if (self.bound_lfd >= 0) {
                 _ = posix.system.close(self.bound_lfd);
                 self.bound_lfd = -1;
+            }
+            if (self.udp_fd >= 0) {
+                _ = posix.system.close(self.udp_fd);
+                self.udp_fd = -1;
             }
         }
 
@@ -348,6 +377,50 @@ pub fn bindListener(addr: posix.sockaddr.in) ?posix.fd_t {
         _ = posix.system.close(fd);
         return null;
     }
+    return fd;
+}
+
+/// IPv4 UDP socket for HTTP/3. `FD_CLOEXEC` and `O_NONBLOCK` come from `fcntl`.
+/// `SO_REUSEPORT` shares the TCP port. Darwin delivers a copy of each datagram
+/// to every `SO_REUSEPORT` UDP socket, so only Linux workers bind a second one.
+pub fn bindUdp(addr: posix.sockaddr.in) ?posix.fd_t {
+    const rc = posix.system.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+    if (posix.errno(rc) != .SUCCESS) return null;
+    const fd: posix.fd_t = @intCast(rc);
+    _ = posix.system.fcntl(fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC));
+
+    setSockOptInt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, 1);
+    if (@hasDecl(posix.SO, "REUSEPORT")) {
+        setSockOptInt(fd, posix.SOL.SOCKET, posix.SO.REUSEPORT, 1);
+    }
+    if (@hasDecl(posix.SO, "NOSIGPIPE")) {
+        setSockOptInt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, 1);
+    }
+    if (!setNonblock(fd)) {
+        _ = posix.system.close(fd);
+        return null;
+    }
+    if (posix.errno(posix.system.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in))) != .SUCCESS) {
+        _ = posix.system.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+fn localSockAddr(fd: posix.fd_t, addr: *posix.sockaddr.in) bool {
+    var len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    const rc = posix.system.getsockname(fd, @ptrCast(addr), &len);
+    return posix.errno(rc) == .SUCCESS;
+}
+
+/// Worker 0 uses the socket from `listen`. Extra Linux workers bind their own.
+/// Other systems keep a single UDP socket so a datagram is not handled twice.
+pub fn workerUdpFd(srv: *Server, worker_id: usize, owned: *posix.fd_t) posix.fd_t {
+    if (!srv.limits.http3 or srv.udp_fd < 0) return -1;
+    if (worker_id == 0) return srv.udp_fd;
+    if (builtin.os.tag != .linux) return -1;
+    const fd = bindUdp(srv.bound_addr) orelse return -1;
+    owned.* = fd;
     return fd;
 }
 
@@ -668,4 +741,240 @@ pub fn flushWrites(c: *ConnMeta, wbuf: *[write_cap]u8, ext: *ExtBody) bool {
     ext.off = 0;
     c.has_ext_body = false;
     return true;
+}
+
+pub const udp_scratch_len = 65535;
+const udp_conn_cap = 128;
+const udp_map_cap = 256;
+
+/// One worker's UDP socket, datagram scratch, and connection-id map.
+pub const UdpSlot = struct {
+    fd: posix.fd_t = -1,
+    gpa: std.mem.Allocator = undefined,
+    scratch: []u8 = &.{},
+    reply: []u8 = &.{},
+    copy: []u8 = &.{},
+    plain: []u8 = &.{},
+    conns: []?*quic.QuicConn = &.{},
+    conn_count: u16 = 0,
+    map_cid: [][20]u8 = &.{},
+    map_cid_len: []u8 = &.{},
+    map_idx: []u16 = &.{},
+    map_used: usize = 0,
+
+    pub fn init(gpa: std.mem.Allocator, fd: posix.fd_t) !UdpSlot {
+        const scratch = try gpa.alloc(u8, udp_scratch_len);
+        errdefer gpa.free(scratch);
+        const reply = try gpa.alloc(u8, 8192);
+        errdefer gpa.free(reply);
+        const copy = try gpa.alloc(u8, 4096);
+        errdefer gpa.free(copy);
+        const plain = try gpa.alloc(u8, 8192);
+        errdefer gpa.free(plain);
+        const conns = try gpa.alloc(?*quic.QuicConn, udp_conn_cap);
+        errdefer gpa.free(conns);
+        @memset(conns, null);
+        const map_cid = try gpa.alloc([20]u8, udp_map_cap);
+        errdefer gpa.free(map_cid);
+        const map_cid_len = try gpa.alloc(u8, udp_map_cap);
+        errdefer gpa.free(map_cid_len);
+        @memset(map_cid_len, 0);
+        const map_idx = try gpa.alloc(u16, udp_map_cap);
+        return .{
+            .fd = fd,
+            .gpa = gpa,
+            .scratch = scratch,
+            .reply = reply,
+            .copy = copy,
+            .plain = plain,
+            .conns = conns,
+            .map_cid = map_cid,
+            .map_cid_len = map_cid_len,
+            .map_idx = map_idx,
+        };
+    }
+
+    pub fn deinit(self: *UdpSlot) void {
+        if (self.scratch.len == 0) return;
+        var i: usize = 0;
+        while (i < self.conn_count) : (i += 1) {
+            if (self.conns[i]) |conn| quic.destroy(self.gpa, conn);
+            self.conns[i] = null;
+        }
+        self.gpa.free(self.scratch);
+        self.gpa.free(self.reply);
+        self.gpa.free(self.copy);
+        self.gpa.free(self.plain);
+        self.gpa.free(self.conns);
+        self.gpa.free(self.map_cid);
+        self.gpa.free(self.map_cid_len);
+        self.gpa.free(self.map_idx);
+        self.scratch = &.{};
+        self.conn_count = 0;
+        self.map_used = 0;
+    }
+
+    /// One `recvfrom`, then demux on the destination connection id.
+    pub fn pump(self: *UdpSlot, srv: *Server) void {
+        if (self.fd < 0 or self.scratch.len == 0 or !srv.limits.http3) return;
+        var src: posix.sockaddr.in = undefined;
+        var slen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+        const rc = posix.system.recvfrom(self.fd, self.scratch.ptr, self.scratch.len, 0, @ptrCast(&src), &slen);
+        if (posix.errno(rc) != .SUCCESS) return;
+        const n: usize = @intCast(rc);
+        if (n == 0) return;
+        const dgram = self.scratch[0..n];
+        const dcid = destinationCid(dgram) orelse return;
+        var conn = self.find(dcid);
+        if (conn == null) {
+            if (quic.negotiateVersion(dgram, self.reply)) |vn| {
+                if (vn != 0) {
+                    _ = posix.system.sendto(self.fd, self.reply.ptr, vn, 0, @ptrCast(&src), slen);
+                }
+                return;
+            }
+            if (!isNewInitial(dgram)) return;
+            conn = self.spawn(&srv.http3_identity) orelse return;
+            _ = self.remember(conn.?, dcid);
+        }
+        const c = conn.?;
+        const flight = quic.recvDatagram(c, .{
+            .addr = addrBits(src),
+            .port = src.port,
+            .idle_timeout_ms = srv.limits.idle_timeout_ms,
+        }, dgram, self.reply) catch 0;
+        if (c.discard) {
+            if (flight != 0) {
+                _ = posix.system.sendto(self.fd, self.reply.ptr, flight, 0, @ptrCast(&src), slen);
+            }
+            self.release(c);
+            return;
+        }
+        var total: usize = flight;
+        var answered = false;
+        if ((dgram[0] & 0x80) == 0 and c.handshake_done) {
+            const app_n = self.replyApplication(c, dgram, srv, flight);
+            total += app_n;
+            answered = app_n != 0;
+        }
+        _ = self.remember(c, &c.local_cid);
+        if (c.original_dcid.len != 0) _ = self.remember(c, c.original_dcid.slice());
+        if (total != 0) {
+            _ = posix.system.sendto(self.fd, self.reply.ptr, total, 0, @ptrCast(&src), slen);
+        }
+        if (answered) self.release(c);
+    }
+
+    fn replyApplication(self: *UdpSlot, c: *quic.QuicConn, dgram: []const u8, srv: *Server, at: usize) usize {
+        if (!c.levels[2].installed or c.peer_cid_count == 0) return 0;
+        if (dgram.len > self.copy.len or at >= self.reply.len) return 0;
+        @memcpy(self.copy[0..dgram.len], dgram);
+        const opened = quic.openShortPayload(self.copy[0..dgram.len], 8, c.levels[2].client, self.plain) catch return 0;
+        var frames: [8192]u8 = undefined;
+        const framed = h3.serve(c, srv.limits, self.plain[0..opened.payload_len], srv.handler, &frames) catch return 0;
+        if (framed == 0) return 0;
+        const pn = c.spaces[2].next_send;
+        const n = quic.writeShortPacket(self.reply[at..], c.peer_cids[0].slice(), frames[0..framed], c.levels[2].server, pn) catch return 0;
+        c.spaces[2].next_send = pn + 1;
+        return n;
+    }
+
+    fn spawn(self: *UdpSlot, identity: *const quic_tls.Identity) ?*quic.QuicConn {
+        const idx = self.freeSlot() orelse return null;
+        const conn = quic.create(self.gpa) catch return null;
+        var cid: [8]u8 = undefined;
+        var seed: [32]u8 = undefined;
+        var rnd: [32]u8 = undefined;
+        quic.randomBytes(&cid);
+        quic.randomBytes(&seed);
+        quic.randomBytes(&rnd);
+        quic.startServer(conn, identity, cid, seed, rnd) catch {
+            quic.destroy(self.gpa, conn);
+            return null;
+        };
+        self.conns[idx] = conn;
+        _ = self.remember(conn, &cid);
+        return conn;
+    }
+
+    fn freeSlot(self: *UdpSlot) ?u16 {
+        var i: usize = 0;
+        while (i < self.conn_count) : (i += 1) {
+            if (self.conns[i] == null) return @intCast(i);
+        }
+        if (self.conn_count >= self.conns.len) return null;
+        const idx: u16 = self.conn_count;
+        self.conn_count += 1;
+        return idx;
+    }
+
+    fn release(self: *UdpSlot, conn: *quic.QuicConn) void {
+        const idx = self.indexOf(conn) orelse return;
+        var i: usize = 0;
+        while (i < self.map_used) {
+            if (self.map_idx[i] != idx) {
+                i += 1;
+                continue;
+            }
+            self.map_used -= 1;
+            const last = self.map_used;
+            self.map_idx[i] = self.map_idx[last];
+            self.map_cid_len[i] = self.map_cid_len[last];
+            self.map_cid[i] = self.map_cid[last];
+            self.map_cid_len[last] = 0;
+        }
+        self.conns[idx] = null;
+        quic.destroy(self.gpa, conn);
+    }
+
+    fn find(self: *UdpSlot, cid: []const u8) ?*quic.QuicConn {
+        var i: usize = 0;
+        while (i < self.map_used) : (i += 1) {
+            if (self.map_cid_len[i] != cid.len) continue;
+            if (!std.mem.eql(u8, self.map_cid[i][0..cid.len], cid)) continue;
+            return self.conns[self.map_idx[i]];
+        }
+        return null;
+    }
+
+    fn remember(self: *UdpSlot, conn: *quic.QuicConn, cid: []const u8) bool {
+        if (cid.len == 0 or cid.len > 20) return false;
+        if (self.find(cid) != null) return true;
+        if (self.map_used >= self.map_idx.len) return false;
+        const idx = self.indexOf(conn) orelse return false;
+        const i = self.map_used;
+        self.map_cid_len[i] = @intCast(cid.len);
+        @memcpy(self.map_cid[i][0..cid.len], cid);
+        self.map_idx[i] = idx;
+        self.map_used += 1;
+        return true;
+    }
+
+    fn indexOf(self: *UdpSlot, conn: *quic.QuicConn) ?u16 {
+        var i: usize = 0;
+        while (i < self.conn_count) : (i += 1) {
+            if (self.conns[i] == conn) return @intCast(i);
+        }
+        return null;
+    }
+};
+
+fn destinationCid(dgram: []const u8) ?[]const u8 {
+    if (dgram.len < 1) return null;
+    if ((dgram[0] & 0x80) == 0) {
+        if (dgram.len < 9) return null;
+        return dgram[1..9];
+    }
+    const hdr = quic.peekLong(dgram) catch return null;
+    if (hdr.dcid.len == 0 or hdr.dcid.len > 20) return null;
+    return hdr.dcid;
+}
+
+fn isNewInitial(dgram: []const u8) bool {
+    const hdr = quic.peekLong(dgram) catch return false;
+    return hdr.kind == .initial and hdr.version == quic.version_1 and hdr.dcid.len == 8 and hdr.scid.len == 8;
+}
+
+fn addrBits(src: posix.sockaddr.in) u32 {
+    return @bitCast(src.addr);
 }

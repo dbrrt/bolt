@@ -26,7 +26,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
     defer gpa.free(exts);
     for (exts) |*e| e.* = .{};
 
-    var pfds = gpa.alloc(posix.pollfd, cap + 2) catch return;
+    var pfds = gpa.alloc(posix.pollfd, cap + 3) catch return;
     defer gpa.free(pfds);
 
     const body_buf = gpa.alloc(u8, srv.limits.max_body_len) catch return;
@@ -45,9 +45,19 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
     const stream_buf = gpa.alloc(u8, stream_cap) catch return;
     defer gpa.free(stream_buf);
 
+    var owned_udp: posix.fd_t = -1;
+    defer if (owned_udp >= 0) {
+        _ = posix.system.close(owned_udp);
+    };
+    const ufd = server.workerUdpFd(srv, worker_id, &owned_udp);
+    var udp: server.UdpSlot = .{};
+    defer udp.deinit();
+    if (ufd >= 0) udp = server.UdpSlot.init(gpa, ufd) catch return;
+
     const inbox_rfd = srv.inbox_rfds[worker_id];
     pfds[0] = .{ .fd = if (worker_id == 0) srv.bound_lfd else -1, .events = posix.POLL.IN, .revents = 0 };
     pfds[1] = .{ .fd = inbox_rfd, .events = posix.POLL.IN, .revents = 0 };
+    pfds[2] = .{ .fd = ufd, .events = posix.POLL.IN, .revents = 0 };
 
     var count: usize = 0;
     var incomplete_count: usize = 0;
@@ -59,13 +69,16 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
         for (0..count) |i| {
             var ev: i16 = posix.POLL.IN;
             if (metas[i].hasPendingWrite()) ev |= posix.POLL.OUT;
-            pfds[i + 2] = .{ .fd = metas[i].fd, .events = ev, .revents = 0 };
+            pfds[i + 3] = .{ .fd = metas[i].fd, .events = ev, .revents = 0 };
         }
         pfds[0].revents = 0;
         pfds[1].revents = 0;
+        pfds[2].revents = 0;
 
         const poll_timeout: i32 = if (incomplete_count > 0) @intCast(@min(@as(i64, 1000), @max(@as(i64, 1), timeout_ms))) else -1;
-        _ = posix.poll(pfds[0 .. count + 2], poll_timeout) catch continue;
+        _ = posix.poll(pfds[0 .. count + 3], poll_timeout) catch continue;
+
+        if (udp.fd >= 0 and (pfds[2].revents & posix.POLL.IN) != 0) udp.pump(srv);
 
         if (pfds[1].revents != 0) {
             if ((pfds[1].revents & posix.POLL.HUP) != 0 and srv.stop_flag.load(.acquire)) return;
@@ -88,7 +101,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                 metas[count] = .{ .fd = cfd };
                 phases[count] = 0;
                 server.destroyH2(gpa, &h2s[count]);
-                pfds[count + 2] = .{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 };
+                pfds[count + 3] = .{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 };
                 count += 1;
             }
         }
@@ -118,7 +131,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                 metas[count] = .{ .fd = cfd };
                 phases[count] = 0;
                 server.destroyH2(gpa, &h2s[count]);
-                pfds[count + 2] = .{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 };
+                pfds[count + 3] = .{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 };
                 count += 1;
             }
         }
@@ -126,7 +139,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
         const check_now = if (incomplete_count > 0) server.monotonicMs() else 0;
         var i: usize = 0;
         while (i < count) {
-            const rev = pfds[i + 2].revents;
+            const rev = pfds[i + 3].revents;
             const c = &metas[i];
             const b = &bufs[i];
             const ext = &exts[i];
@@ -196,7 +209,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                     bufs[i] = bufs[last];
                     exts[i] = exts[last];
                     exts[last] = .{};
-                    pfds[i + 2] = pfds[last + 2];
+                    pfds[i + 3] = pfds[last + 3];
                 }
                 count -= 1;
                 continue;
@@ -235,13 +248,13 @@ fn growPollSlab(
     @memcpy(new_exts[0..cap.*], exts.*);
     for (new_exts[cap.*..new_cap]) |*e| e.* = .{};
 
-    const new_pfds = gpa.alloc(posix.pollfd, new_cap + 2) catch {
+    const new_pfds = gpa.alloc(posix.pollfd, new_cap + 3) catch {
         gpa.free(new_exts);
         gpa.free(new_bufs);
         gpa.free(new_metas);
         return false;
     };
-    @memcpy(new_pfds[0 .. cap.* + 2], pfds.*);
+    @memcpy(new_pfds[0 .. cap.* + 3], pfds.*);
 
     gpa.free(pfds.*);
     gpa.free(exts.*);

@@ -110,3 +110,37 @@ bench-h2 connections="64" warmup="1" duration="3":
 
     echo
     python3 bench/h2table.py "$rows"
+
+# HTTP/3 handshake plus one GET. Local sample, not a ranking claim.
+# bolt is measured by the in-tree client. quic-go is measured by its own client.
+# A sample counts when :status is 200 and the body is Hello, World!.
+bench-h3 connections="64" warmup="1" duration="3":
+    #!/usr/bin/env sh
+    set -eu
+    zig build -Doptimize=ReleaseFast
+    (cd bench/h3go && go build -o bolt-bench-h3-go .)
+
+    cleanup() {
+        [ -n "${bp:-}" ] && kill "$bp" 2>/dev/null || true
+        [ -n "${gp:-}" ] && kill "$gp" 2>/dev/null || true
+        wait 2>/dev/null || true
+    }
+    bp=
+    gp=
+    trap cleanup EXIT
+
+    ./zig-out/bin/bolt --http3 --port 18090 >/tmp/bolt-h3.log 2>&1 &
+    bp=$!
+    ./bench/h3go/bolt-bench-h3-go --mode server --addr 127.0.0.1:18091 \
+        --cert src/fixtures/http3_cert.pem --key src/fixtures/http3_key.pem \
+        >/tmp/quicgo-h3.log 2>&1 &
+    gp=$!
+    sleep 0.3
+
+    echo "HTTP/3, one new connection and one GET /plaintext. Not a ranking claim." >&2
+    echo "bolt uses the in-tree client. quic-go uses the quic-go client. The handshakes are not interchangeable." >&2
+    ./zig-out/bin/bolt-bench --protocol h3 --name bolt --port 18090 \
+        --connections {{connections}} --warmup {{warmup}} --duration {{duration}}
+    ./bench/h3go/bolt-bench-h3-go --mode load --name quic-go \
+        --url https://127.0.0.1:18091/plaintext \
+        --connections {{connections}} --warmup {{warmup}} --duration {{duration}}

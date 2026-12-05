@@ -18,6 +18,7 @@ pub const Version = enum {
     http_1_0,
     http_1_1,
     http_2,
+    http_3,
 };
 
 pub const Header = struct {

@@ -57,6 +57,26 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
         _ = std.Io.Kqueue.kevent(kq, &add_inbox, &.{}, null) catch return;
     }
 
+    var owned_udp: posix.fd_t = -1;
+    defer if (owned_udp >= 0) {
+        _ = posix.system.close(owned_udp);
+    };
+    const ufd = server.workerUdpFd(srv, worker_id, &owned_udp);
+    var udp: server.UdpSlot = .{};
+    defer udp.deinit();
+    if (ufd >= 0) {
+        udp = server.UdpSlot.init(gpa, ufd) catch return;
+        const add_udp = [1]posix.Kevent{.{
+            .ident = @intCast(ufd),
+            .filter = std.c.EVFILT.READ,
+            .flags = std.c.EV.ADD | std.c.EV.ENABLE,
+            .fflags = 0,
+            .data = 0,
+            .udata = server.udp_tag,
+        }};
+        _ = std.Io.Kqueue.kevent(kq, &add_udp, &.{}, null) catch return;
+    }
+
     var events: [128]posix.Kevent = undefined;
     var changes: [128]posix.Kevent = undefined;
     var change_len: usize = 0;
@@ -76,6 +96,10 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
         change_len = 0;
 
         for (events[0..n]) |ev| {
+            if (ev.udata == server.udp_tag) {
+                udp.pump(srv);
+                continue;
+            }
             if (ev.udata == server.inbox_tag) {
                 if ((ev.flags & std.c.EV.EOF) != 0 and srv.stop_flag.load(.acquire)) return;
                 var fd_bytes: [4]u8 = undefined;
