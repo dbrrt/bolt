@@ -3,6 +3,7 @@ const std = @import("std");
 const posix = std.posix;
 
 const conn_mod = @import("conn.zig");
+const h2 = @import("h2.zig");
 const io_poll = @import("io_poll.zig");
 const io_macos = @import("io_macos.zig");
 const io_linux = @import("io_linux.zig");
@@ -407,6 +408,112 @@ pub inline fn cleanupConnStream(
     }
 }
 
+pub const Inbound = enum { http1, pending, close, http2 };
+
+const BufTx = struct {
+    fd: posix.fd_t,
+    buf: []u8,
+    len: *usize,
+    off: *usize,
+
+    pub fn write(self: *BufTx, bytes: []const u8) error{ NoSpaceLeft, Closed }!void {
+        var rest = bytes;
+        while (rest.len > 0) {
+            if (self.len.* == self.buf.len) {
+                if (!self.flush()) return error.Closed;
+            }
+            const space = self.buf.len - self.len.*;
+            if (space == 0) return error.NoSpaceLeft;
+            const n = @min(space, rest.len);
+            @memcpy(self.buf[self.len.*..][0..n], rest[0..n]);
+            self.len.* += n;
+            rest = rest[n..];
+        }
+    }
+
+    fn flush(self: *BufTx) bool {
+        while (self.off.* < self.len.*) {
+            const slice = self.buf[self.off.*..self.len.*];
+            const rc = posix.system.write(self.fd, slice.ptr, slice.len);
+            switch (posix.errno(rc)) {
+                .SUCCESS => self.off.* += @intCast(rc),
+                .INTR => continue,
+                .AGAIN => return true,
+                else => return false,
+            }
+        }
+        self.off.* = 0;
+        self.len.* = 0;
+        return true;
+    }
+};
+
+pub fn destroyH2(gpa: std.mem.Allocator, slot: *?*h2.Conn) void {
+    if (slot.*) |conn| {
+        if (conn.body_owned) gpa.free(conn.body_buf);
+        gpa.destroy(conn);
+        slot.* = null;
+    }
+}
+
+/// Classifies the first bytes on a connection, or feeds an HTTP/2 connection.
+/// HTTP/1.1 bytes stay in the caller buffer for `processBuffer`. `phase` is
+/// 0 until classified, then 1 (HTTP/1.1) or 2 (HTTP/2).
+pub fn classifyAndMaybeH2(
+    gpa: std.mem.Allocator,
+    phase: *u8,
+    h2_slot: *?*h2.Conn,
+    c: *ConnMeta,
+    wbuf: []u8,
+    bytes: []const u8,
+    limits: conn_mod.Limits,
+    handler: conn_mod.Handler,
+    body_buf: []u8,
+) Inbound {
+    _ = body_buf;
+    if (phase.* == 1) return .http1;
+    if (phase.* == 0) {
+        if (c.rlen == 0) return .pending;
+        switch (h2.classifyFirstBytes(bytes[0..c.rlen])) {
+            .need_more => return .pending,
+            .refuse => {
+                c.rlen = 0;
+                return .close;
+            },
+            .http1 => {
+                phase.* = 1;
+                return .http1;
+            },
+            .http2 => {
+                const conn = gpa.create(h2.Conn) catch return .close;
+                conn.* = h2.Conn.init(limits, handler, &.{});
+                conn.gpa = gpa;
+                h2_slot.* = conn;
+                phase.* = 2;
+            },
+        }
+    }
+    const conn = h2_slot.* orelse return .close;
+    var tx = BufTx{ .fd = c.fd, .buf = wbuf, .len = &c.wlen, .off = &c.woff };
+    if (phase.* == 2 and conn.preface_got == 0) {
+        conn.start(&tx) catch {
+            c.close_after = true;
+            return .close;
+        };
+    }
+    if (c.rlen > 0) {
+        conn.push(bytes[0..c.rlen], &tx) catch {
+            c.close_after = true;
+            c.rlen = 0;
+            return if (c.wlen > c.woff) .http2 else .close;
+        };
+        c.rlen = 0;
+    }
+    if (conn.closed) c.close_after = true;
+    if (c.close_after and c.wlen == c.woff) return .close;
+    return .http2;
+}
+
 /// Reads available socket bytes into the connection's active receive buffer
 /// (promoting to the 1 MiB worker stream buffer when a request exceeds 16 KiB)
 /// and runs `conn_mod.processBuffer`. Returns `false` if the socket EOF'd or errored.
@@ -422,6 +529,8 @@ pub inline fn readAndProcessConn(
     limits: conn_mod.Limits,
     handler: conn_mod.Handler,
     use_fast: bool,
+    phase: *u8,
+    h2_slot: *?*h2.Conn,
 ) bool {
     var dead = false;
     var rslice = activeReadSlice(gpa, slot, c, b, stream_buf, stream_owner, limits);
@@ -450,6 +559,26 @@ pub inline fn readAndProcessConn(
             },
         }
     }
+
+    if (!dead or c.rlen > 0) {
+        switch (classifyAndMaybeH2(gpa, phase, h2_slot, c, &b.wbuf, rslice, limits, handler, body_buf)) {
+            .pending => return !dead,
+            .close => {
+                destroyH2(gpa, h2_slot);
+                phase.* = 0;
+                return false;
+            },
+            .http2 => {
+                if (dead or (c.close_after and c.woff >= c.wlen and !c.has_ext_body)) {
+                    destroyH2(gpa, h2_slot);
+                    phase.* = 0;
+                    return false;
+                }
+                return true;
+            },
+            .http1 => {},
+        }
+    } else return false;
 
     var ext_body: []const u8 = "";
     const step = conn_mod.processBuffer(

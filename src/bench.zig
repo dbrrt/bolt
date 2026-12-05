@@ -18,6 +18,7 @@ pub fn main(init: std.process.Init) !void {
     var connections: usize = 64;
     var warmup_s: u32 = 1;
     var duration_s: u32 = 3;
+    var protocol_h2 = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -46,6 +47,11 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             if (i >= args.len) return error.MissingDuration;
             duration_s = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--protocol")) {
+            i += 1;
+            if (i >= args.len) return error.MissingProtocol;
+            if (!std.mem.eql(u8, args[i], "h2")) return error.BadProtocol;
+            protocol_h2 = true;
         } else {
             std.log.err("unknown argument: {s}", .{arg});
             return error.BadArgument;
@@ -61,6 +67,22 @@ pub fn main(init: std.process.Init) !void {
     var out_buf: [4096]u8 = undefined;
     var out_writer: Io.File.Writer = .init(.stdout(), io, &out_buf);
     const out = &out_writer.interface;
+
+    if (protocol_h2) {
+        const workloads_h2 = [_]struct { name: []const u8, depth: usize }{
+            .{ .name = "h2-plaintext-keepalive", .depth = 1 },
+            .{ .name = "h2-plaintext-multiplex", .depth = 8 },
+        };
+        for (workloads_h2) |w| {
+            const m = try bolt.h2load.run(gpa, io, addr, connections, warmup_s, duration_s, w.depth);
+            try out.print(
+                "{s:<16} {s:<24} {d:>10.0} req/s   p50 {d:>6.2} ms   p99 {d:>6.2} ms   errors {d}\n",
+                .{ name, w.name, m.rps, m.p50_ms, m.p99_ms, m.errors },
+            );
+            try out.flush();
+        }
+        return;
+    }
 
     const workloads = [_]Workload{
         .plaintext_keepalive,

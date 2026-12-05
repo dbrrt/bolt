@@ -1,0 +1,247 @@
+const std = @import("std");
+const Io = std.Io;
+const posix = std.posix;
+
+const h2 = @import("h2.zig");
+const loadgen = @import("loadgen.zig");
+const conn = @import("conn.zig");
+
+const H2Result = struct {
+    completed: u64 = 0,
+    failed: u64 = 0,
+    hist: loadgen.LatencyHistogram = .{},
+};
+
+const H2Slot = struct {
+    id: u31 = 0,
+    status_ok: bool = false,
+    body_len: usize = 0,
+    body: [32]u8 = undefined,
+    done: bool = false,
+};
+
+/// Cleartext prior-knowledge HTTP/2 load against an already-listening server.
+/// A sample counts only when `:status` is 200 and the body is `Hello, World!`.
+/// This is the bench client, not a documented public API.
+pub fn run(
+    gpa: std.mem.Allocator,
+    io: Io,
+    addr: posix.sockaddr.in,
+    connections: usize,
+    warmup_s: u32,
+    duration_s: u32,
+    depth: usize,
+) !loadgen.RunMetric {
+    const results = try gpa.alloc(H2Result, connections);
+    defer gpa.free(results);
+    for (results) |*r| r.* = .{};
+
+    const start = Io.Clock.awake.now(io);
+    const measure_from = start.addDuration(.{ .nanoseconds = @as(i96, warmup_s) * std.time.ns_per_s });
+    const stop_at = measure_from.addDuration(.{ .nanoseconds = @as(i96, duration_s) * std.time.ns_per_s });
+
+    const threads = try gpa.alloc(std.Thread, connections);
+    defer gpa.free(threads);
+    var spawned: usize = 0;
+    for (results, 0..) |*slot, idx| {
+        threads[idx] = try std.Thread.spawn(.{}, h2Connection, .{
+            io, addr, depth, measure_from, stop_at, slot,
+        });
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |t| t.join();
+
+    var completed: u64 = 0;
+    var failed: u64 = 0;
+    var merged = loadgen.LatencyHistogram{};
+    for (results) |*r| {
+        completed += r.completed;
+        failed += r.failed;
+        merged.mergeFrom(&r.hist);
+    }
+    const seconds: f64 = @floatFromInt(duration_s);
+    return .{
+        .rps = if (seconds == 0) 0 else @as(f64, @floatFromInt(completed)) / seconds,
+        .p50_ms = merged.percentileMs(50),
+        .p99_ms = merged.percentileMs(99),
+        .errors = failed,
+    };
+}
+
+fn h2Connection(
+    io: Io,
+    addr: posix.sockaddr.in,
+    depth: usize,
+    measure_from: Io.Timestamp,
+    stop_at: Io.Timestamp,
+    result: *H2Result,
+) void {
+    const rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    if (posix.errno(rc) != .SUCCESS) {
+        result.failed += 1;
+        return;
+    }
+    const fd: posix.fd_t = @intCast(rc);
+    defer _ = posix.system.close(fd);
+    const one: c_int = 1;
+    posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+    if (@hasDecl(posix.SO, "NOSIGPIPE")) {
+        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
+    }
+    if (posix.errno(posix.system.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in))) != .SUCCESS) {
+        result.failed += 1;
+        return;
+    }
+
+    var block: [64]u8 = undefined;
+    const bn = h2.encodeRequest(&block, "GET", "/plaintext", "127.0.0.1", &.{});
+    var open_buf: [80]u8 = undefined;
+    var op: usize = 0;
+    @memcpy(open_buf[0..h2.preface.len], h2.preface);
+    op = h2.preface.len;
+    h2.appendFrame(&open_buf, &op, .settings, 0, 0, &.{});
+    var grant = [_]u8{ 0x00, 0x10, 0x00, 0x00 };
+    h2.appendFrame(&open_buf, &op, .window_update, 0, 0, &grant);
+    if (!writeAllFd(fd, open_buf[0..op])) {
+        result.failed += 1;
+        return;
+    }
+
+    var next_id: u32 = 1;
+    var rbuf: [32768]u8 = undefined;
+    var rlen: usize = 0;
+    while (true) {
+        const t0 = Io.Clock.awake.now(io);
+        if (t0.nanoseconds >= stop_at.nanoseconds) break;
+        if (next_id > std.math.maxInt(u31) - 16) break;
+
+        var slots: [8]H2Slot = undefined;
+        var batch: [1024]u8 = undefined;
+        var pos: usize = 0;
+        const nstream = @min(depth, slots.len);
+        for (0..nstream) |i| {
+            const id: u31 = @intCast(next_id);
+            next_id += 2;
+            slots[i] = .{ .id = id };
+            h2.appendFrame(&batch, &pos, .headers, 0x5, id, block[0..bn]);
+        }
+        if (!writeAllFd(fd, batch[0..pos])) {
+            result.failed += 1;
+            return;
+        }
+
+        var cursor: usize = 0;
+        var done: usize = 0;
+        var good: usize = 0;
+        while (done < nstream) {
+            var i = cursor;
+            if (h2.nextFrame(rbuf[0..rlen], &i)) |fr| {
+                cursor = i;
+                noteFrame(fd, fr, slots[0..nstream], &done, &good);
+                continue;
+            }
+            if (cursor > 0) {
+                const remain = rlen - cursor;
+                if (remain > 0) std.mem.copyForwards(u8, rbuf[0..remain], rbuf[cursor..rlen]);
+                rlen = remain;
+                cursor = 0;
+            }
+            if (rlen == rbuf.len) {
+                result.failed += 1;
+                return;
+            }
+            var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+            const ready = posix.poll(&pfd, 2000) catch {
+                result.failed += 1;
+                return;
+            };
+            if (ready == 0) {
+                result.failed += nstream - done;
+                return;
+            }
+            const rrc = posix.system.read(fd, rbuf[rlen..].ptr, rbuf.len - rlen);
+            switch (posix.errno(rrc)) {
+                .SUCCESS => {
+                    const got: usize = @intCast(rrc);
+                    if (got == 0) {
+                        result.failed += 1;
+                        return;
+                    }
+                    rlen += got;
+                },
+                .INTR => continue,
+                else => {
+                    result.failed += 1;
+                    return;
+                },
+            }
+        }
+        const t1 = Io.Clock.awake.now(io);
+        if (t0.nanoseconds >= measure_from.nanoseconds and t1.nanoseconds <= stop_at.nanoseconds) {
+            result.completed += good;
+            result.failed += nstream - good;
+            if (good == nstream) {
+                const elapsed: u64 = @intCast(@max(@as(i96, 0), t1.nanoseconds - t0.nanoseconds));
+                result.hist.recordNs(elapsed);
+            }
+        }
+    }
+}
+
+fn noteFrame(fd: posix.fd_t, fr: h2.Parsed, slots: []H2Slot, done: *usize, good: *usize) void {
+    if (fr.kind == .settings and (fr.flags & 0x1) == 0) {
+        var frame: [9]u8 = undefined;
+        var n: usize = 0;
+        h2.appendFrame(&frame, &n, .settings, 0x1, 0, &.{});
+        _ = writeAllFd(fd, frame[0..n]);
+    }
+    if (fr.kind == .data and fr.payload.len > 0) {
+        var win: [4]u8 = undefined;
+        std.mem.writeInt(u32, &win, @intCast(fr.payload.len), .big);
+        var frame: [13]u8 = undefined;
+        var n: usize = 0;
+        h2.appendFrame(&frame, &n, .window_update, 0, 0, &win);
+        _ = writeAllFd(fd, frame[0..n]);
+    }
+    var slot: ?*H2Slot = null;
+    for (slots) |*s| {
+        if (s.id == fr.stream_id and !s.done) {
+            slot = s;
+            break;
+        }
+    }
+    const s = slot orelse return;
+    if (fr.kind == .headers and statusIs200(fr.payload)) s.status_ok = true;
+    if (fr.kind == .data) {
+        const room = s.body.len - s.body_len;
+        const n = @min(room, fr.payload.len);
+        @memcpy(s.body[s.body_len..][0..n], fr.payload[0..n]);
+        s.body_len += n;
+        if (fr.payload.len > room) s.status_ok = false;
+    }
+    const end = (fr.flags & 0x1) != 0 and (fr.kind == .data or fr.kind == .headers);
+    if (!end) return;
+    s.done = true;
+    done.* += 1;
+    if (s.status_ok and std.mem.eql(u8, s.body[0..s.body_len], conn.plaintext_body)) good.* += 1;
+}
+
+fn statusIs200(payload: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, payload, 0x88) != null) return true;
+    if (std.mem.indexOf(u8, payload, "200") != null) return true;
+    // Literal :status with Huffman-coded "200" (HPACK static index 8, not incremental).
+    return std.mem.indexOf(u8, payload, &[_]u8{ 0x08, 0x82, 0x10, 0x01 }) != null;
+}
+
+fn writeAllFd(fd: posix.fd_t, bytes: []const u8) bool {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const wrc = posix.system.write(fd, bytes[off..].ptr, bytes.len - off);
+        switch (posix.errno(wrc)) {
+            .SUCCESS => off += @intCast(wrc),
+            .INTR => continue,
+            else => return false,
+        }
+    }
+    return true;
+}

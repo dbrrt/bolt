@@ -49,6 +49,10 @@ pub fn main(init: std.process.Init) !void {
     var warmup_s: u32 = 5;
     var duration_s: u32 = 30;
     var header_only = false;
+    var protocol_h2 = false;
+    var set_connections = false;
+    var set_warmup = false;
+    var set_duration = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -59,12 +63,19 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--connections") and i + 1 < args.len) {
             i += 1;
             connections = try std.fmt.parseInt(usize, args[i], 10);
+            set_connections = true;
         } else if (std.mem.eql(u8, arg, "--warmup") and i + 1 < args.len) {
             i += 1;
             warmup_s = try std.fmt.parseInt(u32, args[i], 10);
+            set_warmup = true;
         } else if (std.mem.eql(u8, arg, "--duration") and i + 1 < args.len) {
             i += 1;
             duration_s = try std.fmt.parseInt(u32, args[i], 10);
+            set_duration = true;
+        } else if (std.mem.eql(u8, arg, "--protocol") and i + 1 < args.len) {
+            i += 1;
+            if (!std.mem.eql(u8, args[i], "h2")) return error.BadProtocol;
+            protocol_h2 = true;
         } else if (std.mem.eql(u8, arg, "--header-only")) {
             header_only = true;
         }
@@ -73,6 +84,13 @@ pub fn main(init: std.process.Init) !void {
     var out_buf: [8192]u8 = undefined;
     var out_writer: Io.File.Writer = .init(.stdout(), io, &out_buf);
     const out = &out_writer.interface;
+
+    if (protocol_h2) {
+        if (!set_connections) connections = 64;
+        if (!set_warmup) warmup_s = 1;
+        if (!set_duration) duration_s = 3;
+        return runH2Measurement(arena, gpa, io, connections, warmup_s, duration_s, out);
+    }
 
     if (builtin.os.tag != .linux) {
         try out.writeAll("platform: secondary\n");
@@ -692,5 +710,82 @@ fn measureExternalProc(
         @floatFromInt(duration_s),
         workload,
     );
+}
+
+fn runH2Server(srv: *bolt.Server) void {
+    srv.run() catch {};
+}
+
+/// Cleartext HTTP/2 measurement client. Not a public client API.
+fn runH2Measurement(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: Io,
+    connections: usize,
+    warmup_s: u32,
+    duration_s: u32,
+    out: *Io.Writer,
+) !void {
+    const cores = std.Thread.getCpuCount() catch 1;
+    const port: u16 = 18081;
+    var srv = bolt.Server.init("127.0.0.1", port, &bolt.benchmarkHandler, .{ .workers = cores });
+    try srv.listen();
+    const th = try std.Thread.spawn(.{}, runH2Server, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    const ip4 = try Io.net.Ip4Address.parse("127.0.0.1", port);
+    const addr: posix.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, ip4.port),
+        .addr = @bitCast(ip4.bytes),
+    };
+    var ready = false;
+    for (0..60) |_| {
+        const s_rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (posix.errno(s_rc) == .SUCCESS) {
+            const sfd: posix.fd_t = @intCast(s_rc);
+            if (posix.errno(posix.system.connect(sfd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in))) == .SUCCESS) {
+                _ = posix.system.close(sfd);
+                ready = true;
+                break;
+            }
+            _ = posix.system.close(sfd);
+        }
+        Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
+    }
+    if (!ready) return error.NotListening;
+
+    const uts = posix.uname();
+    const machine_name = std.mem.sliceTo(&uts.machine, 0);
+    const cpu_model = detectCpuModel(arena, io, machine_name);
+    var machine_buf: [256]u8 = undefined;
+    const machine = std.fmt.bufPrint(&machine_buf, "{s}, {d} cores, {s}", .{
+        cpu_model, cores, @tagName(builtin.os.tag),
+    }) catch cpu_model;
+    var command_buf: [160]u8 = undefined;
+    const command = std.fmt.bufPrint(&command_buf, "zig build rank -- --protocol h2 --connections {d} --warmup {d} --duration {d}", .{
+        connections, warmup_s, duration_s,
+    }) catch "zig build rank -- --protocol h2";
+
+    const workloads = [_]struct { name: []const u8, depth: usize }{
+        .{ .name = "h2-plaintext-keepalive", .depth = 1 },
+        .{ .name = "h2-plaintext-multiplex", .depth = 8 },
+    };
+    var rows: [2]bolt.h2.H2Row = undefined;
+    for (workloads, 0..) |w, idx| {
+        const metric = try bolt.h2load.run(gpa, io, addr, connections, warmup_s, duration_s, w.depth);
+        rows[idx] = .{
+            .workload = w.name,
+            .rps = metric.rps,
+            .p50_ms = metric.p50_ms,
+            .p99_ms = metric.p99_ms,
+        };
+    }
+    var text: [1024]u8 = undefined;
+    const rendered = bolt.h2.formatH2Measurement(&text, machine, command, &rows);
+    try out.writeAll(rendered);
+    try out.flush();
 }
 

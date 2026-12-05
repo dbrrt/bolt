@@ -63,3 +63,50 @@ bench connections="64" warmup="1" duration="3":
     run_target "cpp"      18084 ./bench/cpp/bolt-bench-cpp --port 18084
     run_target "rust"     18082 ./bench/rust/target/release/bolt-bench-rust --port 18082
     run_target "fastify"  18081 node bench/fastify/server.mjs --port 18081
+
+# Cleartext prior-knowledge HTTP/2 side by side. Local measurement, not a ranking claim.
+# Targets: bolt, Node http2, C++ (specialized), Rust (axum), Fastify. The C server is HTTP/1.1 only.
+bench-h2 connections="64" warmup="1" duration="3":
+    #!/usr/bin/env sh
+    set -eu
+    set -o pipefail
+    zig build -Doptimize=ReleaseFast
+    c++ -O3 -std=c++20 -Wall -Wextra -Werror -pthread bench/cpp/h2server.cpp -o bench/cpp/bolt-bench-cpp-h2
+    {{cargo}} build --release --quiet --manifest-path bench/rust/Cargo.toml --target-dir bench/rust/target
+
+    rows=/tmp/bolt-h2-rows.txt
+    : > "$rows"
+
+    run_target() {
+        name="$1"
+        port="$2"
+        shift 2
+        "$@" >"/tmp/bolt-${name}.log" 2>&1 &
+        pid=$!
+        trap 'kill "$pid" 2>/dev/null || true' EXIT
+        i=0
+        while ! curl --http2-prior-knowledge -sf -o /dev/null --max-time 1 "http://127.0.0.1:${port}/plaintext"; do
+            i=$((i + 1))
+            if [ "$i" -ge 50 ]; then
+                echo "h2 ready check failed for ${name} on port ${port}" >&2
+                cat "/tmp/bolt-${name}.log" >&2
+                exit 1
+            fi
+            sleep 0.1
+        done
+        ./zig-out/bin/bolt-bench --protocol h2 --name "$name" --port "$port" \
+            --connections {{connections}} --warmup {{warmup}} --duration {{duration}} | tee -a "$rows"
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        trap - EXIT
+    }
+
+    echo "cleartext HTTP/2, prior knowledge. A sample counts when status is 200 and the body is Hello, World!." >&2
+    run_target "bolt-zig" 18080 ./zig-out/bin/bolt --port 18080
+    run_target "node"     18085 node bench/node/h2server.mjs --port 18085
+    run_target "cpp"      18086 ./bench/cpp/bolt-bench-cpp-h2 --port 18086
+    run_target "rust"     18082 ./bench/rust/target/release/bolt-bench-rust --port 18082
+    run_target "fastify"  18081 node bench/fastify/server.mjs --http2 --port 18081
+
+    echo
+    python3 bench/h2table.py "$rows"

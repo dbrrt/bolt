@@ -35,6 +35,15 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
 
     const body_buf = gpa.alloc(u8, srv.limits.max_body_len) catch return;
     defer gpa.free(body_buf);
+    const phases = gpa.alloc(u8, server.max_dynamic_conns) catch return;
+    defer gpa.free(phases);
+    @memset(phases, 0);
+    const h2s = gpa.alloc(?*@import("h2.zig").Conn, server.max_dynamic_conns) catch return;
+    defer {
+        for (h2s, 0..) |_, i| server.destroyH2(gpa, &h2s[i]);
+        gpa.free(h2s);
+    }
+    @memset(h2s, null);
 
     const stream_cap = srv.limits.max_head_len + srv.limits.max_body_len + 64;
     const stream_buf = gpa.alloc(u8, stream_cap) catch return;
@@ -84,6 +93,8 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                         const cfd: posix.fd_t = @bitCast(inbox_buf[off..][0..4].*);
                         if (slab.acquire()) |slot| {
                             slab.metas[slot] = .{ .fd = cfd };
+                            phases[slot] = 0;
+                            server.destroyH2(gpa, &h2s[slot]);
                             _ = ring.recv(tag_read | slot, cfd, .{ .buffer = slab.bufs[slot].rbuf[0..server.read_cap] }, 0) catch {};
                         } else {
                             _ = posix.system.close(cfd);
@@ -105,6 +116,8 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                             c.incomplete_since_ms = 0;
                             incomplete_count -= 1;
                             server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                            server.destroyH2(gpa, &h2s[slot]);
+                            phases[slot] = 0;
                             _ = posix.system.close(c.fd);
                             c.fd = -1;
                             slab.release(slot);
@@ -126,6 +139,8 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                     server.setSockOptInt(cfd, posix.IPPROTO.TCP, posix.TCP.NODELAY, 1);
                     if (slab.acquire()) |slot| {
                         slab.metas[slot] = .{ .fd = cfd };
+                        phases[slot] = 0;
+                        server.destroyH2(gpa, &h2s[slot]);
                         _ = ring.recv(tag_read | slot, cfd, .{ .buffer = slab.bufs[slot].rbuf[0..server.read_cap] }, 0) catch {};
                     } else {
                         _ = posix.system.close(cfd);
@@ -152,6 +167,8 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                         incomplete_count -= 1;
                     }
                     server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                            server.destroyH2(gpa, &h2s[slot]);
+                            phases[slot] = 0;
                     _ = posix.system.close(c.fd);
                     c.fd = -1;
                     slab.release(slot);
@@ -160,30 +177,59 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                 const was_incomplete = (c.incomplete_since_ms != 0);
                 c.rlen += @intCast(cqe.res);
                 const active_rbuf = server.activeReadSlice(gpa, slot, c, b, stream_buf, &stream_owner, srv.limits);
-                var ext_body: []const u8 = "";
-                const step = conn_mod.processBuffer(
-                    active_rbuf,
-                    &c.rlen,
+                const inbound = server.classifyAndMaybeH2(
+                    gpa,
+                    &phases[slot],
+                    &h2s[slot],
+                    c,
                     &b.wbuf,
-                    &c.wlen,
-                    body_buf,
+                    active_rbuf,
                     srv.limits,
                     srv.handler,
-                    use_fast,
-                    &c.sent_continue,
-                    &ext_body,
+                    body_buf,
                 );
-                if (!step.keep_open) c.close_after = true;
-                if (ext_body.len > 0) {
-                    ext.slice = ext_body;
-                    ext.off = 0;
-                    c.has_ext_body = true;
-                }
-                if (c.rlen == 0 or c.close_after) {
+                if (inbound == .close) {
+                    if (c.incomplete_since_ms != 0) {
+                        c.incomplete_since_ms = 0;
+                        incomplete_count -= 1;
+                    }
+                    if (c.hasPendingWrite() or c.has_ext_body) {
+                        _ = server.flushWrites(c, &b.wbuf, ext);
+                    }
                     server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                    server.destroyH2(gpa, &h2s[slot]);
+                    phases[slot] = 0;
+                    _ = posix.system.close(c.fd);
+                    c.fd = -1;
+                    slab.release(slot);
+                    continue;
+                }
+                if (inbound == .http1) {
+                    var ext_body: []const u8 = "";
+                    const step = conn_mod.processBuffer(
+                        active_rbuf,
+                        &c.rlen,
+                        &b.wbuf,
+                        &c.wlen,
+                        body_buf,
+                        srv.limits,
+                        srv.handler,
+                        use_fast,
+                        &c.sent_continue,
+                        &ext_body,
+                    );
+                    if (!step.keep_open) c.close_after = true;
+                    if (ext_body.len > 0) {
+                        ext.slice = ext_body;
+                        ext.off = 0;
+                        c.has_ext_body = true;
+                    }
+                    if (c.rlen == 0 or c.close_after) {
+                        server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                    }
                 }
 
-                if (c.rlen > 0 and !c.close_after) {
+                if ((phases[slot] == 2 or c.rlen > 0) and !c.close_after) {
                     c.incomplete_since_ms = server.monotonicMs();
                     if (!was_incomplete) incomplete_count += 1;
                     if (!timer_armed) {
@@ -203,6 +249,8 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                             incomplete_count -= 1;
                         }
                         server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                            server.destroyH2(gpa, &h2s[slot]);
+                            phases[slot] = 0;
                         _ = posix.system.close(c.fd);
                         c.fd = -1;
                         slab.release(slot);
@@ -226,6 +274,8 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                         incomplete_count -= 1;
                     }
                     server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                            server.destroyH2(gpa, &h2s[slot]);
+                            phases[slot] = 0;
                     _ = posix.system.close(c.fd);
                     c.fd = -1;
                     slab.release(slot);
@@ -237,6 +287,8 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                         incomplete_count -= 1;
                     }
                     server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                            server.destroyH2(gpa, &h2s[slot]);
+                            phases[slot] = 0;
                     _ = posix.system.close(c.fd);
                     c.fd = -1;
                     slab.release(slot);
@@ -265,12 +317,16 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                             incomplete_count -= 1;
                         }
                         server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                            server.destroyH2(gpa, &h2s[slot]);
+                            phases[slot] = 0;
                         _ = posix.system.close(c.fd);
                         c.fd = -1;
                         slab.release(slot);
-                    } else if (c.incomplete_since_ms == 0) {
+                    } else if (c.incomplete_since_ms == 0 or phases[slot] == 2) {
                         const next_rbuf = server.activeReadSlice(gpa, slot, c, b, stream_buf, &stream_owner, srv.limits);
-                        _ = ring.recv(tag_read | slot, c.fd, .{ .buffer = next_rbuf[c.rlen..] }, 0) catch {};
+                        if (c.rlen < next_rbuf.len) {
+                            _ = ring.recv(tag_read | slot, c.fd, .{ .buffer = next_rbuf[c.rlen..] }, 0) catch {};
+                        }
                     }
                 }
             }

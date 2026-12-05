@@ -49,6 +49,8 @@ pub const Limits = struct {
     idle_timeout_ms: u64 = 60_000,
     workers: ?usize = null,
     allow_extended_methods: bool = false,
+    /// Advertised `SETTINGS_MAX_CONCURRENT_STREAMS`. Values above 128 are clamped.
+    max_concurrent_streams: u32 = 128,
 };
 
 pub const plaintext_response_wire =

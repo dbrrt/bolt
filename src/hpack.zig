@@ -1,0 +1,794 @@
+const std = @import("std");
+
+/// RFC 7541 static table size and the dynamic-table capacity this server advertises.
+pub const max_table_capacity: usize = 4096;
+
+pub const Error = error{
+    Compression,
+    NoSpace,
+};
+
+const Huff = struct { bits: u8, code: u32 };
+
+/// RFC 7541 Appendix B, right-aligned codes. Index 256 (EOS) is not stored.
+const huff = [_]Huff{
+    .{ .bits = 13, .code = 0x1ff8 },
+    .{ .bits = 23, .code = 0x7fffd8 },
+    .{ .bits = 28, .code = 0xfffffe2 },
+    .{ .bits = 28, .code = 0xfffffe3 },
+    .{ .bits = 28, .code = 0xfffffe4 },
+    .{ .bits = 28, .code = 0xfffffe5 },
+    .{ .bits = 28, .code = 0xfffffe6 },
+    .{ .bits = 28, .code = 0xfffffe7 },
+    .{ .bits = 28, .code = 0xfffffe8 },
+    .{ .bits = 24, .code = 0xffffea },
+    .{ .bits = 30, .code = 0x3ffffffc },
+    .{ .bits = 28, .code = 0xfffffe9 },
+    .{ .bits = 28, .code = 0xfffffea },
+    .{ .bits = 30, .code = 0x3ffffffd },
+    .{ .bits = 28, .code = 0xfffffeb },
+    .{ .bits = 28, .code = 0xfffffec },
+    .{ .bits = 28, .code = 0xfffffed },
+    .{ .bits = 28, .code = 0xfffffee },
+    .{ .bits = 28, .code = 0xfffffef },
+    .{ .bits = 28, .code = 0xffffff0 },
+    .{ .bits = 28, .code = 0xffffff1 },
+    .{ .bits = 28, .code = 0xffffff2 },
+    .{ .bits = 30, .code = 0x3ffffffe },
+    .{ .bits = 28, .code = 0xffffff3 },
+    .{ .bits = 28, .code = 0xffffff4 },
+    .{ .bits = 28, .code = 0xffffff5 },
+    .{ .bits = 28, .code = 0xffffff6 },
+    .{ .bits = 28, .code = 0xffffff7 },
+    .{ .bits = 28, .code = 0xffffff8 },
+    .{ .bits = 28, .code = 0xffffff9 },
+    .{ .bits = 28, .code = 0xffffffa },
+    .{ .bits = 28, .code = 0xffffffb },
+    .{ .bits = 6, .code = 0x14 },
+    .{ .bits = 10, .code = 0x3f8 },
+    .{ .bits = 10, .code = 0x3f9 },
+    .{ .bits = 12, .code = 0xffa },
+    .{ .bits = 13, .code = 0x1ff9 },
+    .{ .bits = 6, .code = 0x15 },
+    .{ .bits = 8, .code = 0xf8 },
+    .{ .bits = 11, .code = 0x7fa },
+    .{ .bits = 10, .code = 0x3fa },
+    .{ .bits = 10, .code = 0x3fb },
+    .{ .bits = 8, .code = 0xf9 },
+    .{ .bits = 11, .code = 0x7fb },
+    .{ .bits = 8, .code = 0xfa },
+    .{ .bits = 6, .code = 0x16 },
+    .{ .bits = 6, .code = 0x17 },
+    .{ .bits = 6, .code = 0x18 },
+    .{ .bits = 5, .code = 0x0 },
+    .{ .bits = 5, .code = 0x1 },
+    .{ .bits = 5, .code = 0x2 },
+    .{ .bits = 6, .code = 0x19 },
+    .{ .bits = 6, .code = 0x1a },
+    .{ .bits = 6, .code = 0x1b },
+    .{ .bits = 6, .code = 0x1c },
+    .{ .bits = 6, .code = 0x1d },
+    .{ .bits = 6, .code = 0x1e },
+    .{ .bits = 6, .code = 0x1f },
+    .{ .bits = 7, .code = 0x5c },
+    .{ .bits = 8, .code = 0xfb },
+    .{ .bits = 15, .code = 0x7ffc },
+    .{ .bits = 6, .code = 0x20 },
+    .{ .bits = 12, .code = 0xffb },
+    .{ .bits = 10, .code = 0x3fc },
+    .{ .bits = 13, .code = 0x1ffa },
+    .{ .bits = 6, .code = 0x21 },
+    .{ .bits = 7, .code = 0x5d },
+    .{ .bits = 7, .code = 0x5e },
+    .{ .bits = 7, .code = 0x5f },
+    .{ .bits = 7, .code = 0x60 },
+    .{ .bits = 7, .code = 0x61 },
+    .{ .bits = 7, .code = 0x62 },
+    .{ .bits = 7, .code = 0x63 },
+    .{ .bits = 7, .code = 0x64 },
+    .{ .bits = 7, .code = 0x65 },
+    .{ .bits = 7, .code = 0x66 },
+    .{ .bits = 7, .code = 0x67 },
+    .{ .bits = 7, .code = 0x68 },
+    .{ .bits = 7, .code = 0x69 },
+    .{ .bits = 7, .code = 0x6a },
+    .{ .bits = 7, .code = 0x6b },
+    .{ .bits = 7, .code = 0x6c },
+    .{ .bits = 7, .code = 0x6d },
+    .{ .bits = 7, .code = 0x6e },
+    .{ .bits = 7, .code = 0x6f },
+    .{ .bits = 7, .code = 0x70 },
+    .{ .bits = 7, .code = 0x71 },
+    .{ .bits = 7, .code = 0x72 },
+    .{ .bits = 8, .code = 0xfc },
+    .{ .bits = 7, .code = 0x73 },
+    .{ .bits = 8, .code = 0xfd },
+    .{ .bits = 13, .code = 0x1ffb },
+    .{ .bits = 19, .code = 0x7fff0 },
+    .{ .bits = 13, .code = 0x1ffc },
+    .{ .bits = 14, .code = 0x3ffc },
+    .{ .bits = 6, .code = 0x22 },
+    .{ .bits = 15, .code = 0x7ffd },
+    .{ .bits = 5, .code = 0x3 },
+    .{ .bits = 6, .code = 0x23 },
+    .{ .bits = 5, .code = 0x4 },
+    .{ .bits = 6, .code = 0x24 },
+    .{ .bits = 5, .code = 0x5 },
+    .{ .bits = 6, .code = 0x25 },
+    .{ .bits = 6, .code = 0x26 },
+    .{ .bits = 6, .code = 0x27 },
+    .{ .bits = 5, .code = 0x6 },
+    .{ .bits = 7, .code = 0x74 },
+    .{ .bits = 7, .code = 0x75 },
+    .{ .bits = 6, .code = 0x28 },
+    .{ .bits = 6, .code = 0x29 },
+    .{ .bits = 6, .code = 0x2a },
+    .{ .bits = 5, .code = 0x7 },
+    .{ .bits = 6, .code = 0x2b },
+    .{ .bits = 7, .code = 0x76 },
+    .{ .bits = 6, .code = 0x2c },
+    .{ .bits = 5, .code = 0x8 },
+    .{ .bits = 5, .code = 0x9 },
+    .{ .bits = 6, .code = 0x2d },
+    .{ .bits = 7, .code = 0x77 },
+    .{ .bits = 7, .code = 0x78 },
+    .{ .bits = 7, .code = 0x79 },
+    .{ .bits = 7, .code = 0x7a },
+    .{ .bits = 7, .code = 0x7b },
+    .{ .bits = 15, .code = 0x7ffe },
+    .{ .bits = 11, .code = 0x7fc },
+    .{ .bits = 14, .code = 0x3ffd },
+    .{ .bits = 13, .code = 0x1ffd },
+    .{ .bits = 28, .code = 0xffffffc },
+    .{ .bits = 20, .code = 0xfffe6 },
+    .{ .bits = 22, .code = 0x3fffd2 },
+    .{ .bits = 20, .code = 0xfffe7 },
+    .{ .bits = 20, .code = 0xfffe8 },
+    .{ .bits = 22, .code = 0x3fffd3 },
+    .{ .bits = 22, .code = 0x3fffd4 },
+    .{ .bits = 22, .code = 0x3fffd5 },
+    .{ .bits = 23, .code = 0x7fffd9 },
+    .{ .bits = 22, .code = 0x3fffd6 },
+    .{ .bits = 23, .code = 0x7fffda },
+    .{ .bits = 23, .code = 0x7fffdb },
+    .{ .bits = 23, .code = 0x7fffdc },
+    .{ .bits = 23, .code = 0x7fffdd },
+    .{ .bits = 23, .code = 0x7fffde },
+    .{ .bits = 24, .code = 0xffffeb },
+    .{ .bits = 23, .code = 0x7fffdf },
+    .{ .bits = 24, .code = 0xffffec },
+    .{ .bits = 24, .code = 0xffffed },
+    .{ .bits = 22, .code = 0x3fffd7 },
+    .{ .bits = 23, .code = 0x7fffe0 },
+    .{ .bits = 24, .code = 0xffffee },
+    .{ .bits = 23, .code = 0x7fffe1 },
+    .{ .bits = 23, .code = 0x7fffe2 },
+    .{ .bits = 23, .code = 0x7fffe3 },
+    .{ .bits = 23, .code = 0x7fffe4 },
+    .{ .bits = 21, .code = 0x1fffdc },
+    .{ .bits = 22, .code = 0x3fffd8 },
+    .{ .bits = 23, .code = 0x7fffe5 },
+    .{ .bits = 22, .code = 0x3fffd9 },
+    .{ .bits = 23, .code = 0x7fffe6 },
+    .{ .bits = 23, .code = 0x7fffe7 },
+    .{ .bits = 24, .code = 0xffffef },
+    .{ .bits = 22, .code = 0x3fffda },
+    .{ .bits = 21, .code = 0x1fffdd },
+    .{ .bits = 20, .code = 0xfffe9 },
+    .{ .bits = 22, .code = 0x3fffdb },
+    .{ .bits = 22, .code = 0x3fffdc },
+    .{ .bits = 23, .code = 0x7fffe8 },
+    .{ .bits = 23, .code = 0x7fffe9 },
+    .{ .bits = 21, .code = 0x1fffde },
+    .{ .bits = 23, .code = 0x7fffea },
+    .{ .bits = 22, .code = 0x3fffdd },
+    .{ .bits = 22, .code = 0x3fffde },
+    .{ .bits = 24, .code = 0xfffff0 },
+    .{ .bits = 21, .code = 0x1fffdf },
+    .{ .bits = 22, .code = 0x3fffdf },
+    .{ .bits = 23, .code = 0x7fffeb },
+    .{ .bits = 23, .code = 0x7fffec },
+    .{ .bits = 21, .code = 0x1fffe0 },
+    .{ .bits = 21, .code = 0x1fffe1 },
+    .{ .bits = 22, .code = 0x3fffe0 },
+    .{ .bits = 21, .code = 0x1fffe2 },
+    .{ .bits = 23, .code = 0x7fffed },
+    .{ .bits = 22, .code = 0x3fffe1 },
+    .{ .bits = 23, .code = 0x7fffee },
+    .{ .bits = 23, .code = 0x7fffef },
+    .{ .bits = 20, .code = 0xfffea },
+    .{ .bits = 22, .code = 0x3fffe2 },
+    .{ .bits = 22, .code = 0x3fffe3 },
+    .{ .bits = 22, .code = 0x3fffe4 },
+    .{ .bits = 23, .code = 0x7ffff0 },
+    .{ .bits = 22, .code = 0x3fffe5 },
+    .{ .bits = 22, .code = 0x3fffe6 },
+    .{ .bits = 23, .code = 0x7ffff1 },
+    .{ .bits = 26, .code = 0x3ffffe0 },
+    .{ .bits = 26, .code = 0x3ffffe1 },
+    .{ .bits = 20, .code = 0xfffeb },
+    .{ .bits = 19, .code = 0x7fff1 },
+    .{ .bits = 22, .code = 0x3fffe7 },
+    .{ .bits = 23, .code = 0x7ffff2 },
+    .{ .bits = 22, .code = 0x3fffe8 },
+    .{ .bits = 25, .code = 0x1ffffec },
+    .{ .bits = 26, .code = 0x3ffffe2 },
+    .{ .bits = 26, .code = 0x3ffffe3 },
+    .{ .bits = 26, .code = 0x3ffffe4 },
+    .{ .bits = 27, .code = 0x7ffffde },
+    .{ .bits = 27, .code = 0x7ffffdf },
+    .{ .bits = 26, .code = 0x3ffffe5 },
+    .{ .bits = 24, .code = 0xfffff1 },
+    .{ .bits = 25, .code = 0x1ffffed },
+    .{ .bits = 19, .code = 0x7fff2 },
+    .{ .bits = 21, .code = 0x1fffe3 },
+    .{ .bits = 26, .code = 0x3ffffe6 },
+    .{ .bits = 27, .code = 0x7ffffe0 },
+    .{ .bits = 27, .code = 0x7ffffe1 },
+    .{ .bits = 26, .code = 0x3ffffe7 },
+    .{ .bits = 27, .code = 0x7ffffe2 },
+    .{ .bits = 24, .code = 0xfffff2 },
+    .{ .bits = 21, .code = 0x1fffe4 },
+    .{ .bits = 21, .code = 0x1fffe5 },
+    .{ .bits = 26, .code = 0x3ffffe8 },
+    .{ .bits = 26, .code = 0x3ffffe9 },
+    .{ .bits = 28, .code = 0xffffffd },
+    .{ .bits = 27, .code = 0x7ffffe3 },
+    .{ .bits = 27, .code = 0x7ffffe4 },
+    .{ .bits = 27, .code = 0x7ffffe5 },
+    .{ .bits = 20, .code = 0xfffec },
+    .{ .bits = 24, .code = 0xfffff3 },
+    .{ .bits = 20, .code = 0xfffed },
+    .{ .bits = 21, .code = 0x1fffe6 },
+    .{ .bits = 22, .code = 0x3fffe9 },
+    .{ .bits = 21, .code = 0x1fffe7 },
+    .{ .bits = 21, .code = 0x1fffe8 },
+    .{ .bits = 23, .code = 0x7ffff3 },
+    .{ .bits = 22, .code = 0x3fffea },
+    .{ .bits = 22, .code = 0x3fffeb },
+    .{ .bits = 25, .code = 0x1ffffee },
+    .{ .bits = 25, .code = 0x1ffffef },
+    .{ .bits = 24, .code = 0xfffff4 },
+    .{ .bits = 24, .code = 0xfffff5 },
+    .{ .bits = 26, .code = 0x3ffffea },
+    .{ .bits = 23, .code = 0x7ffff4 },
+    .{ .bits = 26, .code = 0x3ffffeb },
+    .{ .bits = 27, .code = 0x7ffffe6 },
+    .{ .bits = 26, .code = 0x3ffffec },
+    .{ .bits = 26, .code = 0x3ffffed },
+    .{ .bits = 27, .code = 0x7ffffe7 },
+    .{ .bits = 27, .code = 0x7ffffe8 },
+    .{ .bits = 27, .code = 0x7ffffe9 },
+    .{ .bits = 27, .code = 0x7ffffea },
+    .{ .bits = 27, .code = 0x7ffffeb },
+    .{ .bits = 28, .code = 0xffffffe },
+    .{ .bits = 27, .code = 0x7ffffec },
+    .{ .bits = 27, .code = 0x7ffffed },
+    .{ .bits = 27, .code = 0x7ffffee },
+    .{ .bits = 27, .code = 0x7ffffef },
+    .{ .bits = 27, .code = 0x7fffff0 },
+    .{ .bits = 26, .code = 0x3ffffee },
+};
+
+const static_name = [_][]const u8{
+    "",
+    ":authority",
+    ":method",
+    ":method",
+    ":path",
+    ":path",
+    ":scheme",
+    ":scheme",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    "accept-charset",
+    "accept-encoding",
+    "accept-language",
+    "accept-ranges",
+    "accept",
+    "access-control-allow-origin",
+    "age",
+    "allow",
+    "authorization",
+    "cache-control",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-location",
+    "content-range",
+    "content-type",
+    "cookie",
+    "date",
+    "etag",
+    "expect",
+    "expires",
+    "from",
+    "host",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "if-unmodified-since",
+    "last-modified",
+    "link",
+    "location",
+    "max-forwards",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "range",
+    "referer",
+    "refresh",
+    "retry-after",
+    "server",
+    "set-cookie",
+    "strict-transport-security",
+    "transfer-encoding",
+    "user-agent",
+    "vary",
+    "via",
+    "www-authenticate",
+};
+
+const static_value = [_][]const u8{
+    "",
+    "",
+    "GET",
+    "POST",
+    "/",
+    "/index.html",
+    "http",
+    "https",
+    "200",
+    "204",
+    "206",
+    "304",
+    "400",
+    "404",
+    "500",
+    "",
+    "gzip, deflate",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+};
+
+comptime {
+    if (static_name.len != 62 or static_value.len != 62) @compileError("static table must be index 0..61");
+    if (huff.len != 256) @compileError("huffman table must cover 256 symbols");
+}
+
+pub const Header = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+const Ent = struct {
+    name_off: u16,
+    name_len: u16,
+    value_len: u16,
+    size: u16,
+};
+
+pub const DynamicTable = struct {
+    buf: [max_table_capacity]u8 = undefined,
+    buf_len: usize = 0,
+    ents: [128]Ent = undefined,
+    /// `ents[0]` is the oldest. `ents[count - 1]` is the newest (index 62).
+    count: usize = 0,
+    used: usize = 0,
+    capacity: usize = max_table_capacity,
+
+    pub fn reset(self: *DynamicTable) void {
+        self.buf_len = 0;
+        self.count = 0;
+        self.used = 0;
+        self.capacity = max_table_capacity;
+    }
+
+    pub fn setCapacity(self: *DynamicTable, cap: usize) void {
+        self.capacity = cap;
+        while (self.used > self.capacity) self.evictOldest();
+    }
+
+    pub fn get(self: *const DynamicTable, index: usize) ?struct { name: []const u8, value: []const u8 } {
+        if (index == 0) return null;
+        if (index < static_name.len) {
+            return .{ .name = static_name[index], .value = static_value[index] };
+        }
+        const dyn = index - static_name.len;
+        if (dyn >= self.count) return null;
+        const ent = self.ents[self.count - 1 - dyn];
+        const name = self.buf[ent.name_off..][0..ent.name_len];
+        const value = self.buf[ent.name_off + ent.name_len ..][0..ent.value_len];
+        return .{ .name = name, .value = value };
+    }
+
+    pub fn insert(self: *DynamicTable, name: []const u8, value: []const u8) void {
+        const size = name.len + value.len + 32;
+        if (size > self.capacity) {
+            self.count = 0;
+            self.buf_len = 0;
+            self.used = 0;
+            return;
+        }
+        while (self.used + size > self.capacity or self.count == self.ents.len) self.evictOldest();
+        const off = self.buf_len;
+        @memcpy(self.buf[off..][0..name.len], name);
+        @memcpy(self.buf[off + name.len ..][0..value.len], value);
+        self.buf_len += name.len + value.len;
+        self.ents[self.count] = .{
+            .name_off = @intCast(off),
+            .name_len = @intCast(name.len),
+            .value_len = @intCast(value.len),
+            .size = @intCast(size),
+        };
+        self.count += 1;
+        self.used += size;
+    }
+
+    fn evictOldest(self: *DynamicTable) void {
+        if (self.count == 0) return;
+        const ent = self.ents[0];
+        const n: usize = @as(usize, ent.name_len) + ent.value_len;
+        const off: usize = ent.name_off;
+        std.mem.copyForwards(u8, self.buf[off .. self.buf_len - n], self.buf[off + n .. self.buf_len]);
+        self.buf_len -= n;
+        self.used -= ent.size;
+        var i: usize = 1;
+        while (i < self.count) : (i += 1) {
+            var ent_i = self.ents[i];
+            if (ent_i.name_off >= off + n) ent_i.name_off -= @intCast(n);
+            self.ents[i - 1] = ent_i;
+        }
+        self.count -= 1;
+    }
+};
+
+pub const DecodeResult = struct {
+    headers: usize,
+    arena_used: usize,
+};
+
+/// Decode one header block. Name and value bytes are copied into `arena`.
+/// Dynamic-table updates apply only after a successful full decode would commit;
+/// on `error.Compression` the caller must `table.reset` behavior by not reusing
+/// a partially updated table. This function commits inserts as it goes, which
+/// matches RFC 7541 (a compression error is a connection error, so the table dies
+/// with the connection).
+pub fn decode(
+    table: *DynamicTable,
+    src: []const u8,
+    out: []Header,
+    arena: []u8,
+) Error!DecodeResult {
+    var pos: usize = 0;
+    var count: usize = 0;
+    var used: usize = 0;
+    var allow_size = true;
+    while (pos < src.len) {
+        const b = src[pos];
+        if (b & 0x80 != 0) {
+            allow_size = false;
+            const idx = try readInt(src, &pos, 7);
+            if (idx == 0) return error.Compression;
+            const hv = table.get(idx) orelse return error.Compression;
+            try emit(out, &count, arena, &used, hv.name, hv.value);
+        } else if (b & 0xe0 == 0x20) {
+            if (!allow_size) return error.Compression;
+            const sz = try readInt(src, &pos, 5);
+            if (sz > max_table_capacity) return error.Compression;
+            table.setCapacity(sz);
+        } else {
+            allow_size = false;
+            const incremental = b & 0xc0 == 0x40;
+            const prefix: u3 = if (incremental) 6 else 4;
+            const name_idx = try readInt(src, &pos, prefix);
+            var name: []const u8 = undefined;
+            if (name_idx == 0) {
+                name = try readString(src, &pos, arena, &used);
+            } else {
+                const hv = table.get(name_idx) orelse return error.Compression;
+                name = try copySlice(arena, &used, hv.name);
+            }
+            const value = try readString(src, &pos, arena, &used);
+            try emit(out, &count, arena, &used, name, value);
+            if (incremental) table.insert(name, value);
+        }
+    }
+    return .{ .headers = count, .arena_used = used };
+}
+
+fn emit(out: []Header, count: *usize, arena: []u8, used: *usize, name: []const u8, value: []const u8) Error!void {
+    if (count.* >= out.len) return error.Compression;
+    const n = try copySlice(arena, used, name);
+    const v = try copySlice(arena, used, value);
+    out[count.*] = .{ .name = n, .value = v };
+    count.* += 1;
+}
+
+fn copySlice(arena: []u8, used: *usize, src: []const u8) Error![]u8 {
+    if (used.* + src.len > arena.len) return error.NoSpace;
+    const dst = arena[used.* .. used.* + src.len];
+    @memcpy(dst, src);
+    used.* += src.len;
+    return dst;
+}
+
+fn readString(src: []const u8, pos: *usize, arena: []u8, used: *usize) Error![]u8 {
+    if (pos.* >= src.len) return error.Compression;
+    const huffman = src[pos.*] & 0x80 != 0;
+    const len = try readInt(src, pos, 7);
+    if (pos.* + len > src.len) return error.Compression;
+    const raw = src[pos.* .. pos.* + len];
+    pos.* += len;
+    if (!huffman) return copySlice(arena, used, raw);
+    if (used.* >= arena.len) return error.NoSpace;
+    const n = decodeHuffman(raw, arena[used.*..]) orelse return error.Compression;
+    const dst = arena[used.* .. used.* + n];
+    used.* += n;
+    return dst;
+}
+
+fn readInt(src: []const u8, pos: *usize, prefix_bits: u3) Error!usize {
+    if (pos.* >= src.len) return error.Compression;
+    const maxv: usize = (@as(usize, 1) << prefix_bits) - 1;
+    var value: usize = src[pos.*] & maxv;
+    pos.* += 1;
+    if (value < maxv) return value;
+    var shift: u6 = 0;
+    while (true) {
+        if (pos.* >= src.len) return error.Compression;
+        const b = src[pos.*];
+        pos.* += 1;
+        if (shift > 28) return error.Compression;
+        value += @as(usize, b & 0x7f) << shift;
+        if (b & 0x80 == 0) return value;
+        shift += 7;
+    }
+}
+
+pub fn encodeHuffman(src: []const u8, dst: []u8) ?usize {
+    var acc: u64 = 0;
+    var bits: usize = 0;
+    var pos: usize = 0;
+    for (src) |sym| {
+        const e = huff[sym];
+        acc = (acc << @as(u6, @intCast(e.bits))) | e.code;
+        bits += e.bits;
+        while (bits >= 8) {
+            bits -= 8;
+            if (pos >= dst.len) return null;
+            dst[pos] = @intCast((acc >> @as(u6, @intCast(bits))) & 0xff);
+            pos += 1;
+            acc &= (@as(u64, 1) << @as(u6, @intCast(bits))) - 1;
+        }
+    }
+    if (bits > 0) {
+        if (pos >= dst.len) return null;
+        const shift: u6 = @intCast(8 - bits);
+        dst[pos] = @intCast((acc << shift) | ((@as(u64, 1) << shift) - 1));
+        pos += 1;
+    }
+    return pos;
+}
+
+fn decodeHuffman(src: []const u8, dst: []u8) ?usize {
+    var acc: u32 = 0;
+    var acc_bits: usize = 0;
+    var out: usize = 0;
+    var bi: usize = 0;
+    const total = src.len * 8;
+    while (bi < total) {
+        const bit: u32 = @intCast((src[bi / 8] >> @intCast(7 - (bi % 8))) & 1);
+        bi += 1;
+        acc = (acc << 1) | bit;
+        acc_bits += 1;
+        if (acc_bits > 30) return null;
+        var matched = false;
+        for (huff, 0..) |e, sym| {
+            if (e.bits == acc_bits and e.code == acc) {
+                if (out >= dst.len) return null;
+                dst[out] = @intCast(sym);
+                out += 1;
+                acc = 0;
+                acc_bits = 0;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched and acc_bits >= 30) return null;
+    }
+    if (acc_bits >= 8) return null;
+    if (acc_bits > 0) {
+        const mask = (@as(u32, 1) << @intCast(acc_bits)) - 1;
+        if (acc != mask) return null;
+    }
+    return out;
+}
+
+pub fn writeIndexed(dst: []u8, index: usize) usize {
+    return writeInt(dst, index, 7, 0x80);
+}
+
+pub fn writeLiteral(dst: []u8, name_index: ?usize, name: []const u8, value: []const u8) usize {
+    var n: usize = 0;
+    if (name_index) |idx| {
+        n += writeInt(dst[n..], idx, 4, 0);
+    } else {
+        dst[n] = 0;
+        n += 1;
+        n += writeRawString(dst[n..], name);
+    }
+    n += writeRawString(dst[n..], value);
+    return n;
+}
+
+pub fn writeStatus(dst: []u8, status: u16) usize {
+    const idx: ?usize = switch (status) {
+        200 => 8,
+        204 => 9,
+        206 => 10,
+        304 => 11,
+        400 => 12,
+        404 => 13,
+        500 => 14,
+        else => null,
+    };
+    if (idx) |i| return writeIndexed(dst, i);
+    var tmp: [8]u8 = undefined;
+    const text = std.fmt.bufPrint(&tmp, "{d}", .{status}) catch unreachable;
+    var n = writeInt(dst, 8, 4, 0);
+    n += writeRawString(dst[n..], text);
+    return n;
+}
+
+fn writeRawString(dst: []u8, s: []const u8) usize {
+    const n = writeInt(dst, s.len, 7, 0);
+    @memcpy(dst[n..][0..s.len], s);
+    return n + s.len;
+}
+
+fn writeInt(dst: []u8, value: usize, prefix_bits: u3, high: u8) usize {
+    const maxv: usize = (@as(usize, 1) << prefix_bits) - 1;
+    if (value < maxv) {
+        dst[0] = high | @as(u8, @intCast(value));
+        return 1;
+    }
+    dst[0] = high | @as(u8, @intCast(maxv));
+    var rest = value - maxv;
+    var n: usize = 1;
+    while (rest >= 128) {
+        dst[n] = @intCast((rest & 0x7f) | 0x80);
+        n += 1;
+        rest >>= 7;
+    }
+    dst[n] = @intCast(rest);
+    return n + 1;
+}
+
+/// Indexed name for a few response fields. Null means the name is written raw.
+pub fn staticNameIndex(name: []const u8) ?usize {
+    if (std.mem.eql(u8, name, "content-type")) return 31;
+    if (std.mem.eql(u8, name, "content-length")) return 28;
+    if (std.mem.eql(u8, name, "location")) return 46;
+    if (std.mem.eql(u8, name, "server")) return 54;
+    if (std.mem.eql(u8, name, "date")) return 33;
+    if (std.mem.eql(u8, name, "allow")) return 22;
+    return null;
+}
+
+test "HPACK static index, literal, and Huffman request example" {
+    var table = DynamicTable{};
+    var headers: [8]Header = undefined;
+    var arena: [256]u8 = undefined;
+
+    const indexed = [_]u8{0x82};
+    const one = try decode(&table, &indexed, &headers, &arena);
+    try std.testing.expectEqual(@as(usize, 1), one.headers);
+    try std.testing.expectEqualStrings(":method", headers[0].name);
+    try std.testing.expectEqualStrings("GET", headers[0].value);
+
+    table.reset();
+    const literal = [_]u8{
+        0x40, 0x0a, 'c', 'u', 's', 't', 'o', 'm', '-', 'k', 'e', 'y',
+        0x0d, 'c', 'u', 's', 't', 'o', 'm', '-', 'h', 'e', 'a', 'd', 'e', 'r',
+    };
+    const two = try decode(&table, &literal, &headers, &arena);
+    try std.testing.expectEqualStrings("custom-key", headers[0].name);
+    try std.testing.expectEqualStrings("custom-header", headers[0].value);
+    try std.testing.expectEqual(@as(usize, 1), table.count);
+    _ = two;
+
+    table.reset();
+    const req = [_]u8{
+        0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2,
+        0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+    };
+    const got = try decode(&table, &req, &headers, &arena);
+    try std.testing.expectEqual(@as(usize, 4), got.headers);
+    try std.testing.expectEqualStrings("GET", headers[0].value);
+    try std.testing.expectEqualStrings("http", headers[1].value);
+    try std.testing.expectEqualStrings("/", headers[2].value);
+    try std.testing.expectEqualStrings(":authority", headers[3].name);
+    try std.testing.expectEqualStrings("www.example.com", headers[3].value);
+
+    var round: [64]u8 = undefined;
+    const n = encodeHuffman("www.example.com", &round).?;
+    try std.testing.expectEqualSlices(u8, req[5..17], round[0..n]);
+}
+
+test "HPACK dynamic table evicts the oldest entry at 4096 bytes" {
+    var table = DynamicTable{};
+    var name: [100]u8 = undefined;
+    @memset(&name, 'n');
+    var value: [100]u8 = undefined;
+    @memset(&value, 'v');
+    var i: usize = 0;
+    while (i < 40) : (i += 1) {
+        name[0] = @intCast('a' + (i % 26));
+        value[0] = @intCast('A' + (i % 26));
+        table.insert(&name, &value);
+    }
+    try std.testing.expect(table.used <= max_table_capacity);
+    try std.testing.expect(table.count < 40);
+    const newest = table.get(62) orelse return error.Missing;
+    try std.testing.expectEqual(@as(u8, 'A' + (39 % 26)), newest.value[0]);
+    const missing = table.get(62 + table.count);
+    try std.testing.expect(missing == null);
+}
+
+test "HPACK rejects an index that does not exist" {
+    var table = DynamicTable{};
+    var headers: [4]Header = undefined;
+    var arena: [64]u8 = undefined;
+    const bad = [_]u8{0xff, 0x00};
+    try std.testing.expectError(error.Compression, decode(&table, &bad, &headers, &arena));
+}

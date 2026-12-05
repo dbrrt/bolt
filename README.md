@@ -17,23 +17,19 @@
 <a href="#benchmarks">Benchmarks</a>
 </p>
 
-[bolt](https://github.com/dbrrt/bolt) is an HTTP/1.1 server library. You pass an IPv4 address, a port, and a handler. It accepts connections, parses the request, and calls the handler with slices that last until the handler returns.
+[bolt](https://github.com/dbrrt/bolt) takes an IPv4 address, a port, and a handler. Parsing and writing use buffers the connection already owns. Linux uses `io_uring`, macOS uses `kqueue`, and other targets use `poll`. Keep-alive, pipelining, chunked bodies, and `Expect: 100-continue` are implemented. Ambiguous framing is rejected before the handler runs.
 
-A live connection parses and writes from buffers it already owns. Linux uses `io_uring`, macOS uses `kqueue`, and other targets use `poll`. Keep-alive, pipelining, chunked bodies, and `Expect: 100-continue` are implemented. Ambiguous framing is rejected before the handler runs. The library has no dependencies beyond Zig.
+The same listener serves HTTP/1.1 and cleartext prior-knowledge HTTP/2. A TLS client hello on that port is refused. `zig build rank` is still the four HTTP/1.1 workloads. `zig build rank -- --protocol h2` prints an HTTP/2 measurement and is not a speed claim. HTTP/3 over QUIC is specified and is the next wave to implement ([spec](specs/004-http3-quic/spec.md)). After it: TCP TLS ([spec](specs/005-tcp-tls/spec.md)), a client ([spec](specs/006-client-api/spec.md)), and QUIC extensions ([spec](specs/007-quic-extensions/spec.md)).
 
-The package version in `build.zig.zon` is `0.0.0`. `zig fetch --save` pins the commit it resolves.
+`build.zig.zon` is version `0.0.0`. `zig fetch --save` pins the commit it resolves.
 
 ## Install
 
 **Zig** 0.16.0 (`zig` on `PATH`).
 
-From the project that will import bolt:
-
 ```bash
 zig fetch --save git+https://github.com/dbrrt/bolt.git
 ```
-
-`--save` writes the URL and content hash into `build.zig.zon` under the name `bolt`. In `build.zig`:
 
 ```zig
 const bolt_dep = b.dependency("bolt", .{
@@ -43,15 +39,7 @@ const bolt_dep = b.dependency("bolt", .{
 exe.root_module.addImport("bolt", bolt_dep.module("bolt"));
 ```
 
-Source files then use `@import("bolt")`.
-
-A local checkout can use a path dependency instead of a fetch:
-
-```zig
-.dependencies = .{
-    .bolt = .{ .path = "../bolt" },
-},
-```
+A checkout can use `.bolt = .{ .path = "../bolt" }` instead of a fetch.
 
 ## Quick start
 
@@ -82,22 +70,15 @@ pub fn main() !void {
 }
 ```
 
-`run` binds the address and blocks on the worker threads. `listen` binds first and returns `error.BadAddress` or `error.AddressInUse` when the port cannot be taken. `stop`, called from another thread, makes `run` return.
-
-This repository includes the same two routes as a benchmark server:
+`run` binds and blocks. `listen` returns `error.BadAddress` or `error.AddressInUse` when the port cannot be taken. `stop`, from another thread, makes `run` return.
 
 ```bash
 just dev
-# or, without just:
-zig build run -Doptimize=ReleaseFast -- --address 127.0.0.1 --port 8080
-```
-
-```bash
 curl -sS http://127.0.0.1:8080/plaintext
 curl -sS http://127.0.0.1:8080/document
 ```
 
-`GET /plaintext` returns `Hello, World!` as `text/plain; charset=utf-8`. `GET /document` formats `{"message":"Hello, World!"}` on every request. Any other path returns 404.
+`GET /plaintext` returns `Hello, World!`. `GET /document` returns `{"message":"Hello, World!"}`. Any other path is 404. Without just: `zig build run -Doptimize=ReleaseFast -- --address 127.0.0.1 --port 8080`.
 
 ## Usage
 
@@ -110,107 +91,51 @@ curl -sS http://127.0.0.1:8080/document
 | `Limits` | Header size, body size, idle timeout, worker count, extended methods |
 | `Backend` | `auto`, `poll`, `kqueue`, or `io_uring` |
 
-Handler contract: [`specs/001-fast-http-library/contracts/public-api.md`](specs/001-fast-http-library/contracts/public-api.md). Framing rules: [`specs/001-fast-http-library/contracts/framing.md`](specs/001-fast-http-library/contracts/framing.md).
-
-### Handler
-
 ```text
 fn handle(req: *const bolt.Request, resp: *bolt.Response) void
 ```
 
-The handler runs only after framing succeeds. It sets `resp.status` (100–599, default 200), headers, `resp.body`, and optionally `resp.close`. bolt writes the status line, `Content-Length`, and `Connection`.
+The handler runs only after framing succeeds. bolt then writes the status line, headers, `Content-Length` (or `Transfer-Encoding: chunked`), and `Connection`. Header values and `resp.body` must still be valid for that copy. `formatBody` uses a 512-byte scratch buffer. The 33rd `setHeader` returns `error.TooManyHeaders` and the connection closes. `req.header(name)` is case-insensitive. `req.path()` drops the query. `req.query()` is the raw query when present. Request slices die when the handler returns.
 
-Header names and `resp.body` are copied after the handler returns. Point them at string literals, at the buffer from `formatBody`, or at bytes that already live in the request. `formatBody` writes a 512-byte scratch buffer, and the formatted text has to fit. `setChunkedChunks` encodes a chunked body into that same scratch and switches the response to `Transfer-Encoding: chunked`.
+`Router` matches a static segment, then `:param`, then a trailing `*wildcard`. `HEAD` on a `GET` route runs the `GET` handler. An unknown path is 404. A known path with the wrong method is 405. With default limits the handler sees `GET`, `HEAD`, and `POST`. `allow_extended_methods` also admits `PUT`, `DELETE`, `OPTIONS`, and `PATCH`.
 
-`req.header(name)` is case-insensitive and returns the first value. `req.path()` is the target without the query string. `req.query()` is the raw query, when one is present. Request slices are invalid after the handler returns.
+Rejected requests are `400` (framing), `405` (method), `413` (body), `417` (expectation), or `431` (headers).
 
-`setHeader` accepts 32 headers. The 33rd fails with `error.TooManyHeaders` and the connection closes. A panic in the handler fails that worker. Malformed requests never reach the handler.
+Handler contract: [`specs/001-fast-http-library/contracts/public-api.md`](specs/001-fast-http-library/contracts/public-api.md). Framing: [`specs/001-fast-http-library/contracts/framing.md`](specs/001-fast-http-library/contracts/framing.md).
 
-### Routing
-
-```zig
-fn hello(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt.Params) void {
-    _ = req;
-    const name = params.get("name") orelse "world";
-    resp.setHeader("content-type", "text/plain; charset=utf-8") catch {};
-    resp.body = resp.formatBody("Hello, {s}!\n", .{name});
-}
-
-const App = bolt.Router(&.{
-    bolt.Route.get("/hello/:name", hello),
-});
-
-pub fn main() !void {
-    var server = bolt.Server.init("127.0.0.1", 8080, &App.handler, .{});
-    try server.run();
-}
-```
-
-Static segments, `:param`, and a trailing `*wildcard` are matched in that order. `HEAD` on a `GET` route runs the `GET` handler. An unknown path is 404. A known path with another method is 405.
-
-`Route.get`, `head`, `post`, `put`, `delete`, `options`, and `patch` build routes. `PUT`, `DELETE`, `OPTIONS`, and `PATCH` reach the router when `allow_extended_methods` is true. With the default limits, `GET`, `HEAD`, and `POST` are the methods the handler sees.
-
-### What bolt writes
-
-After the handler returns, bolt sends one response:
-
-- The status line for `resp.status`.
-- Headers, in the order `setHeader` was called.
-- `Content-Length` from the body length. For `HEAD`, the length is the length of `resp.body` and the body bytes are omitted. A chunked body sends `Transfer-Encoding: chunked` instead.
-- `Connection: close` for HTTP/1.0, a request that asked to close, `resp.close`, or a rejected request. Otherwise `Connection: keep-alive`.
-- The body bytes, except for `HEAD`.
-
-Rejected requests are answered by the library: `400` for bad framing, `405` for a method outside the allowed set, `413` for a body over the limit, `417` for a failed expectation, and `431` for a header block over the limit. An HTTP/2 connection preface is rejected. Each worker binds the same address; platforms with `SO_REUSEPORT` share the port across workers. A worker starts with 512 connection slots and can grow that slab to 16,384.
-
-## Configuration
-
-Limits replace the defaults for one server. Pass `.{}` to keep them.
+### Configuration
 
 | Field | Default | Purpose |
 | --- | --- | --- |
-| `max_head_len` | 8,192 | Maximum header block. One byte over is rejected |
+| `max_head_len` | 8,192 | Maximum header block |
 | `max_body_len` | 1,048,576 | Maximum body, after chunked decoding |
-| `idle_timeout_ms` | 60,000 | Close a connection that stays idle this long |
-| `workers` | one per CPU | Worker threads. `null` uses the CPU count, capped at 128 |
+| `idle_timeout_ms` | 60,000 | Close a connection idle this long |
+| `workers` | one per CPU | `null` uses the CPU count, capped at 128 |
 | `allow_extended_methods` | `false` | Also accept `PUT`, `DELETE`, `OPTIONS`, and `PATCH` |
 
-`server.backend` defaults to `auto`: `kqueue` on macOS, `io_uring` on Linux, and `poll` elsewhere. `kqueue` off macOS and `io_uring` off Linux run the `poll` loop.
-
-The included `bolt` binary:
-
-| Flag | Default |
-| --- | --- |
-| `--address` | `127.0.0.1` |
-| `--port` | `8080` |
-| `--backend` | `auto` (`poll`, `kqueue`, or `io_uring`) |
+`server.backend` defaults to `auto`: `kqueue` on macOS, `io_uring` on Linux, `poll` elsewhere. The included binary accepts `--address` (`127.0.0.1`), `--port` (`8080`), and `--backend` (`auto`).
 
 ## Build from source
 
-**Zig** 0.16.0, the version in `build.zig.zon` (`minimum_zig_version`).
-
-Optional: [just](https://github.com/casey/just) for the recipes below.
+**Zig** 0.16.0, the `minimum_zig_version` in `build.zig.zon`. [just](https://github.com/casey/just) is optional.
 
 ```bash
 zig build
 zig build -Doptimize=ReleaseFast
-zig build run -- --help
 zig build test
 ```
 
 | Recipe | Description |
 | --- | --- |
 | `just dev [address] [port]` | ReleaseFast example server. Defaults to `127.0.0.1:8080` |
-| `just bench` | Build bolt, C, C++, Rust (axum), and Fastify, then measure all four workloads |
-| `zig build test` | RFC framing, pipelining, keep-alive, chunked bodies, and smuggling rejection |
-| `zig build rank` | Linux ranking report. See [`specs/001-fast-http-library/contracts/ranking.md`](specs/001-fast-http-library/contracts/ranking.md) |
-
-`zig build` installs `bolt`, `bolt-bench`, and `bolt-rank` into `zig-out/bin`. `zig build test` is the conformance suite.
-
-Repository map: `src/root.zig` (public exports), `src/server.zig` (`Server`, workers, listen), `src/conn.zig` (`Request` and the connection loop), `src/parse.zig` (framing; header-end search is a 16-byte vector scan), `src/response.zig` (`Response`), `src/router.zig` (`Router`), `src/io_linux.zig`, `src/io_macos.zig`, `src/io_poll.zig`, `src/main.zig` (example server). Comparison servers live under `bench/`.
+| `just bench` | Measure bolt, C, C++, Rust (axum), and Fastify on HTTP/1.1 |
+| `just bench-h2` | Cleartext HTTP/2 side by side: bolt, Node, C++, Rust (axum), and Fastify. A local measurement, not a ranking claim |
+| `zig build test` | Framing, pipelining, keep-alive, chunked bodies, smuggling rejection |
+| `zig build rank` | Linux ranking report ([contract](specs/001-fast-http-library/contracts/ranking.md)) |
 
 ## Benchmarks
 
-Linux is the ranking platform. Run `zig build rank` there. The table below is one local `just bench` run on Apple Silicon (12 cores): 64 connections, 1 second of warmup, 3 seconds measured. Keep-alive workloads send one request at a time. Pipeline workloads send 8 requests per connection. The client counts a response only when it is `HTTP/1.1 200` with the expected body. Re-run `just bench` to measure the tree you have.
+Linux is the ranking platform (`zig build rank`). This table is one local `just bench` on Apple Silicon (12 cores): 64 connections, 1 second warmup, 3 seconds measured. Keep-alive sends one request at a time. Pipeline sends 8 requests per connection. A response counts only as `HTTP/1.1 200` with the expected body.
 
 | Target | `plaintext-keepalive` | `document-keepalive` | `plaintext-pipeline` | `document-pipeline` |
 | --- | ---: | ---: | ---: | ---: |
@@ -220,28 +145,18 @@ Linux is the ranking platform. Run `zig build rank` there. The table below is on
 | Rust (axum + tokio) | 163,269 req/s | 162,234 req/s | 770,016 req/s | 767,669 req/s |
 | Fastify (Node 24) | 126,195 req/s | 119,832 req/s | 187,019 req/s | 180,152 req/s |
 
-## FAQ
+`just bench-h2` is a local cleartext prior-knowledge HTTP/2 measurement on the same machine and load: 64 connections, 1 second warmup, 3 seconds measured. Keep-alive uses one stream at a time. Multiplex uses 8 streams on the connection. A sample counts only when the status is 200 and the body is `Hello, World!`. This table is not a ranking claim, and `zig build rank` is unchanged.
 
-**What is bolt?**
-An HTTP/1.1 server library for Zig. You supply a handler. bolt accepts connections, checks framing, and writes the response.
+The C server from `just bench` speaks HTTP/1.1 only. The C++ HTTP/2 server is a specialized prior-knowledge bench server, the same kind of program as the HTTP/1.1 C++ server. Node uses `node:http2`. Fastify listens with `--http2`. Rust is axum with the `http2` feature. Errors on this run were 0. `just bench-h2` also prints p99.
 
-**How do I add it to a project?**
-`zig fetch --save git+https://github.com/dbrrt/bolt.git`, then `b.dependency("bolt", ...)` and `addImport` as in [Install](#install). Zig 0.16.0 is required.
-
-**Which requests reach my handler?**
-`GET`, `HEAD`, and `POST` that pass framing. `PUT`, `DELETE`, `OPTIONS`, and `PATCH` do too when `allow_extended_methods` is true. The body on `req.body` is the decoded payload. Chunk framing stays inside the library.
-
-**How long are request slices valid?**
-Until the handler returns. Copy anything you need to keep. Response header values and `resp.body` must still be valid when bolt copies them after the handler returns.
-
-**How do I measure it?**
-`just bench` on a checkout compares bolt with the C, C++, Rust, and Fastify servers in `bench/`. `zig build rank` is the Linux ranking run.
-
-**What is the license?**
-[Apache-2.0](LICENSE).
+| Target | `h2-plaintext-keepalive` | `h2-plaintext-multiplex` |
+| --- | ---: | ---: |
+| bolt (Zig 0.16) | 112,758 req/s | 251,629 req/s |
+| C++ (`-O3 -std=c++20`) | 127,491 req/s | 247,789 req/s |
+| Rust (axum + tokio) | 105,397 req/s | 235,955 req/s |
+| Node (`node:http2`) | 79,483 req/s | 177,216 req/s |
+| Fastify (Node 24, HTTP/2) | 46,067 req/s | 97,776 req/s |
 
 ## License
 
-[Apache-2.0](LICENSE)
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in bolt by you shall be licensed as Apache-2.0, without any additional terms or conditions.
+[Apache-2.0](LICENSE). Contributions submitted for inclusion in bolt are licensed as Apache-2.0, with no additional terms.

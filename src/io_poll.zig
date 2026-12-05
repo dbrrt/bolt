@@ -2,6 +2,7 @@ const std = @import("std");
 const posix = std.posix;
 
 const conn_mod = @import("conn.zig");
+const h2_mod = @import("h2.zig");
 const server = @import("server.zig");
 
 pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
@@ -30,6 +31,15 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
 
     const body_buf = gpa.alloc(u8, srv.limits.max_body_len) catch return;
     defer gpa.free(body_buf);
+    const phases = gpa.alloc(u8, server.max_dynamic_conns) catch return;
+    defer gpa.free(phases);
+    @memset(phases, 0);
+    const h2s = gpa.alloc(?*h2_mod.Conn, server.max_dynamic_conns) catch return;
+    defer {
+        for (h2s, 0..) |_, i| server.destroyH2(gpa, &h2s[i]);
+        gpa.free(h2s);
+    }
+    @memset(h2s, null);
 
     const stream_cap = srv.limits.max_head_len + srv.limits.max_body_len + 64;
     const stream_buf = gpa.alloc(u8, stream_cap) catch return;
@@ -76,6 +86,8 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                     }
                 }
                 metas[count] = .{ .fd = cfd };
+                phases[count] = 0;
+                server.destroyH2(gpa, &h2s[count]);
                 pfds[count + 2] = .{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 };
                 count += 1;
             }
@@ -104,6 +116,8 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                     }
                 }
                 metas[count] = .{ .fd = cfd };
+                phases[count] = 0;
+                server.destroyH2(gpa, &h2s[count]);
                 pfds[count + 2] = .{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 };
                 count += 1;
             }
@@ -132,11 +146,16 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                     srv.limits,
                     srv.handler,
                     use_fast,
+                    &phases[i],
+                    &h2s[i],
                 )) {
                     dead = true;
                 }
 
-                if (c.rlen > 0 and !c.close_after and !dead) {
+                if (phases[i] == 2 and !dead and !c.close_after) {
+                    c.incomplete_since_ms = server.monotonicMs();
+                    if (!was_incomplete) incomplete_count += 1;
+                } else if (c.rlen > 0 and !c.close_after and !dead) {
                     c.incomplete_since_ms = server.monotonicMs();
                     if (!was_incomplete) incomplete_count += 1;
                 } else if (was_incomplete) {
@@ -159,6 +178,8 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                     incomplete_count -= 1;
                 }
                 server.cleanupConnStream(gpa, i, c, &stream_owner);
+                server.destroyH2(gpa, &h2s[i]);
+                phases[i] = 0;
                 _ = posix.system.close(c.fd);
                 c.fd = -1;
                 const last = count - 1;
@@ -168,6 +189,10 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                     }
                     metas[i] = metas[last];
                     metas[last] = .{};
+                    phases[i] = phases[last];
+                    phases[last] = 0;
+                    h2s[i] = h2s[last];
+                    h2s[last] = null;
                     bufs[i] = bufs[last];
                     exts[i] = exts[last];
                     exts[last] = .{};
