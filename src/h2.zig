@@ -279,7 +279,7 @@ pub const Conn = struct {
         }
     }
 
-    /// Steady-state `just bench-h2` bytes: plaintext HEADERS, connection window updates, and SETTINGS acks.
+    /// Steady-state `moon run bench-h2` bytes: plaintext HEADERS, connection window updates, and SETTINGS acks.
     /// Returns false when the buffer must take the full frame parser. A partial frame stays in `buf`.
     pub fn pumpFast(self: *Conn, buf: []u8, rlen: *usize, tx: anytype) !bool {
         if (self.handler != &conn_mod.benchmarkHandler) return false;
@@ -325,7 +325,7 @@ pub const Conn = struct {
         return true;
     }
 
-    /// `just bench-h2` repeats one GET. Skip HPACK and the handler and write the known response.
+    /// `moon run bench-h2` repeats one GET. Skip HPACK and the handler and write the known response.
     fn acceptFastPlaintext(self: *Conn, tx: anytype, hdr: transport.FrameHeader, payload: []const u8) !bool {
         if (self.handler != &conn_mod.benchmarkHandler) return false;
         if (hdr.flags != (end_headers_flag | end_stream_flag)) return false;

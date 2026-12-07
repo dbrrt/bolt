@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+cd "$root"
+# shellcheck disable=SC1091
+. "$root/bench/tasks/args.sh"
+load_cargo
+sample_args "$@"
+
+echo "HTTP/1.1 local sample. Not a ranking claim." >&2
+
+cc -O3 -std=c11 -Wall -Wextra -Werror -pthread bench/c/server.c -o bench/c/bolt-bench-c
+c++ -O3 -std=c++20 -Wall -Wextra -Werror -pthread bench/cpp/server.cpp -o bench/cpp/bolt-bench-cpp
+"$CARGO" build --release --quiet --manifest-path bench/rust/Cargo.toml --target-dir bench/rust/target
+
+run_target() {
+    name=$1
+    port=$2
+    shift 2
+    "$@" >"/tmp/bolt-${name}.log" 2>&1 &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null || true' EXIT
+    i=0
+    while ! curl -sf -o /dev/null --max-time 1 "http://127.0.0.1:${port}/plaintext"; do
+        i=$((i + 1))
+        if [ "$i" -ge 50 ]; then
+            cat "/tmp/bolt-${name}.log" >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
+    ./zig-out/release/bin/bolt-bench --name "$name" --port "$port" \
+        --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION"
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    trap - EXIT
+}
+
+printf "target           workload                  throughput        p50          p99          errors\n"
+printf -- "---------------------------------------------------------------------------------------------\n"
+run_target "bolt-zig" 18080 ./zig-out/release/bin/bolt --port 18080
+run_target "c" 18083 ./bench/c/bolt-bench-c --port 18083
+run_target "cpp" 18084 ./bench/cpp/bolt-bench-cpp --port 18084
+run_target "rust" 18082 ./bench/rust/target/release/bolt-bench-rust --port 18082
+run_target "fastify" 18081 node bench/fastify/server.mjs --port 18081

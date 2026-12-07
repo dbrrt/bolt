@@ -70,7 +70,7 @@ description: "Task list for cleartext HTTP/2 server implementation"
 - [X] T011 [US1] Apply the HTTP/1.1 method policy in `src/h2.zig`. `GET`, `HEAD`, and `POST` reach the handler. `PUT`, `DELETE`, `OPTIONS`, and `PATCH` reach it only when `Limits.allow_extended_methods` is true. Any other method whose header block was valid gets a 405 on that stream and the connection stays up, per `data-model.md` `Header block.Method outside the allowed set`.
 - [X] T012 [US1] Classify the first readable bytes with `transport.detectProtocolPreface` in `src/server.zig` and on the first-read path in `src/io_linux.zig`, before `processBuffer`. A full `.http_2_preface` moves `data-model.md` `H2Conn.Socket` onto the `H2Conn` freelist and runs `h2` until the connection closes. `.http_1_x` stays on the existing slab and is not classified again. Returning an `H2Conn` to the freelist empties `data-model.md` `H2Conn.HPACK decode state`. Do not add a protocol branch inside `src/conn.zig` `processBuffer`. `.incomplete` and `.tls_client_hello` must not be parsed as HTTP/1.1; User Story 2 replaces the temporary close of `.incomplete` with a holding slot.
 
-**Checkpoint**: T007 is green, including the loopback retrieval. `just dev` plus `curl --http2-prior-knowledge http://127.0.0.1:8080/plaintext` returns `Hello, World!`.
+**Checkpoint**: T007 is green, including the loopback retrieval. `moon run dev` plus `curl --http2-prior-knowledge http://127.0.0.1:8080/plaintext` returns `Hello, World!`.
 
 ---
 

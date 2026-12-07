@@ -1,0 +1,12 @@
+$schema: "https://moonrepo.dev/schemas/workspace.json"
+
+projects:
+  bolt: "."
+
+defaultProject: bolt
+
+vcs:
+  defaultBranch: main
+
+pipeline:
+  installDependencies: false

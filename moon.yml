@@ -1,0 +1,124 @@
+$schema: "https://moonrepo.dev/schemas/project.json"
+
+language: unknown
+
+tasks:
+  build:
+    command: zig
+    args:
+      - build
+      - --prefix
+      - zig-out/debug
+    description: Debug build. Installs under zig-out/debug.
+    inputs:
+      - build.zig
+      - build.zig.zon
+      - "src/**/*"
+    outputs:
+      - "zig-out/debug/**/*"
+    options:
+      cache: local
+
+  build-release:
+    command: zig
+    args:
+      - build
+      - -Doptimize=ReleaseFast
+      - --prefix
+      - zig-out/release
+    description: ReleaseFast build. Installs bolt and bolt-bench under zig-out/release.
+    inputs:
+      - build.zig
+      - build.zig.zon
+      - "src/**/*"
+    outputs:
+      - "zig-out/release/**/*"
+    options:
+      cache: local
+
+  test:
+    command: zig
+    args:
+      - build
+      - test
+    description: Conformance suite. Same result as zig build test.
+    options:
+      cache: false
+
+  rank:
+    command: zig
+    args:
+      - build
+      - rank
+    description: Linux ranking report. Not a local sample.
+    options:
+      cache: false
+
+  dev:
+    command: sh
+    args:
+      - bench/tasks/serve.sh
+      - bolt
+    deps:
+      - build-release
+    description: ReleaseFast example server. Defaults to 127.0.0.1:8080.
+    preset: server
+
+  dev-fastify:
+    command: sh
+    args:
+      - bench/tasks/serve.sh
+      - fastify
+    description: Node comparison server. Defaults to 127.0.0.1:8081.
+    preset: server
+
+  dev-rust:
+    command: sh
+    args:
+      - bench/tasks/dev-rust.sh
+    description: Rust comparison server. Defaults to 127.0.0.1:8082.
+    preset: server
+
+  dev-c:
+    command: sh
+    args:
+      - bench/tasks/dev-c.sh
+    description: C comparison server. Defaults to 127.0.0.1:8083.
+    preset: server
+
+  dev-cpp:
+    command: sh
+    args:
+      - bench/tasks/dev-cpp.sh
+    description: C++ comparison server. Defaults to 127.0.0.1:8084.
+    preset: server
+
+  bench:
+    command: sh
+    args:
+      - bench/tasks/bench.sh
+    deps:
+      - build-release
+    description: HTTP/1.1 local sample. Not a ranking claim.
+    options:
+      cache: false
+
+  bench-h2:
+    command: sh
+    args:
+      - bench/tasks/bench-h2.sh
+    deps:
+      - build-release
+    description: Cleartext HTTP/2 local sample. Not a ranking claim.
+    options:
+      cache: false
+
+  bench-h3:
+    command: sh
+    args:
+      - bench/tasks/bench-h3.sh
+    deps:
+      - build-release
+    description: HTTP/3 handshake sample. Not a ranking claim.
+    options:
+      cache: false

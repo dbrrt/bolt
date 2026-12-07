@@ -1,5 +1,6 @@
 .zig-cache/
 zig-out/
+.moon/cache/
 .DS_Store
 *.tmp
 *.swp

@@ -19,13 +19,13 @@
 
 [bolt](https://github.com/dbrrt/bolt) takes an IPv4 address, a port, and a handler. Parsing and writing use buffers the connection already owns. Linux uses `io_uring`, macOS uses `kqueue`, and other targets use `poll`. Keep-alive, pipelining, chunked bodies, and `Expect: 100-continue` are implemented. Ambiguous framing is rejected before the handler runs.
 
-The same listener serves HTTP/1.1 and cleartext prior-knowledge HTTP/2. A TLS client hello on that port is refused. `zig build rank` is still the four HTTP/1.1 workloads. `zig build rank -- --protocol h2` prints an HTTP/2 measurement and is not a speed claim. HTTP/3 over QUIC is served only when the operator passes `--http3`, and the default listener stays TCP ([spec](specs/004-http3-quic/spec.md)). `zig build rank -- --protocol h3` prints an HTTP/3 measurement and is not a speed claim. `just bench-h3` is a local handshake measurement and is not a speed claim. After it: TCP TLS ([spec](specs/005-tcp-tls/spec.md)), a client ([spec](specs/006-client-api/spec.md)), and QUIC extensions ([spec](specs/007-quic-extensions/spec.md)). Unary gRPC is off unless the operator passes `--grpc`. One uncompressed call on cleartext HTTP/2 returns the handler bytes and a trailer status. The same call is served on HTTP/3 when `--http3` is set as well. `zig build rank` does not turn gRPC on ([spec](specs/008-grpc/spec.md)). Specified after those, with no tasks and no code: server-streaming gRPC ([spec](specs/009-grpc-server-stream/spec.md)), an HTTPS client ([spec](specs/010-https-client/spec.md)), and an HTTP/3 client ([spec](specs/011-http3-client/spec.md)).
+The same listener serves HTTP/1.1 and cleartext prior-knowledge HTTP/2. A TLS client hello on that port is refused. `zig build rank` is still the four HTTP/1.1 workloads. `zig build rank -- --protocol h2` prints an HTTP/2 measurement and is not a speed claim. HTTP/3 over QUIC is served only when the operator passes `--http3`, and the default listener stays TCP ([spec](specs/004-http3-quic/spec.md)). `zig build rank -- --protocol h3` prints an HTTP/3 measurement and is not a speed claim. `moon run bench-h3` is a local handshake measurement and is not a speed claim. After it: TCP TLS ([spec](specs/005-tcp-tls/spec.md)), a client ([spec](specs/006-client-api/spec.md)), and QUIC extensions ([spec](specs/007-quic-extensions/spec.md)). Unary gRPC is off unless the operator passes `--grpc`. One uncompressed call on cleartext HTTP/2 returns the handler bytes and a trailer status. The same call is served on HTTP/3 when `--http3` is set as well. `zig build rank` does not turn gRPC on ([spec](specs/008-grpc/spec.md)). Specified after those, with no tasks and no code: server-streaming gRPC ([spec](specs/009-grpc-server-stream/spec.md)), an HTTPS client ([spec](specs/010-https-client/spec.md)), and an HTTP/3 client ([spec](specs/011-http3-client/spec.md)).
 
 `build.zig.zon` is version `0.0.0`. `zig fetch --save` pins the commit it resolves.
 
 ## Install
 
-**Zig** 0.16.0 (`zig` on `PATH`).
+**Zig** 0.16.0 (`zig` on `PATH`). Tasks use [moon](https://moonrepo.dev) 2 (`moon` on `PATH`). With [proto](https://moonrepo.dev/proto), `.prototools` selects both.
 
 ```bash
 zig fetch --save git+https://github.com/dbrrt/bolt.git
@@ -73,12 +73,12 @@ pub fn main() !void {
 `run` binds and blocks. `listen` returns `error.BadAddress` or `error.AddressInUse` when the port cannot be taken. `stop`, from another thread, makes `run` return.
 
 ```bash
-just dev
+moon run dev
 curl -sS http://127.0.0.1:8080/plaintext
 curl -sS http://127.0.0.1:8080/document
 ```
 
-`GET /plaintext` returns `Hello, World!`. `GET /document` returns `{"message":"Hello, World!"}`. Any other path is 404. Without just: `zig build run -Doptimize=ReleaseFast -- --address 127.0.0.1 --port 8080`.
+`GET /plaintext` returns `Hello, World!`. `GET /document` returns `{"message":"Hello, World!"}`. Any other path is 404. The same server, without moon: `zig build run -Doptimize=ReleaseFast -- --address 127.0.0.1 --port 8080`.
 
 ## Usage
 
@@ -117,22 +117,22 @@ Handler contract: [`specs/001-fast-http-library/contracts/public-api.md`](specs/
 
 ## Build from source
 
-**Zig** 0.16.0, the `minimum_zig_version` in `build.zig.zon`. [just](https://github.com/casey/just) is optional.
+**Zig** 0.16.0, the `minimum_zig_version` in `build.zig.zon`. Run the tasks with moon 2.
 
-```bash
-zig build
-zig build -Doptimize=ReleaseFast
-zig build test
-```
-
-| Recipe | Description |
+| Task | Description |
 | --- | --- |
-| `just dev [address] [port]` | ReleaseFast example server. Defaults to `127.0.0.1:8080` |
-| `just bench` | HTTP/1.1 sample |
-| `just bench-h2` | Cleartext HTTP/2 sample |
-| `just bench-h3` | HTTP/3 handshake sample |
-| `zig build test` | Framing, pipelining, keep-alive, chunked bodies, smuggling rejection |
-| `zig build rank` | Linux ranking report ([contract](specs/001-fast-http-library/contracts/ranking.md)) |
+| `moon run build` | Debug build. Installs under `zig-out/debug` |
+| `moon run build-release` | ReleaseFast build. Installs under `zig-out/release` |
+| `moon run dev -- [address] [port]` | ReleaseFast example server. Defaults to `127.0.0.1:8080` |
+| `moon run dev-fastify -- [address] [port]` | Node server. Defaults to `127.0.0.1:8081` |
+| `moon run dev-rust -- [address] [port]` | Rust server. Defaults to `127.0.0.1:8082` |
+| `moon run dev-c -- [address] [port]` | C server. Defaults to `127.0.0.1:8083` |
+| `moon run dev-cpp -- [address] [port]` | C++ server. Defaults to `127.0.0.1:8084` |
+| `moon run bench -- [connections] [warmup] [duration]` | HTTP/1.1 sample. Defaults to 64, 1, 3 |
+| `moon run bench-h2 -- [connections] [warmup] [duration]` | Cleartext HTTP/2 sample |
+| `moon run bench-h3 -- [connections] [warmup] [duration]` | HTTP/3 handshake sample |
+| `moon run test` | Framing, pipelining, keep-alive, chunked bodies, smuggling rejection |
+| `moon run rank` | Linux ranking report ([contract](specs/001-fast-http-library/contracts/ranking.md)) |
 
 ## Benchmarks
 
@@ -141,7 +141,7 @@ Apple Silicon, 12 cores. 64 connections, 1 second warmup, 3 seconds measured. `z
 <details name="proto" open>
 <summary>HTTP/1</summary>
 
-`just bench`. Keep-alive is one request. Pipeline is 8. A response counts only as `HTTP/1.1 200` with the expected body. 0 errors.
+`moon run bench`. Keep-alive is one request. Pipeline is 8. A response counts only as `HTTP/1.1 200` with the expected body. 0 errors.
 
 | Target | `plaintext-keepalive` | `document-keepalive` | `plaintext-pipeline` | `document-pipeline` |
 | --- | ---: | ---: | ---: | ---: |
@@ -155,7 +155,7 @@ Apple Silicon, 12 cores. 64 connections, 1 second warmup, 3 seconds measured. `z
 <details name="proto">
 <summary>HTTP/2</summary>
 
-`just bench-h2`. Cleartext prior knowledge. One stream, then 8. Status 200 and body `Hello, World!`. 0 errors.
+`moon run bench-h2`. Cleartext prior knowledge. One stream, then 8. Status 200 and body `Hello, World!`. 0 errors.
 
 | Target | `h2-plaintext-keepalive` | `h2-plaintext-multiplex` |
 | --- | ---: | ---: |
@@ -169,7 +169,7 @@ Apple Silicon, 12 cores. 64 connections, 1 second warmup, 3 seconds measured. `z
 <details name="proto">
 <summary>HTTP/3</summary>
 
-`just bench-h3`. One new connection and one `GET /plaintext`. bolt uses its client (0 errors). quic-go 0.54.0 uses its own (1 error).
+`moon run bench-h3`. One new connection and one `GET /plaintext`. bolt uses its client (0 errors). quic-go 0.54.0 uses its own (1 error).
 
 | Target | `h3-plaintext-handshake` |
 | --- | ---: |

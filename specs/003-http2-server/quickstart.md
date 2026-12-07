@@ -21,7 +21,7 @@ Expected: the existing HTTP/1.1 suite passes, and the HTTP/2 cases in [contracts
 Start the example server:
 
 ```bash
-just dev
+moon run dev
 ```
 
 With HTTP/2-capable curl:
