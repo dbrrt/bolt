@@ -57,6 +57,13 @@ pub const Limits = struct {
     http3_cert_pem: []const u8 = "",
     /// Caller-owned PEM. Required when `http3` is true. Must match the certificate.
     http3_key_pem: []const u8 = "",
+    /// `false` means HTTP/2 and HTTP/3 do not decode a gRPC message. Does not bind a socket.
+    grpc: bool = false,
+
+    /// Bytes the connection body buffer must hold. The five-byte gRPC prefix is extra.
+    pub fn requestBodyCap(self: Limits) usize {
+        return self.max_body_len + if (self.grpc) @as(usize, 5) else 0;
+    }
 };
 
 pub const plaintext_response_wire =

@@ -493,7 +493,7 @@ fn h2Get(buf: []u8, method: []const u8, path: []const u8, authority: []const u8,
 
 fn h2Serve(input: []const u8, limits: conn.Limits, handler: conn.Handler, out: []u8) !h2.ServeResult {
     const gpa = std.testing.allocator;
-    const body = try gpa.alloc(u8, @max(limits.max_body_len, 64));
+    const body = try gpa.alloc(u8, @max(limits.requestBodyCap(), 64));
     defer gpa.free(body);
     return h2.serveBuffer(gpa, input, limits, handler, out, body);
 }
@@ -710,6 +710,25 @@ test "HTTP/2 measurement report is not a speed claim" {
     try std.testing.expectEqual(h2.FirstBytes.refuse, h2.classifyFirstBytes("PRI * X"));
     try std.testing.expectEqual(h2.FirstBytes.http2, h2.classifyFirstBytes(h2.preface));
     try std.testing.expectEqual(h2.FirstBytes.refuse, h2.classifyFirstBytes(&.{ 0x16, 0x03, 0x03 }));
+}
+
+test "HTTP/3 measurement report is not a speed claim" {
+    var dst: [512]u8 = undefined;
+    const rows = [_]h3.H3Row{
+        .{ .workload = "h3-plaintext-keepalive", .rps = 10, .p50_ms = 1.5, .p99_ms = 4.25 },
+        .{ .workload = "h3-plaintext-multiplex", .rps = 20, .p50_ms = 2, .p99_ms = 8 },
+    };
+    const text = h3.formatH3Measurement(&dst, "test-cpu", "zig build rank -- --protocol h3", &rows);
+    try std.testing.expect(std.mem.indexOf(u8, text, "h3-plaintext-keepalive") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "h3-plaintext-multiplex") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "rps:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "p50_ms:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "p99_ms:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "machine:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "test-cpu") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "zig build rank -- --protocol h3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fastest") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "lead") == null);
 }
 
 fn h2RstOn(written: []const u8, id: u31) ?u32 {
@@ -1662,6 +1681,25 @@ test "HTTP/3 drops an unknown connection id and still answers a retrieval" {
     try std.testing.expectEqualStrings(conn.plaintext_body, second.body);
 }
 
+test "HTTP/3 reuses one connection for one stream and eight" {
+    var srv = server.Server.init("127.0.0.1", 0, conn.benchmarkHandler, .{
+        .workers = 1,
+        .http3 = true,
+        .http3_cert_pem = h3_fixture.cert_pem,
+        .http3_key_pem = h3_fixture.key_pem,
+    });
+    try srv.listen();
+    const port = std.mem.bigToNative(u16, srv.bound_addr.port);
+    const th = try std.Thread.spawn(.{}, runTestServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+    const got = try h3_test_client.probeReuse(port);
+    try std.testing.expectEqual(@as(usize, 1), got.one);
+    try std.testing.expectEqual(@as(usize, 8), got.eight);
+}
+
 test "HTTP/3 refuses a handshake that does not authenticate and an ALPN other than h3" {
     const id = try quic_tls.loadIdentity(h3_fixture.cert_pem, h3_fixture.key_pem);
     const local = [_]u8{ 3, 3, 3, 3, 3, 3, 3, 3 };
@@ -1967,6 +2005,342 @@ test "HTTP/3 closes when the handler sets a 33rd response header" {
     const sn = try h3.serve(qconn, .{}, req[0..rn], Many.handle, &resp);
     try std.testing.expect(isConnClose(resp[0..sn]));
     try std.testing.expect(qconn.closed);
+}
+
+threadlocal var h3_batch_calls: usize = 0;
+threadlocal var h3_saw_cancel: bool = false;
+
+fn h3Echo(req: *const conn.Request, resp: *conn.Response) void {
+    h3_batch_calls += 1;
+    if (std.mem.eql(u8, req.target, "/cancel")) h3_saw_cancel = true;
+    resp.body = req.target;
+}
+
+test "HTTP/3 three streams match across 100 batches, cancel, the concurrent cap, and a lossy pipe" {
+    h3_batch_calls = 0;
+    const reliable = try h3_test_client.runBatches(h3Echo, 100, .reliable);
+    try std.testing.expectEqual(@as(usize, 300), reliable.matched);
+    try std.testing.expectEqual(@as(usize, 300), h3_batch_calls);
+
+    h3_batch_calls = 0;
+    h3_saw_cancel = false;
+    const qconn = try quic.create(std.testing.allocator);
+    defer quic.destroy(std.testing.allocator, qconn);
+    qconn.used = true;
+    const paths = [_][]const u8{ "/a", "/cancel", "/c" };
+    var req: [1024]u8 = undefined;
+    var rn = try h3.writeGets(&req, &paths, "localhost", 0, true);
+    rn += try h3.writeCancel(req[rn..], 4, false);
+    var resp: [2048]u8 = undefined;
+    var sn = try h3.serve(qconn, .{}, req[0..rn], h3Echo, &resp);
+    try std.testing.expect(!h3_saw_cancel);
+    try std.testing.expectEqual(@as(usize, 2), h3_batch_calls);
+    var body: [32]u8 = undefined;
+    const a = try h3.readReplyOn(resp[0..sn], 0, &body);
+    try std.testing.expectEqualStrings("/a", body[0..a.body_len]);
+    const c = try h3.readReplyOn(resp[0..sn], 8, &body);
+    try std.testing.expectEqualStrings("/c", body[0..c.body_len]);
+
+    h3.releaseAnswered(qconn);
+    h3_batch_calls = 0;
+    rn = try h3.writeGets(&req, &paths, "localhost", 12, false);
+    rn += try h3.writeCancel(req[rn..], 16, true);
+    sn = try h3.serve(qconn, .{}, req[0..rn], h3Echo, &resp);
+    try std.testing.expect(!h3_saw_cancel);
+    try std.testing.expectEqual(@as(usize, 2), h3_batch_calls);
+
+    h3.releaseAnswered(qconn);
+    h3_batch_calls = 0;
+    const three = [_][]const u8{ "/a", "/b", "/c" };
+    rn = try h3.writeGets(&req, &three, "localhost", 24, false);
+    sn = try h3.serve(qconn, .{ .max_concurrent_streams = 2 }, req[0..rn], h3Echo, &resp);
+    try std.testing.expectEqual(@as(usize, 2), h3_batch_calls);
+    const kept = try h3.readReplyOn(resp[0..sn], 24, &body);
+    try std.testing.expectEqualStrings("/a", body[0..kept.body_len]);
+    const kept_b = try h3.readReplyOn(resp[0..sn], 28, &body);
+    try std.testing.expectEqualStrings("/b", body[0..kept_b.body_len]);
+    try std.testing.expectError(error.State, h3.readReplyOn(resp[0..sn], 32, &body));
+
+    const lossy = try h3_test_client.runBatches(h3Echo, 1, .lossy);
+    try std.testing.expectEqual(@as(usize, 3), lossy.matched);
+    try std.testing.expect(lossy.dropped > 0);
+    try std.testing.expect(lossy.duplicated > 0);
+    try std.testing.expect(lossy.reordered > 0);
+    try std.testing.expect(lossy.cwnd < 12000);
+}
+
+fn frameGrpc(dst: []u8, flag: u8, declared: usize, payload: []const u8) usize {
+    dst[0] = flag;
+    std.mem.writeInt(u32, dst[1..5], @intCast(declared), .big);
+    @memcpy(dst[5..][0..payload.len], payload);
+    return 5 + payload.len;
+}
+
+fn h2Post(dst: []u8, path: []const u8, ctype: []const u8, trailers: bool, framed: []const u8) usize {
+    var pos: usize = 0;
+    @memcpy(dst[0..h2.preface.len], h2.preface);
+    pos = h2.preface.len;
+    h2.appendFrame(dst, &pos, .settings, 0, 0, &.{});
+    var extra: [192]u8 = undefined;
+    var en: usize = 0;
+    en += hpack.writeLiteral(extra[en..], 31, "", ctype);
+    if (trailers) en += hpack.writeLiteral(extra[en..], null, "te", "trailers");
+    var cl: [16]u8 = undefined;
+    const cl_txt = std.fmt.bufPrint(&cl, "{d}", .{framed.len}) catch unreachable;
+    en += hpack.writeLiteral(extra[en..], 28, "", cl_txt);
+    var block: [384]u8 = undefined;
+    const bn = h2.encodeRequest(&block, "POST", path, "localhost", extra[0..en]);
+    h2.appendFrame(dst, &pos, .headers, h2_end_headers, 1, block[0..bn]);
+    h2.appendFrame(dst, &pos, .data, h2_end_stream, 1, framed);
+    return pos;
+}
+
+const H2Parts = struct { data_len: usize, headers: usize };
+
+fn h2Parts(bytes: []const u8, stream: u31, data_out: []u8, headers_out: [][]const u8) H2Parts {
+    var pos: usize = 0;
+    var dn: usize = 0;
+    var hn: usize = 0;
+    while (pos + 9 <= bytes.len) {
+        const hdr = transport.FrameHeader.decode(bytes[pos..]) orelse break;
+        const len: usize = hdr.length;
+        if (pos + 9 + len > bytes.len) break;
+        const payload = bytes[pos + 9 .. pos + 9 + len];
+        pos += 9 + len;
+        if (hdr.stream_id != stream) continue;
+        if (hdr.frame_type == .data) {
+            if (dn + payload.len > data_out.len) break;
+            @memcpy(data_out[dn..][0..payload.len], payload);
+            dn += payload.len;
+        } else if (hdr.frame_type == .headers and hn < headers_out.len) {
+            headers_out[hn] = payload;
+            hn += 1;
+        }
+    }
+    return .{ .data_len = dn, .headers = hn };
+}
+
+fn trailerValue(block: []const u8, name: []const u8) ?u8 {
+    const at = std.mem.indexOf(u8, block, name) orelse return null;
+    const i = at + name.len;
+    if (i + 1 >= block.len) return null;
+    const n = block[i];
+    if (i + 1 + n > block.len) return null;
+    return block[i + 1];
+}
+
+test "gRPC unary HTTP/2 call returns the handler bytes and a trailer" {
+    const Echo = struct {
+        var calls: usize = 0;
+        var len: usize = 0;
+        var body: [32]u8 = undefined;
+        var timeout: bool = false;
+        fn reset() void {
+            calls = 0;
+            len = 0;
+            timeout = false;
+        }
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            calls += 1;
+            len = @min(req.body.len, body.len);
+            @memcpy(body[0..len], req.body[0..len]);
+            timeout = req.header("grpc-timeout") != null;
+            resp.status = 418;
+            resp.body = req.body;
+            resp.setHeader("x-ok", "yes") catch {};
+            resp.setHeader("connection", "close") catch {};
+        }
+    };
+    Echo.reset();
+    const limits: conn.Limits = .{ .grpc = true, .max_body_len = 32 };
+    var framed: [16]u8 = undefined;
+    const flen = frameGrpc(&framed, 0, 4, "ping");
+    var wire: [1024]u8 = undefined;
+    const n = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0..flen]);
+    var out: [4096]u8 = undefined;
+    const got = try h2Serve(wire[0..n], limits, Echo.handle, &out);
+    try std.testing.expect(got.keep_open);
+    try std.testing.expectEqual(@as(usize, 1), Echo.calls);
+    try std.testing.expectEqualStrings("ping", Echo.body[0..Echo.len]);
+    var data: [32]u8 = undefined;
+    var heads: [4][]const u8 = undefined;
+    const parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(usize, 2), parts.headers);
+    try std.testing.expectEqualStrings(framed[0..flen], data[0..parts.data_len]);
+    try std.testing.expectEqual(@as(u8, 0x88), heads[0][0]);
+    try std.testing.expect(std.mem.indexOf(u8, heads[0], "application/grpc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, heads[0], "x-ok") != null);
+    try std.testing.expect(std.mem.indexOf(u8, heads[0], "connection") == null);
+    try std.testing.expect(std.mem.indexOf(u8, heads[0], "grpc-status") == null);
+    try std.testing.expectEqual(@as(u8, '0'), trailerValue(heads[1], "grpc-status").?);
+
+    const Status = struct {
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            resp.body = req.body;
+            resp.setHeader("grpc-status", "12") catch {};
+            resp.setHeader("grpc-message", "nope") catch {};
+        }
+    };
+    const got_status = try h2Serve(wire[0..n], limits, Status.handle, &out);
+    const status_parts = h2Parts(got_status.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(u8, '1'), trailerValue(heads[1], "grpc-status").?);
+    try std.testing.expect(std.mem.indexOf(u8, heads[1], "nope") != null);
+    try std.testing.expectEqual(parts.data_len, status_parts.data_len);
+
+    const Chunked = struct {
+        fn handle(_: *const conn.Request, resp: *conn.Response) void {
+            resp.setChunkedChunks(&.{"ab"}) catch {};
+        }
+    };
+    const got_chunk = try h2Serve(wire[0..n], limits, Chunked.handle, &out);
+    const chunk_parts = h2Parts(got_chunk.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(usize, 7), chunk_parts.data_len);
+    try std.testing.expectEqualStrings("ab", data[5..7]);
+
+    var empty: [8]u8 = undefined;
+    const en = frameGrpc(&empty, 0, 0, "");
+    const empty_n = h2Post(&wire, "/Echo/Once", "application/grpc+proto", true, empty[0..en]);
+    const Empty = struct {
+        var len: usize = 99;
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            len = req.body.len;
+            resp.body = req.body;
+        }
+    };
+    const got_empty = try h2Serve(wire[0..empty_n], limits, Empty.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Empty.len);
+    const empty_parts = h2Parts(got_empty.written, 1, &data, &heads);
+    try std.testing.expectEqualStrings(empty[0..en], data[0..empty_parts.data_len]);
+    try std.testing.expectEqual(@as(u8, '0'), trailerValue(heads[1], "grpc-status").?);
+
+    Echo.reset();
+    const n_off = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0..flen]);
+    const off = try h2Serve(wire[0..n_off], .{ .max_body_len = 32 }, Echo.handle, &out);
+    try std.testing.expectEqual(@as(usize, 1), Echo.calls);
+    try std.testing.expectEqual(@as(usize, 9), Echo.len);
+    try std.testing.expect(std.mem.indexOf(u8, off.written, "grpc-status") == null);
+
+    var plain: [256]u8 = undefined;
+    const pn = h2Get(&plain, "GET", "/plaintext", "a", &.{}, 1, true);
+    const get = try h2Serve(plain[0..pn], limits, testHandler, &out);
+    try std.testing.expectEqual(@as(usize, 1), get.handler_calls);
+    try std.testing.expect(std.mem.indexOf(u8, get.written, "Hello, World!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, get.written, "grpc-status") == null);
+}
+
+test "gRPC refusals skip the handler and HTTP/1.1 stays HTTP/1.1" {
+    const Count = struct {
+        var calls: usize = 0;
+        var len: usize = 0;
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            calls += 1;
+            len = req.body.len;
+            resp.body = req.body;
+        }
+    };
+    const limits: conn.Limits = .{ .grpc = true, .max_body_len = 4 };
+    var out: [4096]u8 = undefined;
+    var wire: [1024]u8 = undefined;
+    var framed: [32]u8 = undefined;
+    var data: [32]u8 = undefined;
+    var heads: [4][]const u8 = undefined;
+
+    Count.calls = 0;
+    var n = frameGrpc(&framed, 1, 1, "a");
+    var rn = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0..n]);
+    var got = try h2Serve(wire[0..rn], limits, Count.handle, &out);
+    try std.testing.expect(got.keep_open);
+    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    var parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(u8, '1'), trailerValue(heads[1], "grpc-status").?);
+    try std.testing.expectEqual(@as(usize, 0), parts.data_len);
+
+    n = frameGrpc(&framed, 0, 1, "a");
+    const second = frameGrpc(framed[n..], 0, 1, "b");
+    rn = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0 .. n + second]);
+    got = try h2Serve(wire[0..rn], limits, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(u8, '1'), trailerValue(heads[1], "grpc-status").?);
+
+    n = frameGrpc(&framed, 0, 4, "a");
+    rn = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0..n]);
+    got = try h2Serve(wire[0..rn], limits, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(u8, '1'), trailerValue(heads[1], "grpc-status").?);
+
+    n = frameGrpc(&framed, 0, 5, "abcde");
+    rn = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0..n]);
+    got = try h2Serve(wire[0..rn], limits, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(usize, 2), parts.headers);
+    try std.testing.expectEqual(@as(u8, '8'), trailerValue(heads[1], "grpc-status").?);
+
+    n = frameGrpc(&framed, 0, 4, "abcd");
+    rn = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0..n]);
+    got = try h2Serve(wire[0..rn], limits, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 1), Count.calls);
+    try std.testing.expectEqual(@as(usize, 4), Count.len);
+    parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expectEqualStrings("abcd", data[5..parts.data_len]);
+
+    const wide: conn.Limits = .{ .grpc = true, .max_body_len = 32 };
+    n = frameGrpc(&framed, 0, 4, "abcd");
+    rn = h2Post(&wire, "/Echo/Once", "application/grpc", false, framed[0..n]);
+    got = try h2Serve(wire[0..rn], wide, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 1), Count.calls);
+    try std.testing.expect(std.mem.indexOf(u8, got.written, "grpc-status") == null);
+    parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expect(parts.headers >= 1 and heads[0][0] == 0x8c);
+
+    Count.calls = 1;
+    rn = h2Post(&wire, "/nope", "application/grpc", true, framed[0..n]);
+    got = try h2Serve(wire[0..rn], wide, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 2), Count.calls);
+    try std.testing.expectEqual(@as(usize, 9), Count.len);
+    try std.testing.expect(std.mem.indexOf(u8, got.written, "grpc-status") == null);
+
+    rn = h2Post(&wire, "/Echo/Once", "text/plain", true, "hi");
+    got = try h2Serve(wire[0..rn], wide, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 3), Count.calls);
+    try std.testing.expectEqual(@as(usize, 2), Count.len);
+
+    Count.calls = 0;
+    n = frameGrpc(&framed, 1, 1, "a");
+    rn = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0..n]);
+    _ = try h2Serve(wire[0..rn], wide, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    n = frameGrpc(&framed, 0, 4, "ping");
+    rn = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0..n]);
+    got = try h2Serve(wire[0..rn], wide, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 1), Count.calls);
+    parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expectEqualStrings("ping", data[5..parts.data_len]);
+
+    var http: [256]u8 = undefined;
+    const h1 = drive("GET /plaintext HTTP/1.1\r\nHost: a\r\n\r\n", .{ .grpc = true }, &http);
+    try std.testing.expect(std.mem.startsWith(u8, h1.written, "HTTP/1.1 200 OK"));
+    try std.testing.expect(std.mem.endsWith(u8, h1.written, "Hello, World!"));
+    var post: [160]u8 = undefined;
+    const head = "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Type: application/grpc\r\nContent-Length: 9\r\n\r\n";
+    @memcpy(post[0..head.len], head);
+    const plen = frameGrpc(post[head.len..], 0, 4, "ping");
+    const echoed = drive(post[0 .. head.len + plen], .{ .grpc = true }, &http);
+    try std.testing.expect(std.mem.startsWith(u8, echoed.written, "HTTP/1.1 200 OK"));
+    try std.testing.expect(std.mem.indexOf(u8, echoed.written, "ping") != null);
+    const defaults: conn.Limits = .{};
+    try std.testing.expect(!defaults.grpc);
+    try std.testing.expectEqual(defaults.max_body_len, defaults.requestBodyCap());
+
+    var srv = server.Server.init("127.0.0.1", 0, testHandler, .{ .grpc = true });
+    try srv.listen();
+    defer if (srv.bound_lfd >= 0) {
+        _ = posix.system.close(srv.bound_lfd);
+    };
+    try std.testing.expect(srv.bound_lfd >= 0);
+    try std.testing.expect(srv.udp_fd < 0);
 }
 
 

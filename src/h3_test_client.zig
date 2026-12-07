@@ -3,6 +3,7 @@ const std = @import("std");
 const posix = std.posix;
 const conn = @import("conn.zig");
 const h3 = @import("h3.zig");
+const loadgen = @import("loadgen.zig");
 const h3_fixture = @import("h3_fixture.zig");
 const quic = @import("quic.zig");
 const quic_tls = @import("quic_tls.zig");
@@ -79,6 +80,113 @@ pub fn get(handler: conn.Handler, path: []const u8, authority: []const u8, body_
     const resp_open = try quic.openShortPayload(app_packet[0..pn], 8, app_s, &app_plain);
     const reply = try h3.readReply(app_plain[0..resp_open.payload_len], body_buf);
     return .{ .status = reply.status, .body = body_buf[0..reply.body_len] };
+}
+
+pub const BatchStats = struct {
+    matched: usize = 0,
+    dropped: u64 = 0,
+    duplicated: u64 = 0,
+    reordered: u64 = 0,
+    cwnd: u64 = 0,
+};
+
+/// `nbatches` rounds of three GETs on one connection. `.lossy` drops, reorders, and duplicates that round.
+pub fn runBatches(handler: conn.Handler, nbatches: usize, mode: PipeMode) !BatchStats {
+    const qconn = quic.create(std.heap.page_allocator) catch return error.NoSpace;
+    defer quic.destroy(std.heap.page_allocator, qconn);
+    qconn.used = true;
+    var stats = BatchStats{};
+    var recovery = quic.Recovery{};
+    if (mode == .reliable) {
+        var first: u64 = 0;
+        for (0..nbatches) |batch| {
+            try oneBatch(qconn, handler, first, batch == 0, &stats);
+            h3.releaseAnswered(qconn);
+            first += 12;
+        }
+    } else {
+        try lossyBatch(qconn, handler, &recovery, &stats);
+    }
+    stats.cwnd = recovery.cwnd;
+    return stats;
+}
+
+fn oneBatch(qconn: *quic.QuicConn, handler: conn.Handler, first: u64, controls: bool, stats: *BatchStats) !void {
+    const paths = [_][]const u8{ "/a", "/b", "/c" };
+    var req: [1024]u8 = undefined;
+    const rn = try h3.writeGets(&req, &paths, "localhost", first, controls);
+    var resp: [2048]u8 = undefined;
+    const sn = try h3.serve(qconn, .{}, req[0..rn], handler, &resp);
+    var body: [32]u8 = undefined;
+    for (paths, 0..) |path, i| {
+        const reply = try h3.readReplyOn(resp[0..sn], first + @as(u64, @intCast(i)) * 4, &body);
+        if (reply.status != 200 or !std.mem.eql(u8, body[0..reply.body_len], path)) return error.BadBody;
+        stats.matched += 1;
+    }
+}
+
+fn lossyBatch(qconn: *quic.QuicConn, handler: conn.Handler, recovery: *quic.Recovery, stats: *BatchStats) !void {
+    const paths = [_][]const u8{ "/a", "/b", "/c" };
+    var req: [1024]u8 = undefined;
+    const rn = try h3.writeGets(&req, &paths, "localhost", 0, true);
+    var pipe = quic.LossyPipe{};
+    var cached: [2048]u8 = undefined;
+    var cached_len: usize = 0;
+    var have = [3]bool{ false, false, false };
+    const ops = [_]quic.PipeOp{ .drop, .hold, .deliver };
+    for (ops, 0..) |op, step| {
+        quic.onPacketSent(recovery, rn, @intCast(step));
+        var primary: [2048]u8 = undefined;
+        var secondary: [2048]u8 = undefined;
+        const d = pipe.push(op, req[0..rn], &primary, &secondary);
+        if (op == .drop) quic.onLoss(recovery, rn);
+        if (d.first == 0 and d.second == 0) continue;
+        quic.onAck(recovery, @intCast(d.first), @intCast(step), @intCast(step + 1));
+        const response = try answerFrames(qconn, handler, primary[0..d.first], &cached, &cached_len);
+        if (d.second != 0) _ = try answerFrames(qconn, handler, secondary[0..d.second], &cached, &cached_len);
+        const back = pipe.push(if (step == 2) .duplicate else .deliver, response, &primary, &secondary);
+        if (back.first != 0) try takeBodies(primary[0..back.first], &have);
+        if (back.second != 0) try takeBodies(secondary[0..back.second], &have);
+    }
+    if (pipe.held_len != 0) {
+        var late: [2048]u8 = undefined;
+        const n = pipe.release(&late);
+        if (n != 0) {
+            const response = try answerFrames(qconn, handler, late[0..n], &cached, &cached_len);
+            try takeBodies(response, &have);
+        }
+    }
+    for (paths, 0..) |path, i| {
+        if (!have[i]) return error.BadBody;
+        _ = path;
+    }
+    stats.matched += 3;
+    stats.dropped = pipe.dropped;
+    stats.duplicated = pipe.duplicated;
+    stats.reordered = pipe.reordered;
+}
+
+fn answerFrames(qconn: *quic.QuicConn, handler: conn.Handler, request: []const u8, cached: []u8, cached_len: *usize) ![]const u8 {
+    var resp: [2048]u8 = undefined;
+    const sn = try h3.serve(qconn, .{}, request, handler, &resp);
+    if (sn == 0) {
+        if (cached_len.* == 0) return error.BadBody;
+        return cached[0..cached_len.*];
+    }
+    if (sn > cached.len) return error.NoSpace;
+    @memcpy(cached[0..sn], resp[0..sn]);
+    cached_len.* = sn;
+    return cached[0..cached_len.*];
+}
+
+fn takeBodies(payload: []const u8, have: *[3]bool) !void {
+    var body: [32]u8 = undefined;
+    const paths = [_][]const u8{ "/a", "/b", "/c" };
+    for (paths, 0..) |path, i| {
+        const reply = h3.readReplyOn(payload, @as(u64, @intCast(i)) * 4, &body) catch continue;
+        if (reply.body_len != path.len or !std.mem.eql(u8, body[0..reply.body_len], path)) return error.BadBody;
+        have[i] = true;
+    }
 }
 
 /// One GET against an HTTP/3 server already listening on `127.0.0.1:port`.
@@ -281,6 +389,209 @@ fn percentile(sorted: []const u64, pct: usize) u64 {
     if (sorted.len == 0) return 0;
     const idx = @min(sorted.len - 1, sorted.len * pct / 100);
     return sorted[idx];
+}
+
+const Session = struct {
+    fd: posix.fd_t,
+    port: u16,
+    client: quic_tls.Handshake,
+    server_cid: [8]u8,
+    pn: u64 = 0,
+    next_id: u64 = 0,
+};
+
+/// One handshake, then one stream and eight streams on that connection.
+/// Counts a response only when the status is 200 and the body is `Hello, World!`.
+pub fn probeReuse(port: u16) !struct { one: usize, eight: usize } {
+    var session = try openSession(port);
+    defer closeSession(&session);
+    var body: [64]u8 = undefined;
+    return .{
+        .one = try exchange(&session, 1, &body),
+        .eight = try exchange(&session, 8, &body),
+    };
+}
+
+/// Reused-connection HTTP/3 load. Depth 1 is one stream at a time. Depth 8 is eight
+/// streams in one datagram. A sample counts only when `:status` is 200 and the body
+/// is `Hello, World!`. This is the measurement client, not a public client.
+pub fn run(
+    allocator: std.mem.Allocator,
+    port: u16,
+    connections: usize,
+    warmup_s: u32,
+    duration_s: u32,
+    depth: usize,
+) !loadgen.RunMetric {
+    const nconn = @max(connections, 1);
+    const results = try allocator.alloc(H3Result, nconn);
+    defer allocator.free(results);
+    for (results) |*r| r.* = .{};
+
+    const start = monoNs();
+    const warmup_ns = start + @as(i128, warmup_s) * std.time.ns_per_s;
+    const end_ns = warmup_ns + @as(i128, duration_s) * std.time.ns_per_s;
+    const threads = try allocator.alloc(std.Thread, nconn);
+    defer allocator.free(threads);
+
+    var spawned: usize = 0;
+    errdefer for (threads[0..spawned]) |th| th.join();
+    for (results) |*slot| {
+        threads[spawned] = try std.Thread.spawn(.{}, h3Connection, .{
+            port, depth, warmup_ns, end_ns, slot,
+        });
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |th| th.join();
+
+    var completed: u64 = 0;
+    var failed: u64 = 0;
+    var merged = loadgen.LatencyHistogram{};
+    for (results) |*r| {
+        completed += r.completed;
+        failed += r.failed;
+        merged.mergeFrom(&r.hist);
+    }
+    const seconds: f64 = @floatFromInt(duration_s);
+    return .{
+        .rps = if (seconds == 0) 0 else @as(f64, @floatFromInt(completed)) / seconds,
+        .p50_ms = merged.percentileMs(50),
+        .p99_ms = merged.percentileMs(99),
+        .errors = failed,
+    };
+}
+
+const H3Result = struct {
+    completed: u64 = 0,
+    failed: u64 = 0,
+    hist: loadgen.LatencyHistogram = .{},
+};
+
+fn h3Connection(port: u16, depth: usize, warmup_ns: i128, end_ns: i128, result: *H3Result) void {
+    var session = openSession(port) catch {
+        result.failed += 1;
+        return;
+    };
+    defer closeSession(&session);
+    const nstream = @min(@max(depth, 1), 8);
+    var body: [64]u8 = undefined;
+    while (monoNs() < end_ns) {
+        const t0 = monoNs();
+        const good = exchange(&session, nstream, &body) catch {
+            result.failed += nstream;
+            return;
+        };
+        const t1 = monoNs();
+        if (t0 < warmup_ns or t1 > end_ns) continue;
+        result.completed += good;
+        if (good < nstream) result.failed += nstream - good;
+        if (good == nstream) {
+            const elapsed: u64 = @intCast(@max(@as(i128, 0), t1 - t0));
+            result.hist.recordNs(elapsed);
+        }
+    }
+}
+
+fn openSession(port: u16) !Session {
+    const fd = try udpSocket();
+    errdefer _ = posix.system.close(fd);
+
+    var seed: [32]u8 = undefined;
+    var random_bytes: [32]u8 = undefined;
+    var local: [8]u8 = undefined;
+    var original: [8]u8 = undefined;
+    quic.randomBytes(&seed);
+    quic.randomBytes(&random_bytes);
+    quic.randomBytes(&local);
+    quic.randomBytes(&original);
+    var client = try quic_tls.Handshake.initClient(seed, random_bytes, local, original);
+    try client.writeClientHello();
+
+    var frame: [1200]u8 = undefined;
+    var packet: [1500]u8 = undefined;
+    const client_crypto = try quic.writeCrypto(&frame, client.initial_send[0..client.initial_send_len]);
+    const initial_keys = quic_tls.initialLevel(&original);
+    const initial_n = try quic.writeLongPacket(&packet, .initial, &original, &local, frame[0..client_crypto], initial_keys.client, 0, 1200);
+    try sendUdp(fd, port, packet[0..initial_n]);
+
+    var recv_buf: [4096]u8 = undefined;
+    var plain: [4096]u8 = undefined;
+    var server_cid = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var have_server = false;
+    var initial_re: CryptoReasm = .{};
+    var hs_re: CryptoReasm = .{};
+
+    var attempt: usize = 0;
+    while (attempt < 16) : (attempt += 1) {
+        const got = recvUdp(fd, &recv_buf) catch |err| {
+            if (err == error.Timeout) {
+                try sendUdp(fd, port, packet[0..initial_n]);
+                continue;
+            }
+            return err;
+        };
+        if ((got[0] & 0x80) == 0) continue;
+        try ingestServer(&client, &server_cid, &have_server, &initial_re, &hs_re, got, &plain);
+        if (!(client.done and have_server and client.app_keys_ready)) continue;
+        const fin_crypto = try quic.writeCrypto(&frame, client.handshake_send[0..client.handshake_send_len]);
+        const hs_keys = quic_tls.quicKeys(client.client_hs_secret, client.suite);
+        const fin_n = try quic.writeLongPacket(&packet, .handshake, &server_cid, &local, frame[0..fin_crypto], hs_keys, 0, 0);
+        try sendUdp(fd, port, packet[0..fin_n]);
+        return .{
+            .fd = fd,
+            .port = port,
+            .client = client,
+            .server_cid = server_cid,
+        };
+    }
+    return error.Timeout;
+}
+
+fn closeSession(session: *Session) void {
+    if (session.fd >= 0) _ = posix.system.close(session.fd);
+    session.fd = -1;
+}
+
+fn exchange(session: *Session, depth: usize, body: []u8) !usize {
+    const nstream = @min(@max(depth, 1), 8);
+    if (session.pn > 65535) return error.Packet;
+    var paths: [8][]const u8 = .{
+        "/plaintext", "/plaintext", "/plaintext", "/plaintext",
+        "/plaintext", "/plaintext", "/plaintext", "/plaintext",
+    };
+    var req: [2048]u8 = undefined;
+    const req_n = try h3.writeGets(req[0..], paths[0..nstream], "localhost", session.next_id, session.next_id == 0);
+    var packet: [4096]u8 = undefined;
+    const app_c = quic_tls.quicKeys(session.client.client_app_secret, session.client.suite);
+    const app_n = try quic.writeShortPacket(&packet, &session.server_cid, req[0..req_n], app_c, session.pn);
+    session.pn += 1;
+    try sendUdp(session.fd, session.port, packet[0..app_n]);
+
+    var seen = [_]bool{ false, false, false, false, false, false, false, false };
+    var good: usize = 0;
+    var spins: usize = 0;
+    while (good < nstream and spins < 8) : (spins += 1) {
+        var recv_buf: [4096]u8 = undefined;
+        var plain: [8192]u8 = undefined;
+        const got = recvUdp(session.fd, &recv_buf) catch |err| {
+            if (err == error.Timeout) return error.Timeout;
+            return err;
+        };
+        if ((got[0] & 0x80) != 0) continue;
+        const app_s = quic_tls.quicKeys(session.client.server_app_secret, session.client.suite);
+        const opened = quic.openShortPayload(got, 8, app_s, &plain) catch return error.Packet;
+        var j: usize = 0;
+        while (j < nstream) : (j += 1) {
+            if (seen[j]) continue;
+            const id = session.next_id + @as(u64, j) * 4;
+            const reply = h3.readReplyOn(plain[0..opened.payload_len], id, body) catch continue;
+            seen[j] = true;
+            if (reply.status == 200 and std.mem.eql(u8, body[0..reply.body_len], conn.plaintext_body)) good += 1;
+        }
+    }
+    session.next_id += @as(u64, nstream) * 4;
+    if (good < nstream) return error.Timeout;
+    return good;
 }
 
 fn ingestServer(

@@ -23,7 +23,7 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
     var slab = server.ConnSlab.init(gpa, server.max_conns) catch return;
     defer slab.deinit();
 
-    const body_buf = gpa.alloc(u8, srv.limits.max_body_len) catch return;
+    const body_buf = gpa.alloc(u8, srv.limits.requestBodyCap()) catch return;
     defer gpa.free(body_buf);
     const phases = gpa.alloc(u8, server.max_dynamic_conns) catch return;
     defer gpa.free(phases);

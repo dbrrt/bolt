@@ -127,12 +127,12 @@ description: "Task list for HTTP/3 over QUIC server implementation"
 
 ### Tests for User Story 3
 
-- [ ] T023 [US3] Add failing tests in `src/conformance.zig` for spec scenarios 1–4: three streams with distinct targets match across 100 batches; `RESET_STREAM` or `STOP_SENDING` before the handler skips that stream and the others finish; a stream past `max_concurrent_streams` is refused and accepted streams finish; the in-process lossy pipe (drop, reorder, duplicate) delivers each accepted body once, in order. Confirm they fail before T024.
+- [X] T023 [US3] Add failing tests in `src/conformance.zig` for spec scenarios 1–4: three streams with distinct targets match across 100 batches; `RESET_STREAM` or `STOP_SENDING` before the handler skips that stream and the others finish; a stream past `max_concurrent_streams` is refused and accepted streams finish; the in-process lossy pipe (drop, reorder, duplicate) delivers each accepted body once, in order. Confirm they fail before T024.
 
 ### Implementation for User Story 3
 
-- [ ] T024 [US3] Schedule request streams in `src/h3.zig` on `data-model.md` `QuicConn.Streams`. Grant `data-model.md` `Request stream.Body window` only for the stream selected to run; hold the others. Assemble `data-model.md` `Request stream.Body` in the worker body buffer up to `max_body_len`. `data-model.md` `Request stream.Cancel` before the handler skips the handler and drops that stream's arena bytes. A stream beyond `Limits.max_concurrent_streams` is refused and does not fail streams already under the maximum. One handler call at a time per connection.
-- [ ] T025 [US3] Implement NewReno recovery in `src/quic.zig` on `data-model.md` `QuicConn.Recovery` (bytes in flight, congestion window, RTT, loss time, PTO) using the RFC 9002 initial window and probe timeout. The lossy pipe in `src/quic.zig` may drop, reorder, and duplicate datagrams. Do not add CUBIC, `recvmmsg`, or GRO.
+- [X] T024 [US3] Schedule request streams in `src/h3.zig` on `data-model.md` `QuicConn.Streams`. Grant `data-model.md` `Request stream.Body window` only for the stream selected to run; hold the others. Assemble `data-model.md` `Request stream.Body` in the worker body buffer up to `max_body_len`. `data-model.md` `Request stream.Cancel` before the handler skips the handler and drops that stream's arena bytes. A stream beyond `Limits.max_concurrent_streams` is refused and does not fail streams already under the maximum. One handler call at a time per connection.
+- [X] T025 [US3] Implement NewReno recovery in `src/quic.zig` on `data-model.md` `QuicConn.Recovery` (bytes in flight, congestion window, RTT, loss time, PTO) using the RFC 9002 initial window and probe timeout. The lossy pipe in `src/quic.zig` may drop, reorder, and duplicate datagrams. Do not add CUBIC, `recvmmsg`, or GRO.
 
 **Checkpoint**: Three multiplexed retrievals match across 100 batches. The lossy pipe delivers each accepted body once.
 
@@ -146,11 +146,11 @@ description: "Task list for HTTP/3 over QUIC server implementation"
 
 ### Tests for User Story 5
 
-- [ ] T026 [US5] Add a failing test in `src/conformance.zig` for a pure report function that prints `h3-plaintext-keepalive` and `h3-plaintext-multiplex`, requests per second, the 50th and 99th percentile latency, machine class, and the command line `zig build rank -- --protocol h3`. The text must not contain `fastest` or `lead`. Confirm the test fails before T027.
+- [X] T026 [US5] Add a failing test in `src/conformance.zig` for a pure report function that prints `h3-plaintext-keepalive` and `h3-plaintext-multiplex`, requests per second, the 50th and 99th percentile latency, machine class, and the command line `zig build rank -- --protocol h3`. The text must not contain `fastest` or `lead`. Confirm the test fails before T027.
 
 ### Implementation for User Story 5
 
-- [ ] T027 [US5] Add `--protocol h3` to `src/rank.zig` per `contracts/measurement.md`. Default `zig build rank` stays the four HTTP/1.1 workloads, does not bind UDP, and does not add an HTTP/3 row. The HTTP/3 path uses `src/fixtures/http3_cert.pem` and `src/fixtures/http3_key.pem`, prints the report from T026, and is not a speed claim. Load is 64 connections, 1 second warmup, and 3 seconds measured unless overridden. A sample counts only when `:status` is 200 and the body is `Hello, World!`. The measurement client is `src/h3_test_client.zig`, not a documented public client.
+- [X] T027 [US5] Add `--protocol h3` to `src/rank.zig` per `contracts/measurement.md`. Default `zig build rank` stays the four HTTP/1.1 workloads, does not bind UDP, and does not add an HTTP/3 row. The HTTP/3 path uses `src/fixtures/http3_cert.pem` and `src/fixtures/http3_key.pem`, prints the report from T026, and is not a speed claim. Load is 64 connections, 1 second warmup, and 3 seconds measured unless overridden. A sample counts only when `:status` is 200 and the body is `Hello, World!`. The measurement client is `src/h3_test_client.zig`, not a documented public client.
 
 **Checkpoint**: The report test passes. Default ranking source still has no HTTP/3 branch.
 
@@ -160,8 +160,8 @@ description: "Task list for HTTP/3 over QUIC server implementation"
 
 **Purpose**: Docs and the quickstart gate after the stories are green
 
-- [ ] T028 [P] Update the protocol sentence in `README.md` so HTTP/3 is described as served only when the operator turns it on, the default listener stays TCP, and `zig build rank -- --protocol h3` is named as a measurement with no lead claim. Keep the links to `specs/005-tcp-tls/spec.md`, `specs/006-client-api/spec.md`, and `specs/007-quic-extensions/spec.md`.
-- [ ] T029 Run `zig build test` and tick quickstart step 1 in `specs/004-http3-quic/quickstart.md` only for what that run actually covered. Leave the Linux `zig build rank` non-regression (step 3) as an operator step on the ranking platform. Step 2 is the optional `curl --http3` check. Step 4 is the measurement from T027 and must not be described as a speed claim.
+- [X] T028 [P] Update the protocol sentence in `README.md` so HTTP/3 is described as served only when the operator turns it on, the default listener stays TCP, and `zig build rank -- --protocol h3` is named as a measurement with no lead claim. Keep the links to `specs/005-tcp-tls/spec.md`, `specs/006-client-api/spec.md`, and `specs/007-quic-extensions/spec.md`.
+- [X] T029 Run `zig build test` and tick quickstart step 1 in `specs/004-http3-quic/quickstart.md` only for what that run actually covered. Leave the Linux `zig build rank` non-regression (step 3) as an operator step on the ranking platform. Step 2 is the optional `curl --http3` check. Step 4 is the measurement from T027 and must not be described as a speed claim.
 
 ---
 

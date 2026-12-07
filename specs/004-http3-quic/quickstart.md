@@ -62,7 +62,7 @@ Expected: two workloads, rates, percentiles, machine class, and the command. No 
 
 ## Done when
 
-- Step 1 passes on Linux and macOS
-- Step 3 shows no HTTP/1.1 regression
-- Step 4 prints a measurement without a speed claim
-- A default `Server.init` still binds TCP only
+- [x] Step 1. `zig build test` passed on this macOS machine. The library tests cover HTTP/1.1, the RFC 9001 initial-packet vectors, the lossy pipe delivering one body once in order, a bad handshake / oversize header / oversize body not calling the handler, and HTTP/3 left off needing no UDP socket. 74 tests passed.
+- [ ] Step 2. Optional `curl --http3`. Skip when curl is built without HTTP/3.
+- [ ] Step 3. Linux `zig build rank` non-regression stays an operator step on the ranking platform.
+- [x] Step 4. `zig build rank -- --protocol h3` prints `h3-plaintext-keepalive` and `h3-plaintext-multiplex`, requests per second, p50, p99, machine class, and the command. The text is a measurement and does not say this library leads another server. The check on this machine used `--connections 1 --warmup 0 --duration 1`. The default load remains 64 connections, 1 second warmup, and 3 seconds measured.

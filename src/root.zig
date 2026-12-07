@@ -45,6 +45,18 @@ pub fn runH3HandshakeLoad(
     return h3_test_client.runLoad(allocator, port, connections, warmup_s, duration_s);
 }
 
+/// Reused-connection HTTP/3 measurement. Not a documented public client.
+pub fn runH3Load(
+    allocator: std.mem.Allocator,
+    port: u16,
+    connections: usize,
+    warmup_s: u32,
+    duration_s: u32,
+    depth: usize,
+) !loadgen.RunMetric {
+    return h3_test_client.run(allocator, port, connections, warmup_s, duration_s, depth);
+}
+
 pub const plaintext_body = conn.plaintext_body;
 pub const documentBody = conn.documentBody;
 pub const benchmarkHandler = conn.benchmarkHandler;
@@ -71,6 +83,7 @@ test {
     _ = quic_tls;
     _ = qpack;
     _ = h3;
+    _ = @import("grpc.zig");
     _ = @import("h3_test_client.zig");
     _ = @import("h3_fixture.zig");
 }

@@ -29,7 +29,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
     var pfds = gpa.alloc(posix.pollfd, cap + 3) catch return;
     defer gpa.free(pfds);
 
-    const body_buf = gpa.alloc(u8, srv.limits.max_body_len) catch return;
+    const body_buf = gpa.alloc(u8, srv.limits.requestBodyCap()) catch return;
     defer gpa.free(body_buf);
     const phases = gpa.alloc(u8, server.max_dynamic_conns) catch return;
     defer gpa.free(phases);

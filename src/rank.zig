@@ -50,6 +50,7 @@ pub fn main(init: std.process.Init) !void {
     var duration_s: u32 = 30;
     var header_only = false;
     var protocol_h2 = false;
+    var protocol_h3 = false;
     var set_connections = false;
     var set_warmup = false;
     var set_duration = false;
@@ -74,8 +75,11 @@ pub fn main(init: std.process.Init) !void {
             set_duration = true;
         } else if (std.mem.eql(u8, arg, "--protocol") and i + 1 < args.len) {
             i += 1;
-            if (!std.mem.eql(u8, args[i], "h2")) return error.BadProtocol;
-            protocol_h2 = true;
+            if (std.mem.eql(u8, args[i], "h2")) {
+                protocol_h2 = true;
+            } else if (std.mem.eql(u8, args[i], "h3")) {
+                protocol_h3 = true;
+            } else return error.BadProtocol;
         } else if (std.mem.eql(u8, arg, "--header-only")) {
             header_only = true;
         }
@@ -90,6 +94,12 @@ pub fn main(init: std.process.Init) !void {
         if (!set_warmup) warmup_s = 1;
         if (!set_duration) duration_s = 3;
         return runH2Measurement(arena, gpa, io, connections, warmup_s, duration_s, out);
+    }
+    if (protocol_h3) {
+        if (!set_connections) connections = 64;
+        if (!set_warmup) warmup_s = 1;
+        if (!set_duration) duration_s = 3;
+        return runH3Measurement(arena, gpa, io, connections, warmup_s, duration_s, out);
     }
 
     if (builtin.os.tag != .linux) {
@@ -785,6 +795,91 @@ fn runH2Measurement(
     }
     var text: [1024]u8 = undefined;
     const rendered = bolt.h2.formatH2Measurement(&text, machine, command, &rows);
+    try out.writeAll(rendered);
+    try out.flush();
+}
+
+const http3_cert_pem = @embedFile("fixtures/http3_cert.pem");
+const http3_key_pem = @embedFile("fixtures/http3_key.pem");
+
+fn runH3Server(srv: *bolt.Server) void {
+    srv.run() catch {};
+}
+
+/// HTTP/3 measurement. Not a public client API and not a speed claim.
+fn runH3Measurement(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: Io,
+    connections: usize,
+    warmup_s: u32,
+    duration_s: u32,
+    out: *Io.Writer,
+) !void {
+    const cores = std.Thread.getCpuCount() catch 1;
+    const port: u16 = 18087;
+    var srv = bolt.Server.init("127.0.0.1", port, &bolt.benchmarkHandler, .{
+        .workers = cores,
+        .http3 = true,
+        .http3_cert_pem = http3_cert_pem,
+        .http3_key_pem = http3_key_pem,
+    });
+    try srv.listen();
+    const th = try std.Thread.spawn(.{}, runH3Server, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    const ip4 = try Io.net.Ip4Address.parse("127.0.0.1", port);
+    const addr: posix.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, ip4.port),
+        .addr = @bitCast(ip4.bytes),
+    };
+    var ready = false;
+    for (0..60) |_| {
+        const s_rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (posix.errno(s_rc) == .SUCCESS) {
+            const sfd: posix.fd_t = @intCast(s_rc);
+            if (posix.errno(posix.system.connect(sfd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in))) == .SUCCESS) {
+                _ = posix.system.close(sfd);
+                ready = true;
+                break;
+            }
+            _ = posix.system.close(sfd);
+        }
+        Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
+    }
+    if (!ready) return error.NotListening;
+
+    const uts = posix.uname();
+    const machine_name = std.mem.sliceTo(&uts.machine, 0);
+    const cpu_model = detectCpuModel(arena, io, machine_name);
+    var machine_buf: [256]u8 = undefined;
+    const machine = std.fmt.bufPrint(&machine_buf, "{s}, {d} cores, {s}", .{
+        cpu_model, cores, @tagName(builtin.os.tag),
+    }) catch cpu_model;
+    var command_buf: [160]u8 = undefined;
+    const command = std.fmt.bufPrint(&command_buf, "zig build rank -- --protocol h3 --connections {d} --warmup {d} --duration {d}", .{
+        connections, warmup_s, duration_s,
+    }) catch "zig build rank -- --protocol h3";
+
+    const workloads = [_]struct { name: []const u8, depth: usize }{
+        .{ .name = "h3-plaintext-keepalive", .depth = 1 },
+        .{ .name = "h3-plaintext-multiplex", .depth = 8 },
+    };
+    var rows: [2]bolt.h3.H3Row = undefined;
+    for (workloads, 0..) |w, idx| {
+        const metric = try bolt.runH3Load(gpa, port, connections, warmup_s, duration_s, w.depth);
+        rows[idx] = .{
+            .workload = w.name,
+            .rps = metric.rps,
+            .p50_ms = metric.p50_ms,
+            .p99_ms = metric.p99_ms,
+        };
+    }
+    var text: [1024]u8 = undefined;
+    const rendered = bolt.h3.formatH3Measurement(&text, machine, command, &rows);
     try out.writeAll(rendered);
     try out.flush();
 }

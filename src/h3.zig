@@ -2,6 +2,7 @@ const std = @import("std");
 const conn = @import("conn.zig");
 const qpack = @import("qpack.zig");
 const quic = @import("quic.zig");
+const grpc = @import("grpc.zig");
 
 pub const Error = error{
     Packet,
@@ -54,6 +55,41 @@ pub fn writeGet(dst: []u8, path: []const u8, authority: []const u8) Error!usize 
     return writeClientRequest(dst, "GET", path, authority, &.{});
 }
 
+/// Several GETs. Stream ids are `first_id`, `first_id + 4`, … `controls` writes the three unidirectional streams.
+pub fn writeGets(dst: []u8, paths: []const []const u8, authority: []const u8, first_id: u64, controls: bool) Error!usize {
+    var n: usize = 0;
+    if (controls) {
+        n += try writeStream(dst[n..], 2, &[_]u8{ 0x00, 0x04, 0x00 }, false);
+        n += try writeStream(dst[n..], 6, &[_]u8{0x02}, false);
+        n += try writeStream(dst[n..], 10, &[_]u8{0x03}, false);
+    }
+    for (paths, 0..) |path, i| {
+        var section: [256]u8 = undefined;
+        const fields = [_]qpack.Header{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":path", .value = path },
+            .{ .name = ":authority", .value = authority },
+        };
+        const slen = qpack.encodeSection(&fields, &section) catch return error.Compression;
+        var framed: [320]u8 = undefined;
+        const flen = try writeH3(framed[0..], 0x01, section[0..slen]);
+        n += try writeStream(dst[n..], first_id + @as(u64, @intCast(i)) * 4, framed[0..flen], true);
+    }
+    return n;
+}
+
+/// `RESET_STREAM` for `id` appended to a request payload.
+pub fn writeCancel(dst: []u8, id: u64, stop_sending: bool) Error!usize {
+    if (dst.len < 1) return error.NoSpace;
+    dst[0] = if (stop_sending) 0x05 else 0x04;
+    var n: usize = 1;
+    n += try putVar(dst[n..], id);
+    n += try putVar(dst[n..], 0);
+    if (!stop_sending) n += try putVar(dst[n..], 0);
+    return n;
+}
+
 fn writeClientRequest(dst: []u8, method: []const u8, path: []const u8, authority: []const u8, body: []const u8) Error!usize {
     var n: usize = 0;
     n += try writeStream(dst[n..], 2, &[_]u8{ 0x00, 0x04, 0x00 }, false);
@@ -65,6 +101,27 @@ fn writeClientRequest(dst: []u8, method: []const u8, path: []const u8, authority
         .{ .name = ":scheme", .value = "https" },
         .{ .name = ":path", .value = path },
         .{ .name = ":authority", .value = authority },
+    };
+    const slen = qpack.encodeSection(&fields, &section) catch return error.Compression;
+    var framed: [1200]u8 = undefined;
+    var flen = try writeH3(framed[0..], 0x01, section[0..slen]);
+    if (body.len != 0) flen += try writeH3(framed[flen..], 0x00, body);
+    n += try writeStream(dst[n..], 0, framed[0..flen], true);
+    return n;
+}
+
+fn writeUnary(dst: []u8, path: []const u8, content_type: []const u8, body: []const u8) Error!usize {
+    var n: usize = 0;
+    n += try writeStream(dst[n..], 2, &[_]u8{ 0x00, 0x04, 0x00 }, false);
+    n += try writeStream(dst[n..], 6, &[_]u8{0x02}, false);
+    n += try writeStream(dst[n..], 10, &[_]u8{0x03}, false);
+    var section: [512]u8 = undefined;
+    const fields = [_]qpack.Header{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = path },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = "content-type", .value = content_type },
     };
     const slen = qpack.encodeSection(&fields, &section) catch return error.Compression;
     var framed: [1200]u8 = undefined;
@@ -90,110 +147,222 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
         return writeAppClose(dst, 0x103);
     }
 
-    const req_id: u64 = 0;
-    if (answered(qconn, req_id)) return 0;
-    var stream_buf: [8192]u8 = undefined;
-    const req_bytes = collectStream(payload, req_id, &stream_buf) catch |e| switch (e) {
-        error.State => return 0,
-        else => return e,
-    };
-    const arena_at = qconn.header_arena_used;
-    var headers: [64]conn.Header = undefined;
-    var body_buf: [8192]u8 = undefined;
-    const view = readRequest(limits, stream_buf[0..req_bytes], &headers, qconn.header_arena[arena_at..], &body_buf) catch |e| switch (e) {
-        error.Compression => {
-            qconn.closed = true;
-            qconn.request_done = true;
-            return writeAppClose(dst, 0x200);
-        },
-        error.Protocol => {
-            qconn.request_done = true;
-            return writeStreamReset(dst, req_id, 0x10e);
-        },
-        else => return e,
-    };
-    qconn.header_arena_used = arena_at + view.arena_used;
-
-    _ = try ensureStream(qconn, 3, true);
-    _ = try ensureStream(qconn, 7, true);
-    _ = try ensureStream(qconn, 11, true);
-    var http = RequestStream{
-        .id = req_id,
-        .active = true,
-        .state = .waiting_body,
-        .body_window = limits.max_body_len,
-    };
-    const slot = try ensureStream(qconn, req_id, false);
-    slot.active = true;
-    slot.recv_max = http.body_window;
-    http.body_len = view.body.len;
-    slot.recv_off = http.body_len;
-
-    var scratch: [2048]u8 = undefined;
-    var resp = conn.Response{ .scratch = &scratch };
-    http.state = .in_handler;
-    if (view.method) |method| {
-        const request = conn.Request{
-            .method = method,
-            .target = view.target,
-            .version = .http_3,
-            .headers = headers[0..view.header_count],
-            .body = view.body,
-            .keep_alive = !qconn.closed,
-        };
-        handler(&request, &resp);
-    } else {
-        resp.status = 405;
-        resp.setHeader("allow", "GET, HEAD, POST") catch {};
+    var ids: [8]u64 = undefined;
+    const nids = try listBidi(payload, &ids);
+    if (nids == 0) return 0;
+    var pending = false;
+    for (ids[0..nids]) |id| {
+        if (!answered(qconn, id)) pending = true;
     }
-    if (resp.overflowed_headers) {
-        qconn.closed = true;
-        qconn.request_done = true;
-        return writeAppClose(dst, 0x102);
-    }
+    if (!pending) return 0;
 
-    http.state = .responding;
-    var send_body: []const u8 = resp.body;
-    var decoded: [8192]u8 = undefined;
-    if (resp.chunked) send_body = try unchunk(resp.body, &decoded);
-    const content_len = send_body.len;
-    if (view.method == .HEAD) send_body = &.{};
-
-    var section_fields: [40]qpack.Header = undefined;
-    var status_buf: [8]u8 = undefined;
-    const status_txt = std.fmt.bufPrint(&status_buf, "{d}", .{resp.status}) catch return error.NoSpace;
-    var count: usize = 0;
-    section_fields[count] = .{ .name = ":status", .value = status_txt };
-    count += 1;
-    var cl_buf: [16]u8 = undefined;
-    const cl_txt = std.fmt.bufPrint(&cl_buf, "{d}", .{content_len}) catch return error.NoSpace;
-    section_fields[count] = .{ .name = "content-length", .value = cl_txt };
-    count += 1;
-    for (resp.headers_buf[0..resp.headers_len]) |h| {
-        if (skippedResponseHeader(h.name)) continue;
-        if (count >= section_fields.len) return error.NoSpace;
-        section_fields[count] = .{ .name = h.name, .value = h.value };
-        count += 1;
+    const cap: u32 = @min(limits.max_concurrent_streams, 128);
+    var open_bidi: u32 = 0;
+    for (qconn.streams[0..qconn.stream_count]) |s| {
+        if (!s.unidirectional and s.active and s.send_off == 0) open_bidi += 1;
     }
-    var section: [2048]u8 = undefined;
-    const slen = qpack.encodeSection(section_fields[0..count], &section) catch return error.Compression;
-    var framed: [4096]u8 = undefined;
-    var flen = try writeH3(framed[0..], 0x01, section[0..slen]);
-    if (send_body.len != 0) flen += try writeH3(framed[flen..], 0x00, send_body);
 
     var n: usize = 0;
-    n += try writeStream(dst[n..], 3, &[_]u8{ 0x00, 0x04, 0x00 }, true);
-    n += try writeStream(dst[n..], 7, &[_]u8{0x02}, true);
-    n += try writeStream(dst[n..], 11, &[_]u8{0x03}, true);
-    n += try writeStream(dst[n..], req_id, framed[0..flen], true);
+    var wrote_ctrl = false;
+    for (ids[0..nids]) |req_id| {
+        if (answered(qconn, req_id)) continue;
+        if (frameCancels(payload, req_id)) {
+            const slot = try ensureStream(qconn, req_id, false);
+            slot.active = false;
+            slot.recv_max = 0;
+            slot.send_off = 1;
+            continue;
+        }
+        if (open_bidi >= cap) {
+            n += try writeStreamReset(dst[n..], req_id, 0x10b);
+            const slot = try ensureStream(qconn, req_id, false);
+            slot.active = false;
+            slot.recv_max = 0;
+            slot.send_off = 1;
+            continue;
+        }
 
-    http.state = .closed;
-    http.active = false;
-    slot.active = http.active;
-    slot.send_off = flen;
-    if (resp.close) qconn.closed = true;
+        var stream_buf: [8192]u8 = undefined;
+        const req_bytes = collectStream(payload, req_id, &stream_buf) catch |e| switch (e) {
+            error.State => continue,
+            else => return e,
+        };
+        const arena_at = qconn.header_arena_used;
+        var headers: [64]conn.Header = undefined;
+        var body_buf: [8192]u8 = undefined;
+        const view = readRequest(limits, stream_buf[0..req_bytes], &headers, qconn.header_arena[arena_at..], &body_buf) catch |e| switch (e) {
+            error.Compression => {
+                qconn.closed = true;
+                qconn.request_done = true;
+                return writeAppClose(dst, 0x200);
+            },
+            error.Protocol => {
+                n += try writeStreamReset(dst[n..], req_id, 0x10e);
+                const slot = try ensureStream(qconn, req_id, false);
+                slot.send_off = 1;
+                slot.active = false;
+                continue;
+            },
+            else => return e,
+        };
+        qconn.header_arena_used = arena_at + view.arena_used;
+
+        var http = RequestStream{
+            .id = req_id,
+            .active = true,
+            .state = .waiting_body,
+            .body_window = 0,
+        };
+        const slot = try ensureStream(qconn, req_id, false);
+        slot.active = true;
+        slot.recv_max = 0;
+        http.body_window = limits.max_body_len;
+        slot.recv_max = http.body_window;
+        http.body_len = view.body.len;
+        slot.recv_off = http.body_len;
+        open_bidi += 1;
+
+        if (isGrpcCall(limits, view.method, view.target, headers[0..view.header_count])) {
+            var scratch: [2048]u8 = undefined;
+            var resp = conn.Response{ .scratch = &scratch };
+            const decoded_msg = grpc.decode(view.body, limits.max_body_len, view.overflow);
+            var grpc_body: ?[]const u8 = null;
+            var status_text: []const u8 = "13";
+            var message: ?[]const u8 = null;
+            var unchunked: [2048]u8 = undefined;
+            switch (decoded_msg) {
+                .grpc_status => |code| status_text = grpc.statusText(code),
+                .message => |msg| {
+                    http.state = .in_handler;
+                    const request = conn.Request{
+                        .method = .POST,
+                        .target = view.target,
+                        .version = .http_3,
+                        .headers = headers[0..view.header_count],
+                        .body = msg,
+                        .keep_alive = !qconn.closed,
+                    };
+                    handler(&request, &resp);
+                    if (resp.overflowed_headers) {
+                        qconn.closed = true;
+                        qconn.request_done = true;
+                        return writeAppClose(dst, 0x102);
+                    }
+                    var plain = resp.body;
+                    if (resp.chunked) plain = try unchunk(resp.body, &unchunked);
+                    grpc_body = plain;
+                    status_text = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0";
+                    message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
+                },
+            }
+            http.state = .responding;
+            if (!wrote_ctrl) {
+                _ = try ensureStream(qconn, 3, true);
+                _ = try ensureStream(qconn, 7, true);
+                _ = try ensureStream(qconn, 11, true);
+                n += try writeStream(dst[n..], 3, &[_]u8{ 0x00, 0x04, 0x00 }, true);
+                n += try writeStream(dst[n..], 7, &[_]u8{0x02}, true);
+                n += try writeStream(dst[n..], 11, &[_]u8{0x03}, true);
+                wrote_ctrl = true;
+            }
+            n += try writeGrpcAnswer(dst[n..], req_id, &resp, grpc_body, status_text, message);
+            http.state = .closed;
+            http.active = false;
+            slot.active = false;
+            slot.send_off = 1;
+            if (resp.close) qconn.closed = true;
+            continue;
+        }
+
+        var scratch: [2048]u8 = undefined;
+        var resp = conn.Response{ .scratch = &scratch };
+        http.state = .in_handler;
+        if (view.method) |method| {
+            const request = conn.Request{
+                .method = method,
+                .target = view.target,
+                .version = .http_3,
+                .headers = headers[0..view.header_count],
+                .body = view.body,
+                .keep_alive = !qconn.closed,
+            };
+            handler(&request, &resp);
+        } else {
+            resp.status = 405;
+            resp.setHeader("allow", "GET, HEAD, POST") catch {};
+        }
+        if (resp.overflowed_headers) {
+            qconn.closed = true;
+            qconn.request_done = true;
+            return writeAppClose(dst, 0x102);
+        }
+
+        http.state = .responding;
+        var send_body: []const u8 = resp.body;
+        var decoded: [8192]u8 = undefined;
+        if (resp.chunked) send_body = try unchunk(resp.body, &decoded);
+        const content_len = send_body.len;
+        if (view.method == .HEAD) send_body = &.{};
+
+        var section_fields: [40]qpack.Header = undefined;
+        var status_buf: [8]u8 = undefined;
+        const status_txt = std.fmt.bufPrint(&status_buf, "{d}", .{resp.status}) catch return error.NoSpace;
+        var count: usize = 0;
+        section_fields[count] = .{ .name = ":status", .value = status_txt };
+        count += 1;
+        var cl_buf: [16]u8 = undefined;
+        const cl_txt = std.fmt.bufPrint(&cl_buf, "{d}", .{content_len}) catch return error.NoSpace;
+        section_fields[count] = .{ .name = "content-length", .value = cl_txt };
+        count += 1;
+        for (resp.headers_buf[0..resp.headers_len]) |h| {
+            if (skippedResponseHeader(h.name)) continue;
+            if (count >= section_fields.len) return error.NoSpace;
+            section_fields[count] = .{ .name = h.name, .value = h.value };
+            count += 1;
+        }
+        var section: [2048]u8 = undefined;
+        const slen = qpack.encodeSection(section_fields[0..count], &section) catch return error.Compression;
+        var framed: [4096]u8 = undefined;
+        var flen = try writeH3(framed[0..], 0x01, section[0..slen]);
+        if (send_body.len != 0) flen += try writeH3(framed[flen..], 0x00, send_body);
+
+        if (!wrote_ctrl) {
+            _ = try ensureStream(qconn, 3, true);
+            _ = try ensureStream(qconn, 7, true);
+            _ = try ensureStream(qconn, 11, true);
+            n += try writeStream(dst[n..], 3, &[_]u8{ 0x00, 0x04, 0x00 }, true);
+            n += try writeStream(dst[n..], 7, &[_]u8{0x02}, true);
+            n += try writeStream(dst[n..], 11, &[_]u8{0x03}, true);
+            wrote_ctrl = true;
+        }
+        n += try writeStream(dst[n..], req_id, framed[0..flen], true);
+        http.state = .closed;
+        http.active = false;
+        slot.active = false;
+        slot.send_off = flen;
+        if (resp.close) qconn.closed = true;
+    }
     qconn.request_done = true;
     return n;
+}
+
+/// Drop finished request streams so a later batch can reuse the slot table. Header bytes from those streams go with them.
+pub fn releaseAnswered(qconn: *quic.QuicConn) void {
+    var i: usize = 0;
+    while (i < qconn.stream_count) {
+        const s = qconn.streams[i];
+        if (!s.unidirectional and s.send_off != 0) {
+            qconn.streams[i] = qconn.streams[qconn.stream_count - 1];
+            qconn.stream_count -= 1;
+            continue;
+        }
+        i += 1;
+    }
+    var live = false;
+    for (qconn.streams[0..qconn.stream_count]) |s| {
+        if (!s.unidirectional and s.active) live = true;
+    }
+    if (!live) qconn.header_arena_used = 0;
 }
 
 fn handlerBusy(qconn: *const quic.QuicConn) bool {
@@ -222,8 +391,12 @@ fn ensureStream(qconn: *quic.QuicConn, id: u64, uni: bool) Error!*quic.StreamSlo
 }
 
 pub fn readReply(payload: []const u8, body_out: []u8) Error!Reply {
+    return readReplyOn(payload, 0, body_out);
+}
+
+pub fn readReplyOn(payload: []const u8, id: u64, body_out: []u8) Error!Reply {
     var stream: [4096]u8 = undefined;
-    const n = try collectStream(payload, 0, &stream);
+    const n = try collectStream(payload, id, &stream);
     var pos: usize = 0;
     var status: u16 = 0;
     var body_len: usize = 0;
@@ -254,19 +427,33 @@ const View = struct {
     header_count: usize,
     body: []const u8,
     arena_used: usize,
+    overflow: bool,
 };
 
 fn readRequest(limits: conn.Limits, bytes: []const u8, headers: []conn.Header, arena: []u8, body_buf: []u8) Error!View {
     var pos: usize = 0;
     var qpack_block: []const u8 = &.{};
     var body_len: usize = 0;
+    var overflow = false;
     while (pos < bytes.len) {
         const frame = try readH3(bytes, &pos);
         if (frame.type == 0x01) {
             if (qpack_block.len != 0) return error.Protocol;
             qpack_block = frame.data;
         } else if (frame.type == 0x00) {
-            if (body_len + frame.data.len > body_buf.len or body_len + frame.data.len > limits.max_body_len) return error.Protocol;
+            const cap = if (limits.grpc) limits.max_body_len + 5 else limits.max_body_len;
+            const buf_room = body_buf.len - body_len;
+            const cap_room = if (body_len < cap) cap - body_len else 0;
+            const room = @min(buf_room, cap_room);
+            if (frame.data.len > room) {
+                if (!limits.grpc) return error.Protocol;
+                if (room > 0) {
+                    @memcpy(body_buf[body_len..][0..room], frame.data[0..room]);
+                    body_len += room;
+                }
+                overflow = true;
+                continue;
+            }
             @memcpy(body_buf[body_len..][0..frame.data.len], frame.data);
             body_len += frame.data.len;
         }
@@ -311,16 +498,69 @@ fn readRequest(limits: conn.Limits, bytes: []const u8, headers: []conn.Header, a
         count += 1;
     }
     if (!saw_scheme or !saw_method or target.len == 0) return error.Protocol;
+    const call = isGrpcCall(limits, method, target, headers[0..count]);
     if (content_length) |want| {
-        if (want != body_len) return error.Protocol;
+        if (!(call and overflow) and want != body_len) return error.Protocol;
     }
+    if (!call and (overflow or body_len > limits.max_body_len)) return error.Protocol;
     return .{
         .method = method,
         .target = target,
         .header_count = count,
         .body = body_buf[0..body_len],
         .arena_used = decoded.arena_used,
+        .overflow = overflow,
     };
+}
+
+fn isGrpcCall(limits: conn.Limits, method: ?conn.Method, target: []const u8, headers: []const conn.Header) bool {
+    if (!limits.grpc or method == null or method.? != .POST) return false;
+    if (!grpc.isCallPath(target)) return false;
+    const ctype = grpc.findHeader(headers, "content-type") orelse return false;
+    return grpc.isContentType(ctype);
+}
+
+fn writeGrpcAnswer(
+    dst: []u8,
+    id: u64,
+    resp: *const conn.Response,
+    payload: ?[]const u8,
+    status_text: []const u8,
+    message: ?[]const u8,
+) Error!usize {
+    var fields: [40]qpack.Header = undefined;
+    var count: usize = 0;
+    fields[count] = .{ .name = ":status", .value = "200" };
+    count += 1;
+    fields[count] = .{ .name = "content-type", .value = grpc.response_type };
+    count += 1;
+    for (resp.headers_buf[0..resp.headers_len]) |h| {
+        if (grpc.skipResponseHeader(h.name)) continue;
+        if (count >= fields.len) return error.NoSpace;
+        fields[count] = .{ .name = h.name, .value = h.value };
+        count += 1;
+    }
+    var section: [2048]u8 = undefined;
+    const slen = qpack.encodeSection(fields[0..count], &section) catch return error.Compression;
+    var trailers: [2]qpack.Header = undefined;
+    var tcount: usize = 1;
+    trailers[0] = .{ .name = grpc.status_name, .value = status_text };
+    if (message) |text| {
+        trailers[1] = .{ .name = grpc.message_name, .value = text };
+        tcount = 2;
+    }
+    var tsection: [512]u8 = undefined;
+    const tlen = qpack.encodeSection(trailers[0..tcount], &tsection) catch return error.Compression;
+    var framed: [4096]u8 = undefined;
+    var flen = try writeH3(framed[0..], 0x01, section[0..slen]);
+    if (payload) |bytes| {
+        var prefix: [5]u8 = undefined;
+        grpc.writePrefix(&prefix, bytes.len);
+        flen += try writeH3(framed[flen..], 0x00, &prefix);
+        if (bytes.len != 0) flen += try writeH3(framed[flen..], 0x00, bytes);
+    }
+    flen += try writeH3(framed[flen..], 0x01, tsection[0..tlen]);
+    return writeStream(dst, id, framed[0..flen], true);
 }
 
 fn lookupMethod(value: []const u8, extended: bool) ?conn.Method {
@@ -485,6 +725,56 @@ fn writeStream(dst: []u8, id: u64, data: []const u8, fin: bool) Error!usize {
     return n + data.len;
 }
 
+fn listBidi(payload: []const u8, ids: []u64) Error!usize {
+    var n: usize = 0;
+    var pos: usize = 0;
+    while (pos < payload.len) {
+        if (quic.skipAuxFrame(payload, &pos) catch return error.Packet) continue;
+        const b = payload[pos];
+        if (b & 0xf8 != 0x08) return error.Packet;
+        pos += 1;
+        const sid = quic.readVarint(payload, &pos) catch return error.Packet;
+        if (b & 0x04 != 0) _ = quic.readVarint(payload, &pos) catch return error.Packet;
+        const rest = payload.len - pos;
+        const len = if (b & 0x02 != 0) quic.readVarint(payload, &pos) catch return error.Packet else rest;
+        if (pos + len > payload.len) return error.Packet;
+        pos += @intCast(len);
+        if (sid & 3 != 0) continue;
+        var seen = false;
+        for (ids[0..n]) |have| {
+            if (have == sid) seen = true;
+        }
+        if (seen or n >= ids.len) continue;
+        ids[n] = sid;
+        n += 1;
+    }
+    return n;
+}
+
+fn frameCancels(payload: []const u8, id: u64) bool {
+    var pos: usize = 0;
+    while (pos < payload.len) {
+        const b = payload[pos];
+        if (b == 0x04 or b == 0x05) {
+            var p = pos + 1;
+            const sid = quic.readVarint(payload, &p) catch return false;
+            if (sid == id) return true;
+        }
+        if (quic.skipAuxFrame(payload, &pos) catch return false) continue;
+        if (pos >= payload.len) return false;
+        const ty = payload[pos];
+        if (ty & 0xf8 != 0x08) return false;
+        pos += 1;
+        _ = quic.readVarint(payload, &pos) catch return false;
+        if (ty & 0x04 != 0) _ = quic.readVarint(payload, &pos) catch return false;
+        const rest = payload.len - pos;
+        const len = if (ty & 0x02 != 0) quic.readVarint(payload, &pos) catch return false else rest;
+        if (pos + len > payload.len) return false;
+        pos += @intCast(len);
+    }
+    return false;
+}
+
 fn collectStream(payload: []const u8, id: u64, dst: []u8) Error!usize {
     var pos: usize = 0;
     var used: usize = 0;
@@ -511,6 +801,26 @@ fn collectStream(payload: []const u8, id: u64, dst: []u8) Error!usize {
     }
     if (!saw) return error.State;
     return used;
+}
+
+pub const H3Row = struct {
+    workload: []const u8,
+    rps: f64,
+    p50_ms: f64,
+    p99_ms: f64,
+};
+
+pub fn formatH3Measurement(dst: []u8, machine: []const u8, command: []const u8, rows: []const H3Row) []u8 {
+    var n: usize = 0;
+    const head = std.fmt.bufPrint(dst[n..], "machine: {s}\ncommand: {s}\n", .{ machine, command }) catch return dst[0..n];
+    n += head.len;
+    for (rows) |row| {
+        const line = std.fmt.bufPrint(dst[n..], "workload: {s}\nrps: {d:.0}\np50_ms: {d:.2}\np99_ms: {d:.2}\n", .{
+            row.workload, row.rps, row.p50_ms, row.p99_ms,
+        }) catch break;
+        n += line.len;
+    }
+    return dst[0..n];
 }
 
 test {
@@ -730,4 +1040,214 @@ fn streamSlot(qconn: *const quic.QuicConn, id: u64) ?*const quic.StreamSlot {
         if (qconn.streams[i].id == id) return &qconn.streams[i];
     }
     return null;
+}
+
+fn frameGrpc(dst: []u8, flag: u8, declared: usize, payload: []const u8) usize {
+    dst[0] = flag;
+    std.mem.writeInt(u32, dst[1..5], @intCast(declared), .big);
+    @memcpy(dst[5..][0..payload.len], payload);
+    return 5 + payload.len;
+}
+
+fn copyTrailer(payload: []const u8, name: []const u8, dst: []u8) !?usize {
+    var stream: [4096]u8 = undefined;
+    const n = try collectStream(payload, 0, &stream);
+    var pos: usize = 0;
+    var seen: usize = 0;
+    while (pos < n) {
+        const frame = try readH3(stream[0..n], &pos);
+        if (frame.type != 0x01) continue;
+        seen += 1;
+        if (seen == 1) continue;
+        var headers: [8]qpack.Header = undefined;
+        var arena: [512]u8 = undefined;
+        const decoded = qpack.decodeSection(frame.data, &headers, &arena) catch return error.Compression;
+        for (headers[0..decoded.headers]) |h| {
+            if (!std.ascii.eqlIgnoreCase(h.name, name)) continue;
+            if (h.value.len > dst.len) return error.NoSpace;
+            @memcpy(dst[0..h.value.len], h.value);
+            return h.value.len;
+        }
+    }
+    return null;
+}
+
+test "HTTP/3 unary gRPC matches the handler bytes and trailer" {
+    const Echo = struct {
+        var calls: usize = 0;
+        var len: usize = 0;
+        var body: [32]u8 = undefined;
+        var http3: bool = false;
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            calls += 1;
+            len = @min(req.body.len, body.len);
+            @memcpy(body[0..len], req.body[0..len]);
+            http3 = req.version == .http_3;
+            resp.status = 418;
+            resp.body = req.body;
+            resp.setHeader("x-ok", "yes") catch {};
+        }
+    };
+    Echo.calls = 0;
+    var framed: [16]u8 = undefined;
+    const flen = frameGrpc(&framed, 0, 4, "ping");
+    var wire: [1400]u8 = undefined;
+    const rn = try writeUnary(&wire, "/Echo/Once", "application/grpc", framed[0..flen]);
+    var out: [4096]u8 = undefined;
+    const limits: conn.Limits = .{ .grpc = true, .max_body_len = 32 };
+    const sn = try writeReply(limits, wire[0..rn], Echo.handle, &out);
+    try std.testing.expectEqual(@as(usize, 1), Echo.calls);
+    try std.testing.expect(Echo.http3);
+    try std.testing.expectEqualStrings("ping", Echo.body[0..Echo.len]);
+    var body: [32]u8 = undefined;
+    const reply = try readReply(out[0..sn], &body);
+    try std.testing.expectEqual(@as(u16, 200), reply.status);
+    try std.testing.expectEqualStrings(framed[0..flen], body[0..reply.body_len]);
+    try expectResponseField(out[0..sn], "content-type", "application/grpc");
+    try expectResponseField(out[0..sn], "grpc-status", null);
+    try expectResponseField(out[0..sn], "x-ok", "yes");
+    var trailer: [8]u8 = undefined;
+    const tn = (try copyTrailer(out[0..sn], "grpc-status", &trailer)).?;
+    try std.testing.expectEqualStrings("0", trailer[0..tn]);
+    try std.testing.expect(try copyTrailer(out[0..sn], "grpc-message", &trailer) == null);
+
+    const Status = struct {
+        var calls: usize = 0;
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            calls += 1;
+            resp.body = req.body;
+            resp.setHeader("grpc-status", "12") catch {};
+            resp.setHeader("grpc-message", "nope") catch {};
+        }
+    };
+    Status.calls = 0;
+    const sn2 = try writeReply(limits, wire[0..rn], Status.handle, &out);
+    try std.testing.expectEqual(@as(usize, 1), Status.calls);
+    const t2 = (try copyTrailer(out[0..sn2], "grpc-status", &trailer)).?;
+    try std.testing.expectEqualStrings("12", trailer[0..t2]);
+    const tm = (try copyTrailer(out[0..sn2], "grpc-message", &trailer)).?;
+    try std.testing.expectEqualStrings("nope", trailer[0..tm]);
+
+    var empty: [8]u8 = undefined;
+    const en = frameGrpc(&empty, 0, 0, "");
+    const ern = try writeUnary(&wire, "/Echo/Once", "application/grpc+proto", empty[0..en]);
+    const Empty = struct {
+        var len: usize = 99;
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            len = req.body.len;
+            resp.body = req.body;
+        }
+    };
+    const esn = try writeReply(limits, wire[0..ern], Empty.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Empty.len);
+    const ereply = try readReply(out[0..esn], &body);
+    try std.testing.expectEqualStrings(empty[0..en], body[0..ereply.body_len]);
+
+    var get_req: [512]u8 = undefined;
+    const grn = try writeGet(&get_req, "/plaintext", "localhost");
+    const Plain = struct {
+        fn handle(_: *const conn.Request, resp: *conn.Response) void {
+            resp.body = "Hello, World!";
+        }
+    };
+    const gsn = try writeReply(limits, get_req[0..grn], Plain.handle, &out);
+    const greply = try readReply(out[0..gsn], &body);
+    try std.testing.expectEqualStrings("Hello, World!", body[0..greply.body_len]);
+    try std.testing.expect(try copyTrailer(out[0..gsn], "grpc-status", &trailer) == null);
+
+    const Off = struct {
+        var len: usize = 0;
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            len = req.body.len;
+            resp.body = "plain";
+        }
+    };
+    const rn_off = try writeUnary(&wire, "/Echo/Once", "application/grpc", framed[0..flen]);
+    const osn = try writeReply(.{ .max_body_len = 32 }, wire[0..rn_off], Off.handle, &out);
+    try std.testing.expectEqual(@as(usize, 9), Off.len);
+    const oreply = try readReply(out[0..osn], &body);
+    try std.testing.expectEqualStrings("plain", body[0..oreply.body_len]);
+    try std.testing.expect(try copyTrailer(out[0..osn], "grpc-status", &trailer) == null);
+}
+
+test "HTTP/3 gRPC refusals skip the handler" {
+    const Count = struct {
+        var calls: usize = 0;
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            calls += 1;
+            resp.body = req.body;
+        }
+    };
+    const limits: conn.Limits = .{ .grpc = true, .max_body_len = 4 };
+    var out: [4096]u8 = undefined;
+    var wire: [1400]u8 = undefined;
+    var framed: [32]u8 = undefined;
+    var trailer: [8]u8 = undefined;
+
+    Count.calls = 0;
+    var n = frameGrpc(&framed, 1, 1, "a");
+    var rn = try writeUnary(&wire, "/Echo/Once", "application/grpc", framed[0..n]);
+    var sn = try writeReply(limits, wire[0..rn], Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    var tn = (try copyTrailer(out[0..sn], "grpc-status", &trailer)).?;
+    try std.testing.expectEqualStrings("13", trailer[0..tn]);
+
+    n = frameGrpc(&framed, 0, 1, "a");
+    const second = frameGrpc(framed[n..], 0, 1, "b");
+    rn = try writeUnary(&wire, "/Echo/Once", "application/grpc", framed[0 .. n + second]);
+    sn = try writeReply(limits, wire[0..rn], Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    tn = (try copyTrailer(out[0..sn], "grpc-status", &trailer)).?;
+    try std.testing.expectEqualStrings("13", trailer[0..tn]);
+
+    n = frameGrpc(&framed, 0, 4, "a");
+    rn = try writeUnary(&wire, "/Echo/Once", "application/grpc", framed[0..n]);
+    sn = try writeReply(limits, wire[0..rn], Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    tn = (try copyTrailer(out[0..sn], "grpc-status", &trailer)).?;
+    try std.testing.expectEqualStrings("13", trailer[0..tn]);
+
+    n = frameGrpc(&framed, 0, 5, "abcde");
+    rn = try writeUnary(&wire, "/Echo/Once", "application/grpc", framed[0..n]);
+    sn = try writeReply(limits, wire[0..rn], Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    tn = (try copyTrailer(out[0..sn], "grpc-status", &trailer)).?;
+    try std.testing.expectEqualStrings("8", trailer[0..tn]);
+
+    n = frameGrpc(&framed, 0, 4, "abcd");
+    rn = try writeUnary(&wire, "/Echo/Once", "application/grpc", framed[0..n]);
+    sn = try writeReply(limits, wire[0..rn], Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 1), Count.calls);
+    var body: [16]u8 = undefined;
+    const exact = try readReply(out[0..sn], &body);
+    try std.testing.expectEqualStrings("abcd", body[5..exact.body_len]);
+
+    const Raw = struct {
+        var len: usize = 0;
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            len = req.body.len;
+            resp.body = "plain";
+        }
+    };
+    const wide: conn.Limits = .{ .grpc = true, .max_body_len = 32 };
+    n = frameGrpc(&framed, 0, 4, "abcd");
+    rn = try writeUnary(&wire, "/nope", "application/grpc", framed[0..n]);
+    sn = try writeReply(wide, wire[0..rn], Raw.handle, &out);
+    try std.testing.expectEqual(@as(usize, 9), Raw.len);
+    try std.testing.expect(try copyTrailer(out[0..sn], "grpc-status", &trailer) == null);
+
+    rn = try writeUnary(&wire, "/Echo/Once", "text/plain", "hi");
+    sn = try writeReply(wide, wire[0..rn], Raw.handle, &out);
+    try std.testing.expectEqual(@as(usize, 2), Raw.len);
+    try std.testing.expect(try copyTrailer(out[0..sn], "grpc-status", &trailer) == null);
+
+    Count.calls = 0;
+    n = frameGrpc(&framed, 1, 1, "a");
+    rn = try writeUnary(&wire, "/Echo/Once", "application/grpc", framed[0..n]);
+    _ = try writeReply(limits, wire[0..rn], Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    n = frameGrpc(&framed, 0, 4, "abcd");
+    rn = try writeUnary(&wire, "/Echo/Once", "application/grpc", framed[0..n]);
+    sn = try writeReply(limits, wire[0..rn], Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 1), Count.calls);
 }

@@ -12,6 +12,7 @@ pub fn main(init: std.process.Init) !void {
     var port: u16 = default_port;
     var backend: bolt.Backend = .auto;
     var http3 = false;
+    var grpc_on = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -38,9 +39,11 @@ pub fn main(init: std.process.Init) !void {
             }
         } else if (std.mem.eql(u8, arg, "--http3")) {
             http3 = true;
+        } else if (std.mem.eql(u8, arg, "--grpc")) {
+            grpc_on = true;
         } else if (std.mem.eql(u8, arg, "--help")) {
             std.log.info(
-                "usage: bolt [--address {s}] [--port {d}] [--backend auto|poll|kqueue|io_uring] [--http3]",
+                "usage: bolt [--address {s}] [--port {d}] [--backend auto|poll|kqueue|io_uring] [--http3] [--grpc]",
                 .{ default_address, default_port },
             );
             return;
@@ -56,12 +59,23 @@ pub fn main(init: std.process.Init) !void {
         limits.http3_cert_pem = try readPem(arena, init.io, "src/fixtures/http3_cert.pem");
         limits.http3_key_pem = try readPem(arena, init.io, "src/fixtures/http3_key.pem");
     }
+    limits.grpc = grpc_on;
     var srv = bolt.Server.init(address_text, port, &bolt.benchmarkHandler, limits);
     srv.backend = backend;
 
-    if (http3) {
+    if (http3 and grpc_on) {
+        std.log.info(
+            "benchmark server on https://{s}:{d}/  HTTP/3  gRPC  GET /plaintext  GET /document",
+            .{ address_text, port },
+        );
+    } else if (http3) {
         std.log.info(
             "benchmark server on https://{s}:{d}/  HTTP/3  GET /plaintext  GET /document",
+            .{ address_text, port },
+        );
+    } else if (grpc_on) {
+        std.log.info(
+            "benchmark server on http://{s}:{d}/  gRPC  GET /plaintext  GET /document",
             .{ address_text, port },
         );
     } else {

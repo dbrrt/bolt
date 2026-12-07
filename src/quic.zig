@@ -758,6 +758,122 @@ pub fn writeVarint(dst: []u8, value: u64) Error!usize {
     return 8;
 }
 
+pub const max_datagram: u64 = 1200;
+const min_window: u64 = 2 * max_datagram;
+
+/// RFC 9002 probe timeout in milliseconds. `max_ack_delay` is 25.
+pub fn probeTimeout(r: Recovery) i64 {
+    const gran: i64 = @max(4 * r.rttvar_ms, 1);
+    return r.smoothed_rtt_ms + gran + 25;
+}
+
+pub fn onPacketSent(r: *Recovery, bytes: u64, now_ms: i64) void {
+    r.bytes_in_flight +|= bytes;
+    if (r.loss_time_ms == 0) r.loss_time_ms = now_ms + @divTrunc(r.smoothed_rtt_ms * 9, 8);
+}
+
+pub fn onAck(r: *Recovery, bytes: u64, sent_ms: i64, now_ms: i64) void {
+    r.bytes_in_flight -|= bytes;
+    if (r.bytes_in_flight == 0) r.loss_time_ms = 0;
+    const latest = now_ms - sent_ms;
+    if (latest >= 0) {
+        if (r.min_rtt_ms == 0 or latest < r.min_rtt_ms) r.min_rtt_ms = latest;
+        const delta: i64 = if (r.smoothed_rtt_ms > latest) r.smoothed_rtt_ms - latest else latest - r.smoothed_rtt_ms;
+        r.rttvar_ms = @divTrunc(3 * r.rttvar_ms + delta, 4);
+        r.smoothed_rtt_ms = @divTrunc(7 * r.smoothed_rtt_ms + latest, 8);
+    }
+    r.pto_count = 0;
+    if (r.cwnd < r.ssthresh) {
+        r.cwnd +|= bytes;
+    } else if (r.cwnd != 0) {
+        r.cwnd += @max(1, max_datagram * max_datagram / r.cwnd);
+    }
+}
+
+pub fn onLoss(r: *Recovery, bytes: u64) void {
+    r.bytes_in_flight -|= bytes;
+    r.ssthresh = @max(min_window, r.cwnd / 2);
+    r.cwnd = r.ssthresh;
+    r.pto_count +|= 1;
+    r.loss_time_ms = 0;
+}
+
+pub const PipeOp = enum { deliver, drop, duplicate, hold };
+
+/// In-process datagram pipe. It can drop, hold for later (reorder), and deliver a second copy.
+pub const LossyPipe = struct {
+    dropped: u64 = 0,
+    duplicated: u64 = 0,
+    reordered: u64 = 0,
+    held: [2048]u8 = undefined,
+    held_len: usize = 0,
+
+    pub const Delivery = struct { first: usize = 0, second: usize = 0 };
+
+    pub fn push(self: *LossyPipe, op: PipeOp, input: []const u8, primary: []u8, secondary: []u8) Delivery {
+        switch (op) {
+            .drop => {
+                self.dropped += 1;
+                return .{};
+            },
+            .hold => {
+                if (input.len > self.held.len) return .{};
+                @memcpy(self.held[0..input.len], input);
+                self.held_len = input.len;
+                self.reordered += 1;
+                return .{};
+            },
+            .deliver, .duplicate => {
+                var out = Delivery{};
+                if (self.held_len != 0 and self.held_len <= primary.len) {
+                    @memcpy(primary[0..self.held_len], self.held[0..self.held_len]);
+                    out.first = self.held_len;
+                    self.held_len = 0;
+                    if (input.len <= secondary.len) {
+                        @memcpy(secondary[0..input.len], input);
+                        out.second = input.len;
+                    }
+                } else if (input.len <= primary.len) {
+                    @memcpy(primary[0..input.len], input);
+                    out.first = input.len;
+                }
+                if (op == .duplicate and out.second == 0 and out.first != 0 and out.first <= secondary.len) {
+                    @memcpy(secondary[0..out.first], primary[0..out.first]);
+                    out.second = out.first;
+                    self.duplicated += 1;
+                } else if (op == .duplicate and out.second != 0) {
+                    self.duplicated += 1;
+                }
+                return out;
+            },
+        }
+    }
+
+    pub fn release(self: *LossyPipe, out: []u8) usize {
+        if (self.held_len == 0 or self.held_len > out.len) return 0;
+        @memcpy(out[0..self.held_len], self.held[0..self.held_len]);
+        const n = self.held_len;
+        self.held_len = 0;
+        return n;
+    }
+};
+
+test "NewReno uses the initial window and halves it on loss" {
+    var r = Recovery{};
+    try std.testing.expectEqual(@as(u64, 12000), r.cwnd);
+    try std.testing.expectEqual(@as(i64, 1022), probeTimeout(r));
+    onPacketSent(&r, 1200, 0);
+    try std.testing.expectEqual(@as(u64, 1200), r.bytes_in_flight);
+    onLoss(&r, 1200);
+    try std.testing.expectEqual(@as(u64, 6000), r.cwnd);
+    try std.testing.expectEqual(@as(u64, 6000), r.ssthresh);
+    try std.testing.expectEqual(@as(u64, 0), r.bytes_in_flight);
+    onPacketSent(&r, 1200, 10);
+    onAck(&r, 1200, 10, 20);
+    // cwnd equals ssthresh, so the ack grows the window by max_datagram² / cwnd.
+    try std.testing.expectEqual(@as(u64, 6240), r.cwnd);
+}
+
 test "protected initial packet roundtrip" {
     const dcid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
     const scid = [_]u8{ 8, 7, 6, 5, 4, 3, 2, 1 };

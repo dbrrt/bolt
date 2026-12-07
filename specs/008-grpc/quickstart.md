@@ -8,11 +8,11 @@ No speed claim. `zig build rank` stays the four HTTP/1.1 workloads and does not 
 zig build test
 ```
 
-The gRPC tests cover one HTTP/2 unary call, the refusal rows in [contracts/grpc.md](./contracts/grpc.md), and the rule that gRPC off does not change HTTP/1.1. The HTTP/3 unary call is part of this run only after wave 004 can send trailers. Until then the HTTP/3 test is not expected to pass, and this step is not ticked for HTTP/3.
+The gRPC tests cover one HTTP/2 unary call, the same call on HTTP/3, the refusal rows in [contracts/grpc.md](./contracts/grpc.md), and the rule that gRPC off does not change HTTP/1.1. The HTTP/3 response for an accepted call is HEADERS, DATA, then trailer HEADERS. Ordinary HTTP/3 responses are unchanged.
 
-- [ ] HTTP/2 unary and the refusal rows pass
-- [ ] HTTP/1.1 suite still passes with gRPC left off
-- [ ] HTTP/3 unary passes after wave 004 trailers exist
+- [x] HTTP/2 unary and the refusal rows pass
+- [x] HTTP/1.1 suite still passes with gRPC left off
+- [x] HTTP/3 unary passes
 
 ## 2. What this does not check
 

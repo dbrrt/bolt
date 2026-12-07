@@ -756,8 +756,8 @@ pub fn flushWrites(c: *ConnMeta, wbuf: *[write_cap]u8, ext: *ExtBody) bool {
 }
 
 pub const udp_scratch_len = 65535;
-const udp_conn_cap = 128;
-const udp_map_cap = 256;
+const udp_conn_cap = 256;
+const udp_map_cap = 512;
 
 /// One worker's UDP socket, datagram scratch, and connection-id map.
 pub const UdpSlot = struct {
@@ -912,20 +912,20 @@ pub const UdpSlot = struct {
             return;
         }
         var total: usize = flight;
-        var answered = false;
         if ((dgram[0] & 0x80) == 0 and c.handshake_done) {
-            const app_n = replyApplication(c, dgram, srv, flight, reply, copy, plain);
-            total += app_n;
-            answered = app_n != 0;
+            total += replyApplication(c, dgram, srv, flight, reply, copy, plain);
         }
         _ = std.c.pthread_mutex_lock(&self.map_mu);
         _ = self.remember(c, &c.local_cid);
         if (c.original_dcid.len != 0) _ = self.remember(c, c.original_dcid.slice());
+        // A finished response leaves the connection in place so the next datagram
+        // on this connection id can carry another request. Discard, idle expiry,
+        // and server stop are what free the slot.
         if (self.fans == null) {
-            if (answered or c.discard) self.release(c);
+            if (c.discard) self.release(c);
         } else if (self.indexOf(c)) |i| {
             self.inflight[i] -|= 1;
-            if (answered or c.discard) self.closing[i] = true;
+            if (c.discard) self.closing[i] = true;
             if (self.closing[i] and self.inflight[i] == 0) self.release(c);
         }
         _ = std.c.pthread_mutex_unlock(&self.map_mu);
@@ -942,6 +942,7 @@ pub const UdpSlot = struct {
         var frames: [8192]u8 = undefined;
         const framed = h3.serve(c, srv.limits, plain[0..opened.payload_len], srv.handler, &frames) catch return 0;
         if (framed == 0) return 0;
+        h3.releaseAnswered(c);
         const pn = c.spaces[2].next_send;
         const n = quic.writeShortPacket(reply[at..], c.peer_cids[0].slice(), frames[0..framed], c.levels[2].server, pn) catch return 0;
         c.spaces[2].next_send = pn + 1;

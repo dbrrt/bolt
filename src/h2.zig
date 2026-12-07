@@ -4,6 +4,7 @@ const hpack = @import("hpack.zig");
 const conn_mod = @import("conn.zig");
 const parse = @import("parse.zig");
 const response_mod = @import("response.zig");
+const grpc = @import("grpc.zig");
 
 pub const preface = transport.h2_connection_preface;
 
@@ -36,6 +37,7 @@ const priority_flag: u8 = 0x20;
 const ack_flag: u8 = 0x1;
 
 const StreamState = enum { idle, open, half_closed_remote, half_closed_local, closed };
+const GrpcMode = enum { off, call, missing_te };
 
 const Stream = struct {
     id: u31 = 0,
@@ -62,6 +64,8 @@ const Stream = struct {
     owns_body: bool = false,
     content_length: ?usize = null,
     saw_content_length: bool = false,
+    grpc_mode: GrpcMode = .off,
+    grpc_overflow: bool = false,
     recv_window: i32 = default_window,
     send_window: i32 = default_window,
 };
@@ -149,8 +153,9 @@ pub const Conn = struct {
         const list_size = @min(self.limits.max_head_len, std.math.maxInt(u32));
         writeSetting(payload[30..36], 0x6, list_size);
         try self.writeFrame(tx, .settings, 0, 0, &payload);
-        if (self.limits.max_body_len > @as(usize, @intCast(default_window))) {
-            const inc_u: usize = self.limits.max_body_len - @as(usize, @intCast(default_window));
+        const body_need = self.limits.requestBodyCap();
+        if (body_need > @as(usize, @intCast(default_window))) {
+            const inc_u: usize = body_need - @as(usize, @intCast(default_window));
             const inc: u32 = @intCast(@min(inc_u, std.math.maxInt(u31)));
             self.bumpRecv(&self.conn_recv, inc) catch {
                 return self.connectionError(tx, .flow_control);
@@ -450,6 +455,9 @@ pub const Conn = struct {
         var saw_scheme = false;
         var saw_auth = false;
         var saw_regular = false;
+        var saw_content_type = false;
+        var grpc_type = false;
+        var te_trailers = false;
         var auth: ?[]const u8 = null;
         var host: ?[]const u8 = null;
         s.pack_off = @intCast(self.arena_used);
@@ -501,6 +509,13 @@ pub const Conn = struct {
                     s.saw_content_length = true;
                     s.content_length = std.fmt.parseInt(usize, h.value, 10) catch return self.streamError(tx, idx, .protocol);
                 }
+                if (self.limits.grpc) {
+                    if (std.mem.eql(u8, h.name, "content-type") and !saw_content_type) {
+                        saw_content_type = true;
+                        grpc_type = grpc.isContentType(h.value);
+                    }
+                    if (std.mem.eql(u8, h.name, "te") and grpc.requestsTrailers(h.value)) te_trailers = true;
+                }
                 if (std.mem.eql(u8, h.name, "host")) host = h.value;
                 try self.pack(h.name, h.value);
                 s.header_count += 1;
@@ -516,6 +531,10 @@ pub const Conn = struct {
             }
         }
         s.pack_len = @intCast(self.arena_used - s.pack_off);
+        if (self.limits.grpc and grpc_type and !s.send_405 and s.method == .POST) {
+            const target = self.arena[s.target_off..][0..s.target_len];
+            if (grpc.isCallPath(target)) s.grpc_mode = if (te_trailers) .call else .missing_te;
+        }
         if (s.end_stream) try self.markReady(tx, idx);
     }
 
@@ -531,8 +550,15 @@ pub const Conn = struct {
         s.recv_window -= @intCast(payload.len);
         self.conn_recv -= @intCast(payload.len);
         s.flowed += payload.len;
-        if (s.body_len + data.len > self.limits.max_body_len) return self.streamError(tx, idx, .protocol);
-        try self.storeBody(tx, idx, data);
+        const cap = self.bodyCap(idx);
+        if (s.body_len + data.len > cap) {
+            if (s.grpc_mode != .call) return self.streamError(tx, idx, .protocol);
+            s.grpc_overflow = true;
+            const room = if (s.body_len < cap) cap - s.body_len else 0;
+            if (room > 0) try self.storeBody(tx, idx, data[0..room]);
+        } else {
+            try self.storeBody(tx, idx, data);
+        }
         if (hdr.flags & end_stream_flag != 0) {
             s.end_stream = true;
             s.state = .half_closed_remote;
@@ -548,7 +574,7 @@ pub const Conn = struct {
             s.owns_body = true;
             if (s.body_len + data.len > self.body_buf.len) {
                 const gpa = self.gpa orelse return self.streamError(tx, idx, .protocol);
-                const fresh = gpa.alloc(u8, self.limits.max_body_len) catch return self.streamError(tx, idx, .enhance_your_calm);
+                const fresh = gpa.alloc(u8, self.bodyCap(idx)) catch return self.streamError(tx, idx, .enhance_your_calm);
                 if (s.body_len > 0) @memcpy(fresh[0..s.body_len], self.body_buf[0..s.body_len]);
                 if (self.body_owned) gpa.free(self.body_buf);
                 self.body_buf = fresh;
@@ -571,8 +597,15 @@ pub const Conn = struct {
 
     fn markReady(self: *Conn, tx: anytype, idx: usize) !void {
         const s = &self.streams[idx];
-        if (s.content_length) |cl| if (cl != s.body_len) return self.streamError(tx, idx, .protocol);
+        if (s.content_length) |cl| {
+            if (cl != s.body_len and !s.grpc_overflow) return self.streamError(tx, idx, .protocol);
+        }
         s.ready = true;
+    }
+
+    fn bodyCap(self: *const Conn, idx: usize) usize {
+        const extra: usize = if (self.streams[idx].grpc_mode == .call) 5 else 0;
+        return self.limits.max_body_len + extra;
     }
 
     fn onPing(self: *Conn, tx: anytype, hdr: transport.FrameHeader, payload: []const u8) !void {
@@ -628,7 +661,7 @@ pub const Conn = struct {
         if (self.body_owner != null and self.body_owner.? != idx) return;
         self.body_owner = idx;
         self.streams[idx].owns_body = true;
-        const want: i32 = @intCast(@min(@as(usize, @intCast(max_window)), self.limits.max_body_len));
+        const want: i32 = @intCast(@min(@as(usize, @intCast(max_window)), self.limits.requestBodyCap()));
         const have = self.streams[idx].recv_window;
         if (want <= have) return;
         const inc: u32 = @intCast(want - have);
@@ -664,21 +697,47 @@ pub const Conn = struct {
 
     fn runHandler(self: *Conn, tx: anytype, idx: usize) !void {
         const s = &self.streams[idx];
+        if (s.grpc_mode == .missing_te) {
+            try self.writeBare(tx, s.id, 400);
+            return;
+        }
         var hdrs: [64]parse.Header = undefined;
         const n = self.unpack(s, &hdrs);
         const target = self.arena[s.target_off..][0..s.target_len];
-        const body = if (s.body_len == 0)
+        const raw = if (s.body_len == 0)
             ""
         else if (s.owns_body)
             self.body_buf[0..s.body_len]
         else
             self.arena[s.body_off..][0..s.body_len];
+        if (s.grpc_mode == .call) {
+            switch (grpc.decode(raw, self.limits.max_body_len, s.grpc_overflow)) {
+                .message => |payload| {
+                    const req = conn_mod.Request{
+                        .method = s.method,
+                        .target = target,
+                        .version = .http_2,
+                        .headers = hdrs[0..n],
+                        .body = payload,
+                        .keep_alive = self.peer_goaway == null and !self.want_close,
+                    };
+                    var resp = response_mod.Response{ .scratch = &self.scratch };
+                    self.handler(&req, &resp);
+                    self.handler_calls += 1;
+                    if (resp.overflowed_headers) return self.connectionError(tx, .internal);
+                    if (resp.close) self.want_close = true;
+                    try self.writeGrpc(tx, s, &resp);
+                },
+                .grpc_status => |code| try self.writeGrpcStatus(tx, s.id, code),
+            }
+            return;
+        }
         const req = conn_mod.Request{
             .method = s.method,
             .target = target,
             .version = .http_2,
             .headers = hdrs[0..n],
-            .body = body,
+            .body = raw,
             .keep_alive = self.peer_goaway == null and !self.want_close,
         };
         var resp = response_mod.Response{ .scratch = &self.scratch };
@@ -714,14 +773,81 @@ pub const Conn = struct {
         const hflags: u8 = end_headers_flag | if (no_data) end_stream_flag else 0;
         try self.writeFrame(tx, .headers, hflags, s.id, block[0..n]);
         if (no_data) return;
+        try self.writeRawData(tx, s, body, true);
+    }
+
+    fn writeGrpc(self: *Conn, tx: anytype, s: *Stream, resp: *response_mod.Response) !void {
+        var decoded_buf: [4096]u8 = undefined;
+        var body = resp.body;
+        if (resp.chunked) {
+            switch (parse.decodeChunked(resp.body, &decoded_buf, decoded_buf.len)) {
+                .complete => |c| body = decoded_buf[0..c.decoded_len],
+                else => return self.connectionError(tx, .internal),
+            }
+        }
+        try self.writeGrpcHead(tx, s.id, resp);
+        var prefix: [5]u8 = undefined;
+        grpc.writePrefix(&prefix, body.len);
+        try self.writeRawData(tx, s, &prefix, false);
+        if (body.len > 0) try self.writeRawData(tx, s, body, false);
+        const status_text = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0";
+        const message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
+        try self.writeGrpcTrailers(tx, s.id, status_text, message);
+    }
+
+    fn writeGrpcHead(self: *Conn, tx: anytype, id: u31, resp: *const response_mod.Response) !void {
+        var block: [8192]u8 = undefined;
+        var n: usize = 0;
+        n += hpack.writeStatus(block[n..], 200);
+        n += hpack.writeLiteral(block[n..], hpack.staticNameIndex("content-type"), "", grpc.response_type);
+        for (resp.headers_buf[0..resp.headers_len]) |h| {
+            if (grpc.skipResponseHeader(h.name)) continue;
+            if (n + h.name.len + h.value.len + 8 > block.len) return self.connectionError(tx, .internal);
+            n += hpack.writeLiteral(block[n..], hpack.staticNameIndex(h.name), h.name, h.value);
+        }
+        try self.writeFrame(tx, .headers, end_headers_flag, id, block[0..n]);
+    }
+
+    fn writeGrpcStatus(self: *Conn, tx: anytype, id: u31, code: u8) !void {
+        var block: [64]u8 = undefined;
+        var n: usize = 0;
+        n += hpack.writeStatus(block[n..], 200);
+        n += hpack.writeLiteral(block[n..], hpack.staticNameIndex("content-type"), "", grpc.response_type);
+        try self.writeFrame(tx, .headers, end_headers_flag, id, block[0..n]);
+        try self.writeGrpcTrailers(tx, id, grpc.statusText(code), null);
+    }
+
+    fn writeGrpcTrailers(self: *Conn, tx: anytype, id: u31, status_text: []const u8, message: ?[]const u8) !void {
+        var block: [512]u8 = undefined;
+        var n: usize = 0;
+        if (n + status_text.len + grpc.status_name.len + 8 > block.len) return self.connectionError(tx, .internal);
+        n += hpack.writeLiteral(block[n..], null, grpc.status_name, status_text);
+        if (message) |text| {
+            if (n + text.len + grpc.message_name.len + 8 > block.len) return self.connectionError(tx, .internal);
+            n += hpack.writeLiteral(block[n..], null, grpc.message_name, text);
+        }
+        try self.writeFrame(tx, .headers, end_headers_flag | end_stream_flag, id, block[0..n]);
+    }
+
+    fn writeBare(self: *Conn, tx: anytype, id: u31, status: u16) !void {
+        var block: [32]u8 = undefined;
+        var n: usize = 0;
+        n += hpack.writeStatus(block[n..], status);
+        n += hpack.writeLiteral(block[n..], hpack.staticNameIndex("content-length"), "", "0");
+        try self.writeFrame(tx, .headers, end_headers_flag | end_stream_flag, id, block[0..n]);
+    }
+
+    fn writeRawData(self: *Conn, tx: anytype, s: *Stream, bytes: []const u8, end_on_last: bool) !void {
         var off: usize = 0;
-        while (off < body.len) {
-            const room = @min(body.len - off, self.peer_max_frame);
+        if (bytes.len == 0) return;
+        while (off < bytes.len) {
+            const room = @min(bytes.len - off, self.peer_max_frame);
             const win = @min(self.conn_send, s.send_window);
             if (win <= 0) return self.connectionError(tx, .flow_control);
             const take = @min(room, @as(usize, @intCast(win)));
-            const last = off + take == body.len;
-            try self.writeFrame(tx, .data, if (last) end_stream_flag else 0, s.id, body[off..][0..take]);
+            const last = off + take == bytes.len;
+            const flags: u8 = if (end_on_last and last) end_stream_flag else 0;
+            try self.writeFrame(tx, .data, flags, s.id, bytes[off..][0..take]);
             self.conn_send -= @intCast(take);
             s.send_window -= @intCast(take);
             off += take;
