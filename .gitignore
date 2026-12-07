@@ -11,3 +11,4 @@ bench/cpp/bolt-bench-cpp-h2
 bench/fastify/node_modules/
 bench/rust/target/
 bench/h3go/bolt-bench-h3-go
+bench/grpcgo/bolt-bench-grpc-go

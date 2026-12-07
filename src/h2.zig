@@ -304,8 +304,21 @@ pub const Conn = struct {
                 continue;
             }
             if (kind == .window_update and len == 4 and id == 0) {
-                off += 9 + len;
-                continue;
+                const inc = std.mem.readInt(u32, payload[0..4], .big) & 0x7fffffff;
+                if (inc != 0) {
+                    // The following frame may take the full parser. Credit the
+                    // window here so that path still sees the update.
+                    self.bumpRecv(&self.conn_send, inc) catch {
+                        if (off > 0) {
+                            const rest = src.len - off;
+                            std.mem.copyForwards(u8, buf[0..rest], src[off..][0..rest]);
+                            rlen.* = rest;
+                        }
+                        return false;
+                    };
+                    off += 9 + len;
+                    continue;
+                }
             }
             if (kind == .settings and flags == ack_flag and len == 0) {
                 off += 9 + len;

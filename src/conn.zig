@@ -112,6 +112,10 @@ pub fn benchmarkHandler(req: *const Request, resp: *Response) void {
         resp.body = plaintext_body;
         return;
     }
+    if (req.method == .POST and std.mem.eql(u8, req.target, "/Greeter/SayHello")) {
+        resp.body = plaintext_body;
+        return;
+    }
     if (std.mem.eql(u8, req.target, "/document")) {
         resp.setHeader("content-type", "application/json") catch {};
         resp.body = documentBody(resp.scratch[0..64]);

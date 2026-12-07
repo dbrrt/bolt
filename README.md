@@ -131,50 +131,55 @@ Handler contract: [`specs/001-fast-http-library/contracts/public-api.md`](specs/
 | `moon run bench -- [connections] [warmup] [duration]` | HTTP/1.1 sample. Defaults to 64, 1, 3 |
 | `moon run bench-h2 -- [connections] [warmup] [duration]` | Cleartext HTTP/2 sample |
 | `moon run bench-h3 -- [connections] [warmup] [duration]` | HTTP/3 handshake sample |
+| `moon run bench-grpc -- [connections] [warmup] [duration]` | Cleartext unary gRPC sample |
 | `moon run test` | Framing, pipelining, keep-alive, chunked bodies, smuggling rejection |
 | `moon run rank` | Linux ranking report ([contract](specs/001-fast-http-library/contracts/ranking.md)) |
 
 ## Benchmarks
 
-Apple Silicon, 12 cores. 64 connections, 1 second warmup, 3 seconds measured. `zig build rank` on Linux is the ranking report. These samples are not a speed claim.
+Apple Silicon, 12 cores. 64 connections, 1s warmup, 3s. req/s. A counted response is 200 and `Hello, World!` (gRPC also `grpc-status: 0`). quic-go recorded 1 error. These samples are not a ranking.
 
 <details name="proto" open>
-<summary>HTTP/1</summary>
+<summary>HTTP/1 · <code>moon run bench</code></summary>
 
-`moon run bench`. Keep-alive is one request. Pipeline is 8. A response counts only as `HTTP/1.1 200` with the expected body. 0 errors.
-
-| Target | `plaintext-keepalive` | `document-keepalive` | `plaintext-pipeline` | `document-pipeline` |
+| Target | plain keep | doc keep | plain pipe | doc pipe |
 | --- | ---: | ---: | ---: | ---: |
-| **bolt** (Zig 0.16) | **188,265 req/s** | **182,892 req/s** | **1,461,880 req/s** | **1,468,549 req/s** |
-| C++ (`-O3 -std=c++20`) | 168,425 req/s | 170,499 req/s | 1,365,197 req/s | 1,145,579 req/s |
-| C (`-O3 -std=c11`) | 176,162 req/s | 167,127 req/s | 1,173,440 req/s | 1,080,805 req/s |
-| Rust (axum + tokio) | 164,447 req/s | 161,968 req/s | 752,147 req/s | 753,467 req/s |
-| Fastify (Node 24) | 99,756 req/s | 97,281 req/s | 148,000 req/s | 152,795 req/s |
+| **bolt** | **188,265** | **182,892** | **1,461,880** | **1,468,549** |
+| C++ | 168,425 | 170,499 | 1,365,197 | 1,145,579 |
+| C | 176,162 | 167,127 | 1,173,440 | 1,080,805 |
+| Rust | 164,447 | 161,968 | 752,147 | 753,467 |
+| Fastify | 99,756 | 97,281 | 148,000 | 152,795 |
 
 </details>
 <details name="proto">
-<summary>HTTP/2</summary>
+<summary>HTTP/2 · <code>moon run bench-h2</code></summary>
 
-`moon run bench-h2`. Cleartext prior knowledge. One stream, then 8. Status 200 and body `Hello, World!`. 0 errors.
-
-| Target | `h2-plaintext-keepalive` | `h2-plaintext-multiplex` |
+| Target | keep | 8 streams |
 | --- | ---: | ---: |
-| **bolt** (Zig 0.16) | **185,905 req/s** | **1,444,835 req/s** |
-| C++ (`-O3 -std=c++20`) | 173,362 req/s | 1,412,563 req/s |
-| Rust (axum + tokio) | 158,257 req/s | 624,941 req/s |
-| Node (`node:http2`) | 87,543 req/s | 174,536 req/s |
-| Fastify (Node 24, HTTP/2) | 53,263 req/s | 97,451 req/s |
+| **bolt** | **185,905** | **1,444,835** |
+| C++ | 173,362 | 1,412,563 |
+| Rust | 158,257 | 624,941 |
+| Node | 87,543 | 174,536 |
+| Fastify | 53,263 | 97,451 |
 
 </details>
 <details name="proto">
-<summary>HTTP/3</summary>
+<summary>HTTP/3 · <code>moon run bench-h3</code> · separate clients</summary>
 
-`moon run bench-h3`. One new connection and one `GET /plaintext`. bolt uses its client (0 errors). quic-go 0.54.0 uses its own (1 error).
-
-| Target | `h3-plaintext-handshake` |
+| Target | handshake |
 | --- | ---: |
-| **bolt** (Zig 0.16) | **6,831 req/s** |
-| quic-go 0.54.0 | 5,150 req/s |
+| **bolt** | **6,831** |
+| quic-go 0.54.0 | 5,150 |
+
+</details>
+<details name="proto">
+<summary>gRPC · <code>moon run bench-grpc</code></summary>
+
+| Target | keep | 8 calls |
+| --- | ---: | ---: |
+| **bolt** | **173,211** | **1,423,248** |
+| Go | 61,990 | 100,331 |
+| Node | 49,419 | 100,149 |
 
 </details>
 

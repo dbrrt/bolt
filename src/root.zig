@@ -9,6 +9,7 @@ pub const io_macos = @import("io_macos.zig");
 pub const io_linux = @import("io_linux.zig");
 pub const loadgen = @import("loadgen.zig");
 pub const h2load = @import("h2load.zig");
+pub const grpcload = @import("grpcload.zig");
 pub const router = @import("router.zig");
 pub const transport = @import("transport.zig");
 pub const hpack = @import("hpack.zig");
@@ -78,6 +79,7 @@ test {
     _ = hpack;
     _ = h2;
     _ = h2load;
+    _ = grpcload;
     _ = conformance;
     _ = quic;
     _ = quic_tls;

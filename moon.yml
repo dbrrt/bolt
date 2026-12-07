@@ -122,3 +122,13 @@ tasks:
     description: HTTP/3 handshake sample. Not a ranking claim.
     options:
       cache: false
+
+  bench-grpc:
+    command: sh
+    args:
+      - bench/tasks/bench-grpc.sh
+    deps:
+      - build-release
+    description: Cleartext unary gRPC sample. Not a ranking claim.
+    options:
+      cache: false

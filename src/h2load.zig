@@ -183,6 +183,11 @@ fn h2Connection(
                 },
             }
         }
+        if (cursor > 0) {
+            const remain = rlen - cursor;
+            if (remain > 0) std.mem.copyForwards(u8, rbuf[0..remain], rbuf[cursor..rlen]);
+            rlen = remain;
+        }
         const t1 = Io.Clock.awake.now(io);
         if (t0.nanoseconds >= measure_from.nanoseconds and t1.nanoseconds <= stop_at.nanoseconds) {
             result.completed += good;

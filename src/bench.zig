@@ -20,6 +20,7 @@ pub fn main(init: std.process.Init) !void {
     var duration_s: u32 = 3;
     var protocol_h2 = false;
     var protocol_h3 = false;
+    var protocol_grpc = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -55,6 +56,8 @@ pub fn main(init: std.process.Init) !void {
                 protocol_h2 = true;
             } else if (std.mem.eql(u8, args[i], "h3")) {
                 protocol_h3 = true;
+            } else if (std.mem.eql(u8, args[i], "grpc")) {
+                protocol_grpc = true;
             } else return error.BadProtocol;
         } else {
             std.log.err("unknown argument: {s}", .{arg});
@@ -79,6 +82,22 @@ pub fn main(init: std.process.Init) !void {
             .{ name, "h3-plaintext-handshake", m.rps, m.p50_ms, m.p99_ms, m.errors },
         );
         try out.flush();
+        return;
+    }
+
+    if (protocol_grpc) {
+        const workloads_grpc = [_]struct { name: []const u8, depth: usize }{
+            .{ .name = "grpc-unary-keepalive", .depth = 1 },
+            .{ .name = "grpc-unary-multiplex", .depth = 8 },
+        };
+        for (workloads_grpc) |w| {
+            const m = try bolt.grpcload.run(gpa, io, addr, connections, warmup_s, duration_s, w.depth);
+            try out.print(
+                "{s:<16} {s:<24} {d:>10.0} req/s   p50 {d:>6.2} ms   p99 {d:>6.2} ms   errors {d}\n",
+                .{ name, w.name, m.rps, m.p50_ms, m.p99_ms, m.errors },
+            );
+            try out.flush();
+        }
         return;
     }
 
