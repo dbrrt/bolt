@@ -129,6 +129,6 @@ tasks:
       - bench/tasks/bench-grpc.sh
     deps:
       - build-release
-    description: Cleartext unary gRPC sample. Not a ranking claim.
+    description: Cleartext unary gRPC sample against grpc-go, tonic, and @grpc/grpc-js. Not a ranking claim.
     options:
       cache: false

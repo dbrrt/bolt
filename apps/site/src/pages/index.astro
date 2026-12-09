@@ -58,7 +58,7 @@ const sharedLead =
     <div class="wrap">
       <h1>One handler.<br class="h1-break" /> Borrowed request slices.</h1>
       <p class="lede">
-        bolt takes an IPv4 address, a port, and a handler. Parsing and writing use buffers the connection already owns.
+        Pass an IPv4 address, a port, and a handler.
       </p>
       <div class="actions">
         <a class="button" href="https://github.com/dbrrt/bolt">View on GitHub</a>
@@ -109,10 +109,10 @@ const sharedLead =
               </div>
             </div>
           </figure>
-          <p class="proof-note for-proto for-proto-h1">The default listener answers HTTP/1.1. <span class="mono">GET /plaintext</span> returns the 13-byte body.</p>
-          <p class="proof-note for-proto for-proto-h2">The same TCP listener accepts a cleartext HTTP/2 preface. No flag turns HTTP/2 on. A TLS client hello is refused.</p>
-          <p class="proof-note for-proto for-proto-h3"><span class="mono">http3</span> binds UDP with an ECDSA P-256 certificate. TCP on that port still answers HTTP/1.1 and HTTP/2.</p>
-          <p class="proof-note for-proto for-proto-grpc">One uncompressed <span class="mono">POST /Service/Method</span>. The handler sees the message bytes. The trailer <span class="mono">grpc-status</span> defaults to 0.</p>
+          <p class="proof-note for-proto for-proto-h1">The default listener answers HTTP/1.1.</p>
+          <p class="proof-note for-proto for-proto-h2">The same listener accepts cleartext HTTP/2. A TLS client hello is refused.</p>
+          <p class="proof-note for-proto for-proto-h3">Set <span class="mono">http3</span> with an ECDSA P-256 certificate to answer on UDP. TCP on that port still answers HTTP/1.1 and HTTP/2.</p>
+          <p class="proof-note for-proto for-proto-grpc">Set <span class="mono">grpc</span>. Write the reply as the handler body.</p>
         </div>
       </div>
     </div>
@@ -139,25 +139,21 @@ const sharedLead =
         <h2>HTTP/1.1 on this Mac</h2>
         <p class="section-lead">{sharedLead} A counted response is 200 and Hello, World!.</p>
         <BenchTable rows={h1Rows} columns={["Plain keep", "Doc keep", "Plain pipe", "Doc pipe"]} wide />
-        <p class="note">The command is <span class="mono">moon run bench</span>.</p>
       </div>
       <div class="for-proto for-proto-h2">
         <h2>HTTP/2 on this Mac</h2>
         <p class="section-lead">{sharedLead} A counted response is 200 and Hello, World!.</p>
         <BenchTable rows={h2Rows} columns={["Keep", "8 streams"]} />
-        <p class="note">The command is <span class="mono">moon run bench-h2</span>. <span class="mono">zig build rank -- --protocol h2</span> prints a measurement.</p>
       </div>
       <div class="for-proto for-proto-h3">
         <h2>HTTP/3 on this Mac</h2>
         <p class="section-lead">{sharedLead} A counted response is 200 and Hello, World!. Each stack uses its own client. quic-go recorded 1 error.</p>
         <BenchTable rows={h3Rows} columns={["Handshake"]} />
-        <p class="note">The command is <span class="mono">moon run bench-h3</span>. This is a handshake sample. <span class="mono">zig build rank -- --protocol h3</span> prints a measurement.</p>
       </div>
       <div class="for-proto for-proto-grpc">
         <h2>gRPC on this Mac</h2>
         <p class="section-lead">{sharedLead} A counted response is 200, Hello, World!, and grpc-status: 0.</p>
         <BenchTable rows={grpcRows} columns={["Keep", "8 calls"]} />
-        <p class="note">The command is <span class="mono">moon run bench-grpc</span>. <span class="mono">zig build rank</span> does not turn gRPC on.</p>
       </div>
     </div>
   </section>
@@ -165,12 +161,8 @@ const sharedLead =
   <section class="section" id="contract">
     <div class="wrap">
       <p class="label">How it works</p>
-      <h2>The handler sees a finished request.</h2>
+      <h2>The handler runs after framing succeeds.</h2>
       <ul class="facts">
-        <li>
-          <strong>Framing</strong>
-          <span>The handler runs after framing succeeds.</span>
-        </li>
         <li>
           <strong>Slices</strong>
           <span>Request slices stay valid until the handler returns.</span>
@@ -181,13 +173,13 @@ const sharedLead =
         </li>
         <li>
           <strong class="for-proto for-proto-h1">The connection</strong>
-          <span class="for-proto for-proto-h1">Keep-alive, pipelining, chunked bodies, and Expect: 100-continue are implemented.</span>
+          <span class="for-proto for-proto-h1">Keep-alive, pipelining, chunked bodies, and Expect: 100-continue work on the default listener.</span>
           <strong class="for-proto for-proto-h2">HTTP/2</strong>
-          <span class="for-proto for-proto-h2">Cleartext prior-knowledge HTTP/2 uses the same handler. A TLS client hello is refused.</span>
+          <span class="for-proto for-proto-h2">Cleartext HTTP/2 uses the same handler. A TLS client hello is refused.</span>
           <strong class="for-proto for-proto-h3">HTTP/3</strong>
-          <span class="for-proto for-proto-h3">QUIC is served only with http3. The default listener stays TCP.</span>
+          <span class="for-proto for-proto-h3">Set http3 to serve QUIC. TCP on that port still answers HTTP/1.1 and HTTP/2.</span>
           <strong class="for-proto for-proto-grpc">gRPC</strong>
-          <span class="for-proto for-proto-grpc">Unary gRPC is off unless grpc is set. The same call is served on HTTP/3 when http3 is set as well.</span>
+          <span class="for-proto for-proto-grpc">Set grpc for a unary call. Set http3 as well to serve that call on HTTP/3.</span>
         </li>
       </ul>
     </div>

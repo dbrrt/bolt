@@ -131,7 +131,7 @@ Handler contract: [`specs/001-fast-http-library/contracts/public-api.md`](specs/
 | `moon run bench -- [connections] [warmup] [duration]` | HTTP/1.1 sample. Defaults to 64, 1, 3 |
 | `moon run bench-h2 -- [connections] [warmup] [duration]` | Cleartext HTTP/2 sample |
 | `moon run bench-h3 -- [connections] [warmup] [duration]` | HTTP/3 handshake sample |
-| `moon run bench-grpc -- [connections] [warmup] [duration]` | Cleartext unary gRPC sample |
+| `moon run bench-grpc -- [connections] [warmup] [duration]` | Cleartext unary gRPC sample against grpc-go, tonic, and @grpc/grpc-js |
 | `moon run test` | Framing, pipelining, keep-alive, chunked bodies, smuggling rejection |
 | `moon run rank` | Linux ranking report ([contract](specs/001-fast-http-library/contracts/ranking.md)) |
 
@@ -177,9 +177,10 @@ Apple Silicon, 12 cores. 64 connections, 1s warmup, 3s. req/s. A counted respons
 
 | Target | keep | 8 calls |
 | --- | ---: | ---: |
-| **bolt** | **173,211** | **1,423,248** |
-| Go | 61,990 | 100,331 |
-| Node | 49,419 | 100,149 |
+| **bolt** | **179,818** | **1,428,139** |
+| tonic 0.14.9 | 160,722 | 365,595 |
+| grpc-go 1.85.0 | 141,012 | 421,325 |
+| @grpc/grpc-js 1.14.7 | 47,049 | 78,867 |
 
 </details>
 

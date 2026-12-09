@@ -8,9 +8,13 @@ cd "$root"
 sample_args "$@"
 
 echo "cleartext unary gRPC on HTTP/2, prior knowledge. Not a ranking claim." >&2
+echo "Libraries: grpc-go, tonic, @grpc/grpc-js. One client. Same call." >&2
 echo "POST /Greeter/SayHello. A sample counts when grpc-status is 0 and the message is Hello, World!." >&2
 
+load_cargo
 ( cd bench/grpcgo && go mod tidy && go build -o bolt-bench-grpc-go . )
+( cd bench/grpcjs && npm ci --silent )
+"$CARGO" build --release --quiet --manifest-path bench/tonic/Cargo.toml --target-dir bench/tonic/target
 
 rows=/tmp/bolt-grpc-rows.txt
 empty=/tmp/bolt-grpc-empty
@@ -45,8 +49,9 @@ run_target() {
 }
 
 run_target "bolt" 18093 ./zig-out/release/bin/bolt --grpc --port 18093
-run_target "go" 18094 ./bench/grpcgo/bolt-bench-grpc-go --port 18094
-run_target "node" 18095 node bench/node/grpcserver.mjs --port 18095
+run_target "grpc-go" 18094 ./bench/grpcgo/bolt-bench-grpc-go --port 18094
+run_target "tonic" 18096 ./bench/tonic/target/release/bolt-bench-tonic --port 18096
+run_target "grpc-js" 18095 node bench/grpcjs/server.mjs --port 18095
 
 echo
 python3 bench/h2table.py "$rows"

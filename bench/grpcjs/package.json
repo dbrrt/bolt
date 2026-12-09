@@ -1,0 +1,8 @@
+{
+  "name": "bolt-bench-grpc-js",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@grpc/grpc-js": "^1.12.0"
+  }
+}

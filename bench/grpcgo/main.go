@@ -1,22 +1,54 @@
 package main
 
 import (
-	"io"
+	"context"
+	"fmt"
 	"net"
-	"net/http"
 	"os"
 	"strconv"
 
-	"golang.org/x/net/http2"
+	"google.golang.org/grpc"
 )
+
+// rawCodec returns the handler bytes unchanged. application/grpc selects the
+// proto codec; ForceServerCodec keeps this process on the raw unary message
+// the sample counts: Hello, World!.
+type rawCodec struct{}
+
+func (rawCodec) Marshal(v any) ([]byte, error) {
+	switch b := v.(type) {
+	case []byte:
+		return b, nil
+	case *[]byte:
+		return *b, nil
+	default:
+		return nil, fmt.Errorf("raw codec: %T", v)
+	}
+}
+
+func (rawCodec) Unmarshal(data []byte, v any) error {
+	p, ok := v.(*[]byte)
+	if !ok {
+		return fmt.Errorf("raw codec: %T", v)
+	}
+	*p = append([]byte(nil), data...)
+	return nil
+}
+
+func (rawCodec) Name() string { return "proto" }
+
+func sayHello(_ any, _ context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+	var req []byte
+	if err := dec(&req); err != nil {
+		return nil, err
+	}
+	return []byte("Hello, World!"), nil
+}
 
 func main() {
 	addr := "127.0.0.1:18094"
 	for i := 1; i < len(os.Args); i++ {
-		if os.Args[i] == "--addr" && i+1 < len(os.Args) {
-			i++
-			addr = os.Args[i]
-		} else if os.Args[i] == "--port" && i+1 < len(os.Args) {
+		if os.Args[i] == "--port" && i+1 < len(os.Args) {
 			i++
 			port, err := strconv.Atoi(os.Args[i])
 			if err != nil {
@@ -25,29 +57,20 @@ func main() {
 			addr = "127.0.0.1:" + strconv.Itoa(port)
 		}
 	}
-	payload := append([]byte{0, 0, 0, 0, 13}, []byte("Hello, World!")...)
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/Greeter/SayHello" {
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = io.Copy(io.Discard, r.Body)
-		w.Header().Set("Trailer", "Grpc-Status")
-		w.Header().Set("Content-Type", "application/grpc")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(payload)
-		w.Header().Set("Grpc-Status", "0")
-	})
-	ln, err := net.Listen("tcp", addr)
+	lis, err := net.Listen("tcp", addr)
 	if err != nil {
 		os.Exit(1)
 	}
-	h2 := &http2.Server{}
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			os.Exit(1)
-		}
-		go h2.ServeConn(c, &http2.ServeConnOpts{Handler: handler})
+	srv := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}))
+	srv.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "Greeter",
+		HandlerType: (*interface{})(nil),
+		Methods: []grpc.MethodDesc{{
+			MethodName: "SayHello",
+			Handler:    sayHello,
+		}},
+	}, struct{}{})
+	if err := srv.Serve(lis); err != nil {
+		os.Exit(1)
 	}
 }
