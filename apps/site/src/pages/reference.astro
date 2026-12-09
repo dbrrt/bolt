@@ -43,11 +43,11 @@ import Base from "../layouts/Base.astro";
         <tr><td><span class="mono">idle_timeout_ms</span></td><td>60,000</td><td>Close a connection idle this long</td></tr>
         <tr><td><span class="mono">workers</span></td><td>one per CPU</td><td><span class="mono">null</span> uses the CPU count, capped at 128</td></tr>
         <tr><td><span class="mono">allow_extended_methods</span></td><td><span class="mono">false</span></td><td>Also accept PUT, DELETE, OPTIONS, and PATCH</td></tr>
-        <tr><td><span class="mono">max_concurrent_streams</span></td><td>128</td><td>HTTP/2 and HTTP/3 stream cap. Values above 128 are clamped</td></tr>
-        <tr><td><span class="mono">http3</span></td><td><span class="mono">false</span></td><td>Bind UDP and serve HTTP/3. TCP still serves HTTP/1.1 and HTTP/2</td></tr>
-        <tr><td><span class="mono">http3_cert_pem</span></td><td>empty</td><td>Caller-owned ECDSA P-256 certificate. Required when http3 is set</td></tr>
-        <tr><td><span class="mono">http3_key_pem</span></td><td>empty</td><td>Caller-owned key that matches the certificate. Required when http3 is set</td></tr>
-        <tr><td><span class="mono">grpc</span></td><td><span class="mono">false</span></td><td>Decode one unary gRPC message on HTTP/2, and on HTTP/3 when that is also set</td></tr>
+        <tr><td><span class="mono">max_concurrent_streams</span></td><td>128</td><td>Stream cap. Values above 128 are clamped</td></tr>
+        <tr><td><span class="mono">http3</span></td><td><span class="mono">false</span></td><td>Serve HTTP/3 on UDP. TCP stays up</td></tr>
+        <tr><td><span class="mono">http3_cert_pem</span></td><td>empty</td><td>ECDSA P-256 PEM. Required with http3</td></tr>
+        <tr><td><span class="mono">http3_key_pem</span></td><td>empty</td><td>Matching key. Required with http3</td></tr>
+        <tr><td><span class="mono">grpc</span></td><td><span class="mono">false</span></td><td>One unary call on HTTP/2 or HTTP/3</td></tr>
       </tbody>
     </table>
     <p><span class="mono">Backend</span> is <span class="mono">auto</span>, <span class="mono">poll</span>, <span class="mono">kqueue</span>, or <span class="mono">io_uring</span>. <span class="mono">auto</span> selects kqueue on macOS, io_uring on Linux, and poll elsewhere.</p>

@@ -41,7 +41,7 @@ export function structuredData(input: {
         codeRepository: "https://github.com/dbrrt/bolt",
         programmingLanguage: { "@type": "ComputerLanguage", name: "Zig" },
         license: "https://www.apache.org/licenses/LICENSE-2.0",
-        version: "0.0.0",
+        version: "0.0.1",
       },
       {
         "@type": "WebPage",

@@ -122,8 +122,8 @@ const sharedLead =
         <h2 class="install-title">Install</h2>
         <div class="terminal">
           <span class="term-label">Shell</span>
-          <button class="copy" type="button" data-copy={fetchCommand}>Copy</button>
           <code set:html={highlight(fetchCommand, "shell")} />
+          <button class="copy" type="button" data-copy={fetchCommand}>Copy</button>
         </div>
       </div>
     </div>

@@ -60,7 +60,8 @@ try server.run();`;
 
 export const h2Client = `curl --http2-prior-knowledge -sS http://127.0.0.1:8080/plaintext`;
 
-export const h3Limits = `var server = bolt.Server.init("127.0.0.1", 8080, &handler, .{
+export const h3Limits = `// cert_pem and key_pem are caller-owned ECDSA P-256 PEM.
+var server = bolt.Server.init("127.0.0.1", 8080, &handler, .{
     .http3 = true,
     .http3_cert_pem = cert_pem,
     .http3_key_pem = key_pem,
