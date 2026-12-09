@@ -18,10 +18,6 @@
 <a href="#benchmarks">Benchmarks</a>
 </p>
 
-You pass an IPv4 address, a port, and a handler to `Server.init`. bolt calls that handler when the bytes are one HTTP request, and answers 400 without calling it when they are not. The port speaks HTTP/1.1 and HTTP/2 in the clear (`http://` or `curl --http2-prior-knowledge`); a TLS handshake is closed.
-
-`build.zig.zon` is version `0.0.1`. `zig fetch --save` pins the commit it resolves.
-
 ## Install
 
 **Zig** 0.16.0 (`zig` on `PATH`). Tasks use [moon](https://moonrepo.dev) 2.6.8 (`moon` on `PATH`). With [proto](https://moonrepo.dev/proto), `.prototools` selects both.
@@ -84,6 +80,7 @@ curl -sS http://127.0.0.1:8080/document
 | Name | What it does |
 | --- | --- |
 | `Server` | Bind an IPv4 address, run one worker per CPU, stop from another thread |
+| `curl --http2-prior-knowledge` | HTTP/2 on that port, in the clear. A TLS handshake is closed |
 | `Request` | Method, target, version, headers, and the decoded body |
 | `Response` | Status, up to 32 headers, body, and an optional close |
 | `Router` | Comptime routes with `:param` and `*wildcard` segments |
