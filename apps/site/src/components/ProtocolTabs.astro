@@ -1,0 +1,36 @@
+---
+const protocols = [
+  { id: "h1", label: "HTTP/1" },
+  { id: "h2", label: "HTTP/2" },
+  { id: "h3", label: "HTTP/3" },
+  { id: "grpc", label: "gRPC" },
+];
+---
+
+<div class="proto-tabs" data-proto-tabs role="tablist" aria-label="Protocol">
+  {
+    protocols.map((protocol) => (
+      <button
+        type="button"
+        class="proto-tab"
+        role="tab"
+        data-proto-tab={protocol.id}
+        aria-selected={protocol.id === "h1" ? "true" : "false"}
+        tabindex={protocol.id === "h1" ? 0 : -1}
+        data-dock
+      >
+        {protocol.label}
+      </button>
+    ))
+  }
+</div>
+<script is:inline>
+  (() => {
+    const protocol = document.documentElement.dataset.protocol || "h1";
+    document.querySelectorAll("[data-proto-tab]").forEach((tab) => {
+      const on = tab.getAttribute("data-proto-tab") === protocol;
+      tab.setAttribute("aria-selected", on ? "true" : "false");
+      tab.tabIndex = on ? 0 : -1;
+    });
+  })();
+</script>

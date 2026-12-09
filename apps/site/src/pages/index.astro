@@ -2,19 +2,19 @@
 import BenchTable from "../components/BenchTable.astro";
 import CodeBlock from "../components/CodeBlock.astro";
 import ProtocolSwitch from "../components/ProtocolSwitch.astro";
+import ProtocolTabs from "../components/ProtocolTabs.astro";
 import Base from "../layouts/Base.astro";
 import { highlight } from "../lib/highlight";
 import { logos, type Logo } from "../lib/logos";
 import {
   fetchCommand,
-  grpcHandler,
   grpcWire,
-  h2Client,
-  h2Server,
-  h3Limits,
-  h3Run,
   h3Wire,
-  handler,
+  heroGrpc,
+  heroH2Client,
+  heroH2Server,
+  heroH3Limits,
+  heroHandler,
   plaintextWire,
 } from "../lib/samples";
 import { url } from "../lib/url";
@@ -64,47 +64,49 @@ const sharedLead =
         <a class="button" href="https://github.com/dbrrt/bolt">View on GitHub</a>
         <a class="button button-quiet" href={url("guide/")}>Read the guide</a>
       </div>
-      <ProtocolSwitch name="bolt-protocol-hero" />
       <div class="hero-grid">
         <div class="proof-wrap">
-          <figure class="proof for-proto for-proto-h1">
-            <CodeBlock label="Handler" copy={handler} code={highlight(handler, "zig")} />
-            <div class="pane night">
-              <div class="block-head">
-                <p class="pane-label">GET /plaintext</p>
-                <button class="copy" type="button" data-copy={plaintextWire}>Copy</button>
+          <figure class="proof">
+            <ProtocolTabs />
+            <div class="for-proto for-proto-h1">
+              <CodeBlock label="Handler" copy={heroHandler} code={highlight(heroHandler, "zig")} />
+              <div class="pane night">
+                <div class="block-head">
+                  <p class="pane-label">GET /plaintext</p>
+                  <button class="copy" type="button" data-copy={plaintextWire}>Copy</button>
+                </div>
+                <pre><code set:html={highlight(plaintextWire, "shell")} /></pre>
               </div>
-              <pre><code set:html={highlight(plaintextWire, "shell")} /></pre>
             </div>
-          </figure>
-          <figure class="proof for-proto for-proto-h2">
-            <CodeBlock label="Server" copy={h2Server} code={highlight(h2Server, "zig")} />
-            <div class="pane night">
-              <div class="block-head">
-                <p class="pane-label">Client</p>
-                <button class="copy" type="button" data-copy={h2Client}>Copy</button>
+            <div class="for-proto for-proto-h2">
+              <CodeBlock label="Server" copy={heroH2Server} code={highlight(heroH2Server, "zig")} />
+              <div class="pane night">
+                <div class="block-head">
+                  <p class="pane-label">Client</p>
+                  <button class="copy" type="button" data-copy={heroH2Client}>Copy</button>
+                </div>
+                <pre><code set:html={highlight(heroH2Client, "shell")} /></pre>
               </div>
-              <pre><code set:html={highlight(h2Client, "shell")} /></pre>
             </div>
-          </figure>
-          <figure class="proof for-proto for-proto-h3">
-            <CodeBlock label="Limits" copy={h3Limits} code={highlight(h3Limits, "zig")} />
-            <div class="pane night">
-              <div class="block-head">
-                <p class="pane-label">GET /plaintext</p>
-                <button class="copy" type="button" data-copy={h3Wire}>Copy</button>
+            <div class="for-proto for-proto-h3">
+              <CodeBlock label="Limits" copy={heroH3Limits} code={highlight(heroH3Limits, "zig")} />
+              <div class="pane night">
+                <div class="block-head">
+                  <p class="pane-label">GET /plaintext</p>
+                  <button class="copy" type="button" data-copy={h3Wire}>Copy</button>
+                </div>
+                <pre><code set:html={highlight(h3Wire, "shell")} /></pre>
               </div>
-              <pre><code set:html={highlight(h3Wire, "shell")} /></pre>
             </div>
-          </figure>
-          <figure class="proof for-proto for-proto-grpc">
-            <CodeBlock label="Handler" copy={grpcHandler} code={highlight(grpcHandler, "zig")} />
-            <div class="pane night">
-              <div class="block-head">
-                <p class="pane-label">Call</p>
-                <button class="copy" type="button" data-copy={grpcWire}>Copy</button>
+            <div class="for-proto for-proto-grpc">
+              <CodeBlock label="Handler" copy={heroGrpc} code={highlight(heroGrpc, "zig")} />
+              <div class="pane night">
+                <div class="block-head">
+                  <p class="pane-label">Call</p>
+                  <button class="copy" type="button" data-copy={grpcWire}>Copy</button>
+                </div>
+                <pre><code set:html={highlight(grpcWire, "shell")} /></pre>
               </div>
-              <pre><code set:html={highlight(grpcWire, "shell")} /></pre>
             </div>
           </figure>
           <p class="proof-note for-proto for-proto-h1">The default listener answers HTTP/1.1. <span class="mono">GET /plaintext</span> returns the 13-byte body.</p>

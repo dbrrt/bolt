@@ -1,12 +1,15 @@
 ---
+import CodeBlock from "../components/CodeBlock.astro";
 import DocsNav from "../components/DocsNav.astro";
 import Base from "../layouts/Base.astro";
+import { highlight } from "../lib/highlight";
+import { protoDefine } from "../lib/samples";
 
 ---
 
 <Base
   title="Reference — bolt"
-  description="Server, Request, Response, Router, and Limits, including HTTP/3 and unary gRPC."
+  description="Server, Request, Response, Router, Limits, and protobuf messages."
   mainClass="wrap guide"
 >
   <DocsNav page="reference" />
@@ -68,5 +71,27 @@ import Base from "../layouts/Base.astro";
       </tbody>
     </table>
     <p>A gRPC call that is missing <span class="mono">te: trailers</span> on HTTP/2 is 400 and does not run the handler. A gRPC framing failure keeps transport status 200 and sets the trailer <span class="mono">grpc-status</span> to 8 or 13.</p>
+
+    <h2 id="protobuf">Protobuf</h2>
+    <p>Describe your message as a struct and list each field in <span class="mono">proto</span>. bolt writes <span class="mono">decode</span> and <span class="mono">encode</span> for you.</p>
+    <CodeBlock label="Message" copy={protoDefine} code={highlight(protoDefine, "zig")} />
+    <p><span class="mono">decode</span> reads the bytes into the struct. Text and byte fields point at the buffer you passed in, so keep that buffer alive. Fields you left off the list are ignored. <span class="mono">encode</span> writes the struct into your own buffer and leaves out zeros and empty text. If the buffer is too small, you get <span class="mono">error.NoSpace</span>.</p>
+    <table>
+      <thead>
+        <tr><th>Helper</th><th>Zig type</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><span class="mono">string</span>, <span class="mono">bytes</span></td><td><span class="mono">[]const u8</span></td></tr>
+        <tr><td><span class="mono">boolean</span></td><td><span class="mono">bool</span></td></tr>
+        <tr><td><span class="mono">int32</span>, <span class="mono">sint32</span>, <span class="mono">sfixed32</span></td><td><span class="mono">i32</span></td></tr>
+        <tr><td><span class="mono">int64</span>, <span class="mono">sint64</span>, <span class="mono">sfixed64</span></td><td><span class="mono">i64</span></td></tr>
+        <tr><td><span class="mono">uint32</span>, <span class="mono">fixed32</span></td><td><span class="mono">u32</span></td></tr>
+        <tr><td><span class="mono">uint64</span>, <span class="mono">fixed64</span></td><td><span class="mono">u64</span></td></tr>
+        <tr><td><span class="mono">float</span></td><td><span class="mono">f32</span></td></tr>
+        <tr><td><span class="mono">double</span></td><td><span class="mono">f64</span></td></tr>
+        <tr><td><span class="mono">message</span></td><td>struct with <span class="mono">proto</span></td></tr>
+      </tbody>
+    </table>
+    <p>Give each field a name and a number, starting at 1. A nested message is another struct with its own <span class="mono">proto</span>. Lists are read by hand: call <span class="mono">Reader.next</span>, then read the packed values with <span class="mono">VarintList</span>, <span class="mono">Fixed32List</span>, or <span class="mono">Fixed64List</span>.</p>
   </article>
 </Base>

@@ -97,12 +97,35 @@ const jsonLd = structuredData({
           localStorage.setItem("bolt-theme", next);
         } catch {}
       });
+      const protoTabs = () => [...document.querySelectorAll<HTMLButtonElement>("[data-proto-tab]")];
+      const placeProtoTabs = () => {
+        const tabs = protoTabs();
+        let maxTop = 0;
+        let lead = Infinity;
+        tabs.forEach((tab) => {
+          maxTop = Math.max(maxTop, tab.offsetTop);
+          lead = Math.min(lead, tab.offsetLeft);
+        });
+        tabs.forEach((tab) => {
+          tab.toggleAttribute("data-dock", Math.abs(tab.offsetTop - maxTop) < 2);
+          tab.toggleAttribute("data-lead", tab.offsetLeft - lead < 2);
+        });
+      };
+      const markProtoTabs = (protocol: string) => {
+        protoTabs().forEach((tab) => {
+          const on = tab.dataset.protoTab === protocol;
+          tab.setAttribute("aria-selected", String(on));
+          tab.tabIndex = on ? 0 : -1;
+        });
+      };
       const applyProtocol = (value: string) => {
         const protocol = value === "h2" || value === "h3" || value === "grpc" ? value : "h1";
         document.documentElement.dataset.protocol = protocol;
         document.querySelectorAll<HTMLInputElement>("[data-protocol-input]").forEach((input) => {
           input.checked = input.value === protocol;
         });
+        markProtoTabs(protocol);
+        placeProtoTabs();
         try {
           localStorage.setItem("bolt-protocol", protocol);
         } catch {}
@@ -112,7 +135,30 @@ const jsonLd = structuredData({
           if (input.checked) applyProtocol(input.value);
         });
       });
-      if (document.querySelector("[data-protocol-input]")) applyProtocol(document.documentElement.dataset.protocol ?? "h1");
+      document.querySelector("[data-proto-tabs]")?.addEventListener("click", (event) => {
+        const tab = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-proto-tab]");
+        if (!tab?.dataset.protoTab) return;
+        applyProtocol(tab.dataset.protoTab);
+      });
+      document.querySelector("[data-proto-tabs]")?.addEventListener("keydown", (event) => {
+        const key = (event as KeyboardEvent).key;
+        if (key !== "ArrowRight" && key !== "ArrowLeft" && key !== "Home" && key !== "End") return;
+        const tabs = protoTabs();
+        const current = tabs.findIndex((tab) => tab.getAttribute("aria-selected") === "true");
+        if (current < 0) return;
+        event.preventDefault();
+        const next =
+          key === "ArrowRight" ? (current + 1) % tabs.length : key === "ArrowLeft" ? (current - 1 + tabs.length) % tabs.length : key === "Home" ? 0 : tabs.length - 1;
+        const tab = tabs[next];
+        if (!tab?.dataset.protoTab) return;
+        applyProtocol(tab.dataset.protoTab);
+        tab.focus();
+      });
+      if (document.querySelector("[data-protocol-input], [data-proto-tab]")) {
+        applyProtocol(document.documentElement.dataset.protocol ?? "h1");
+        window.addEventListener("resize", placeProtoTabs);
+        document.fonts?.ready.then(placeProtoTabs);
+      }
       document.querySelectorAll("[data-copy]").forEach((button) => {
         button.addEventListener("click", async () => {
           const text = button.getAttribute("data-copy");

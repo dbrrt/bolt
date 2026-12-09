@@ -33,6 +33,66 @@ pub fn main() !void {
     try server.run();
 }`;
 
+export const heroHandler = `fn handler(
+    req: *const bolt.Request,
+    resp: *bolt.Response,
+) void {
+    const plain = std.mem.eql(
+        u8,
+        req.target,
+        "/plaintext",
+    );
+    if (!plain) {
+        resp.status = 404;
+        return;
+    }
+    resp.setHeader(
+        "content-type",
+        "text/plain; charset=utf-8",
+    ) catch {};
+    resp.body = "Hello, World!";
+}`;
+
+export const heroH2Server = `var server = bolt.Server.init(
+    "127.0.0.1",
+    8080,
+    &handler,
+    .{},
+);
+try server.run();`;
+
+export const heroH2Client = `curl --http2-prior-knowledge \\
+  -sS http://127.0.0.1:8080/plaintext`;
+
+export const heroH3Limits = `var server = bolt.Server.init(
+    "127.0.0.1",
+    8080,
+    &handler,
+    .{
+        .http3 = true,
+        .http3_cert_pem = cert_pem,
+        .http3_key_pem = key_pem,
+    },
+);
+try server.run();`;
+
+export const heroGrpc = `fn handler(
+    req: *const bolt.Request,
+    resp: *bolt.Response,
+) void {
+    const hello = req.method == .POST and
+        std.mem.eql(
+            u8,
+            req.target,
+            "/Greeter/SayHello",
+        );
+    if (!hello) {
+        resp.status = 404;
+        return;
+    }
+    resp.body = "Hello, World!";
+}`;
+
 export const plaintextWire = `HTTP/1.1 200 OK
 content-type: text/plain; charset=utf-8
 content-length: 13
@@ -96,3 +156,53 @@ grpc-status: 0
 Hello, World!`;
 
 export const grpcRun = `zig build run -Doptimize=ReleaseFast -- --grpc`;
+
+export const protobufSample = `const Hello = struct {
+    name: []const u8 = "",
+    pub const proto = .{
+        bolt.protobuf.string("name", 1),
+    };
+};
+
+fn handler(req: *const bolt.Request, resp: *bolt.Response) void {
+    if (req.method != .POST or !std.mem.eql(u8, req.target, "/Greeter/SayHello")) {
+        resp.status = 404;
+        resp.body = "not found\\n";
+        return;
+    }
+    var incoming: Hello = .{};
+    bolt.protobuf.decode(Hello, req.body, &incoming) catch {
+        resp.status = 400;
+        return;
+    };
+    var greeting: [64]u8 = undefined;
+    const text = std.fmt.bufPrint(&greeting, "Hello, {s}!", .{incoming.name}) catch {
+        resp.status = 500;
+        return;
+    };
+    var reply: Hello = .{ .name = text };
+    const n = bolt.protobuf.encode(Hello, &reply, resp.scratch) catch {
+        resp.status = 500;
+        return;
+    };
+    resp.body = resp.scratch[0..n];
+}`;
+
+export const protoDefine = `const Hello = struct {
+    name: []const u8 = "",
+    id: i32 = 0,
+    pub const proto = .{
+        bolt.protobuf.string("name", 1),
+        bolt.protobuf.int32("id", 2),
+    };
+};
+
+var msg: Hello = .{};
+try bolt.protobuf.decode(Hello, body, &msg);
+const n = try bolt.protobuf.encode(Hello, &msg, buf);`;
+
+export const protobufWire = `1: bolt
+0a 04 62 6f 6c 74
+
+1: Hello, bolt!
+0a 0c 48 65 6c 6c 6f 2c 20 62 6f 6c 74 21`;

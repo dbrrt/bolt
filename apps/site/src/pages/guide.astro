@@ -8,6 +8,8 @@ import {
   fetchCommand,
   grpcHandler,
   grpcRun,
+  protobufSample,
+  protobufWire,
   h2Client,
   h3Limits,
   h3Run,
@@ -98,6 +100,11 @@ curl -sS http://127.0.0.1:8080/document`;
     <CodeBlock label="Handler" copy={grpcHandler} code={highlight(grpcHandler, "zig")} />
     <CodeBlock label="Shell" copy={grpcRun} code={highlight(grpcRun, "shell")} />
     <p>The local sample is <span class="mono">moon run bench-grpc</span>. A counted response is 200, <span class="mono">Hello, World!</span>, and <span class="mono">grpc-status: 0</span>.</p>
+
+    <h3 id="protobuf">Protobuf</h3>
+    <p>List the fields in <span class="mono">proto</span>. bolt writes <span class="mono">decode</span> and <span class="mono">encode</span> for you. This handler reads the name and writes <span class="mono">Hello, name!</span> into <span class="mono">resp.scratch</span>.</p>
+    <CodeBlock label="Handler" copy={protobufSample} code={highlight(protobufSample, "zig")} />
+    <CodeBlock label="Messages" copy={protobufWire} code={highlight(protobufWire, "shell")} />
 
     <h2 id="build">Build</h2>
     <p>Zig 0.16.0 is the <span class="mono">minimum_zig_version</span> in <span class="mono">build.zig.zon</span>. Run the tasks with moon 2.</p>

@@ -18,6 +18,7 @@ pub const quic = @import("quic.zig");
 pub const quic_tls = @import("quic_tls.zig");
 pub const qpack = @import("qpack.zig");
 pub const h3 = @import("h3.zig");
+pub const protobuf = @import("protobuf.zig");
 pub const conformance = @import("conformance.zig");
 
 pub const Server = server.Server;
@@ -86,6 +87,7 @@ test {
     _ = qpack;
     _ = h3;
     _ = @import("grpc.zig");
+    _ = protobuf;
     _ = @import("h3_test_client.zig");
     _ = @import("h3_fixture.zig");
 }
