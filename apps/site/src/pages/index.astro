@@ -68,7 +68,7 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
 >
   <section class="hero">
     <div class="wrap">
-      <h1>Blazing fast HTTP<br class="h1-break" /> and gRPC framework <span class="h1-for">for <svg class="zig-logo" viewBox="0 0 400 140" role="img" aria-label="Zig"><g fill="#f7a41d"><polygon points="46,22 28,44 19,30"/><polygon points="46,22 33,33 28,44 22,44 22,95 31,95 20,100 12,117 0,117 0,22"/><polygon points="31,95 12,117 4,106"/><polygon points="56,22 62,36 37,44"/><polygon points="56,22 111,22 111,44 37,44 56,32"/><polygon points="116,95 97,117 90,104"/><polygon points="116,95 100,104 97,117 42,117 42,95"/><polygon points="150,0 52,117 3,140 101,22"/><polygon points="141,22 140,40 122,45"/><polygon points="153,22 153,117 106,117 120,105 125,95 131,95 131,45 122,45 132,36 141,22"/><polygon points="125,95 130,110 106,117"/></g><g class="zig-word"><polygon points="260,22 260,37 229,40 177,40 177,22"/><polygon points="260,37 207,99 207,103 176,103 229,40 229,37"/><polygon points="261,99 261,117 176,117 176,103 206,99"/><rect x="272" y="22" width="22" height="95"/><polygon points="394,67 394,106 376,106 376,81 360,70 346,67"/><polygon points="360,68 376,81 346,67"/><path d="M394,106c-10.2,7.3-24,12-37.7,12c-29,0-51.1-20.8-51.1-48.3c0-27.3,22.5-48.1,52-48.1c14.3,0,29.2,5.5,38.9,14l-13,15c-7.1-6.3-16.8-10-25.9-10c-17,0-30.2,12.9-30.2,29.5c0,16.8,13.3,29.6,30.3,29.6c5.7,0,12.8-2.3,19-5.5L394,106z"/></g></svg></span></h1>
+      <h1>Blazing fast HTTP<br class="h1-break" /> and gRPC framework <span class="h1-for">for <span class="zig-name"><svg class="zig-logo" viewBox="0 0 153 140" aria-hidden="true"><g fill="#f7a41d"><polygon points="46,22 28,44 19,30"/><polygon points="46,22 33,33 28,44 22,44 22,95 31,95 20,100 12,117 0,117 0,22"/><polygon points="31,95 12,117 4,106"/><polygon points="56,22 62,36 37,44"/><polygon points="56,22 111,22 111,44 37,44 56,32"/><polygon points="116,95 97,117 90,104"/><polygon points="116,95 100,104 97,117 42,117 42,95"/><polygon points="150,0 52,117 3,140 101,22"/><polygon points="141,22 140,40 122,45"/><polygon points="153,22 153,117 106,117 120,105 125,95 131,95 131,45 122,45 132,36 141,22"/><polygon points="125,95 130,110 106,117"/></g></svg><span class="zig-ig" aria-hidden="true">IG</span><span class="sr-only">Zig</span></span></span></h1>
       <div class="actions">
         <a class="button" href="https://github.com/dbrrt/bolt">View on GitHub</a>
         <a class="button button-quiet" href={url("guide/")}>Read the guide</a>
@@ -169,25 +169,23 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
   <section class="section" id="contract">
     <div class="wrap">
       <p class="label">How it works</p>
-      <h2>Bind a port. Clients call it.</h2>
+      <h2>One server for the protocols you ship.</h2>
       <ul class="facts">
         <li>
-          <strong>The port</strong>
-          <span>HTTP/1.1 and HTTP/2 answer on the address you choose.</span>
+          <strong>Protocols supported</strong>
+          <span>HTTP/1.1 and HTTP/2 answer on the port you bind. Add a certificate for HTTP/3. Turn gRPC on for a call.</span>
         </li>
         <li>
-          <strong>Routes</strong>
-          <span>A path can be fixed, take a parameter, or catch what follows.</span>
+          <strong>Portable</strong>
+          <span>The same server runs on macOS and Linux.</span>
         </li>
         <li>
-          <strong class="for-proto for-proto-h1">Ready to call</strong>
-          <span class="for-proto for-proto-h1">Start the server and request a path. An unknown path is 404.</span>
-          <strong class="for-proto for-proto-h2">Already on</strong>
-          <span class="for-proto for-proto-h2">HTTP/2 answers on that same port. There is no extra switch.</span>
-          <strong class="for-proto for-proto-h3">Add a certificate</strong>
-          <span class="for-proto for-proto-h3">HTTP/3 answers on that port. HTTP/1.1 and HTTP/2 stay on.</span>
-          <strong class="for-proto for-proto-grpc">Turn on a call</strong>
-          <span class="for-proto for-proto-grpc">A gRPC call reads the message and writes the reply.</span>
+          <strong>Custom router</strong>
+          <span>A path can be fixed, take a parameter, or catch the rest.</span>
+        </li>
+        <li>
+          <strong>Authentication</strong>
+          <span>Send the bearer token to Authdog. A missing token is 401.</span>
         </li>
       </ul>
     </div>

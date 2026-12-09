@@ -237,14 +237,15 @@ h1 {
 }
 .h1-break { display: block; }
 .h1-for { white-space: nowrap; }
+.zig-name { white-space: nowrap; }
 .zig-logo {
   display: inline-block;
-  height: 1.05em;
-  width: calc(1.05em * 400 / 140);
-  margin-inline-start: 0.22em;
-  vertical-align: -0.17em;
+  height: 0.92em;
+  width: calc(0.92em * 153 / 140);
+  margin-inline: 0.12em 0.08em;
+  vertical-align: -0.22em;
 }
-.zig-logo .zig-word { fill: currentColor; }
+.zig-ig { letter-spacing: -0.04em; }
 .actions {
   display: flex;
   flex-wrap: wrap;

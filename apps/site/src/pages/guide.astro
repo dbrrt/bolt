@@ -6,6 +6,8 @@ import { highlight } from "../lib/highlight";
 import {
   buildZig,
   fetchCommand,
+  authHandler,
+  authProto,
   grpcHandler,
   grpcRun,
   heroHello,
@@ -49,7 +51,7 @@ curl -sS http://127.0.0.1:8080/document`;
 
     <h2 id="handler">Handler</h2>
     <p>
-      <span class="mono">run</span> binds and blocks. <span class="mono">listen</span> returns <span class="mono">error.BadAddress</span> or <span class="mono">error.AddressInUse</span> when the port cannot be taken. <span class="mono">stop</span>, from another thread, makes <span class="mono">run</span> return.
+      <span class="mono">run</span> listens until you stop it. A bad address, or a port already in use, keeps the server from starting. <span class="mono">stop</span>, from another thread, makes <span class="mono">run</span> return.
     </p>
     <CodeBlock label="main.zig" copy={handler} code={highlight(handler, "zig")} />
     <CodeBlock label="Shell" copy={`${dev}\n${curls}`} code={highlight(`${dev}\n${curls}`, "shell")} />
@@ -61,6 +63,11 @@ curl -sS http://127.0.0.1:8080/document`;
       <span class="mono">Router</span> matches a static segment, then <span class="mono">:param</span>, then a trailing <span class="mono">*wildcard</span>. <span class="mono">HEAD</span> on a <span class="mono">GET</span> route runs the <span class="mono">GET</span> handler. An unknown path is 404. A known path with the wrong method is 405.
     </p>
     <CodeBlock label="Routes" copy={routerSample} code={highlight(routerSample, "zig")} />
+
+    <h2 id="authentication">Authentication</h2>
+    <p>Send the bearer token to Authdog at <span class="mono">POST /auth.v1.AuthService/UserInfo</span>. Authdog returns the user. A missing token is 401.</p>
+    <CodeBlock label="auth.proto" copy={authProto} code={highlight(authProto, "proto")} />
+    <CodeBlock label="Handler" copy={authHandler} code={highlight(authHandler, "zig")} />
 
     <h2 id="limits">Limits</h2>
     <p>With default limits the handler sees <span class="mono">GET</span>, <span class="mono">HEAD</span>, and <span class="mono">POST</span>. <span class="mono">allow_extended_methods</span> also admits <span class="mono">PUT</span>, <span class="mono">DELETE</span>, <span class="mono">OPTIONS</span>, and <span class="mono">PATCH</span>.</p>
@@ -77,7 +84,7 @@ curl -sS http://127.0.0.1:8080/document`;
         <tr><td><span class="mono">allow_extended_methods</span></td><td><span class="mono">false</span></td><td>Also accept PUT, DELETE, OPTIONS, and PATCH</td></tr>
       </tbody>
     </table>
-    <p><span class="mono">server.backend</span> defaults to <span class="mono">auto</span>: kqueue on macOS, io_uring on Linux, poll elsewhere. The included binary accepts <span class="mono">--address</span> (<span class="mono">127.0.0.1</span>), <span class="mono">--port</span> (<span class="mono">8080</span>), and <span class="mono">--backend</span> (<span class="mono">auto</span>).</p>
+    <p>The included binary listens on <span class="mono">127.0.0.1:8080</span>. Pass <span class="mono">--address</span> and <span class="mono">--port</span> to change that.</p>
 
     <h2 id="protocols">Protocols</h2>
     <p>HTTP/1.1 and HTTP/2 share the same server. HTTP/3 and gRPC stay off until you turn them on.</p>
@@ -92,17 +99,17 @@ curl -sS http://127.0.0.1:8080/document`;
     <p>The body is still <span class="mono">Hello, World!</span>. The local sample is <span class="mono">moon run bench-h2</span>.</p>
 
     <h3 id="http3">HTTP/3</h3>
-    <p><span class="mono">http3</span> binds one UDP socket on the TCP port. <span class="mono">http3_cert_pem</span> and <span class="mono">http3_key_pem</span> are caller-owned ECDSA P-256 PEM. Empty or mismatched bytes fail in <span class="mono">listen</span> with <span class="mono">error.Crypto</span>. The TCP listener stays up. <span class="mono">:scheme</span> must be <span class="mono">https</span>.</p>
+    <p>Pass a certificate and a key, and HTTP/3 answers on that port. HTTP/1.1 and HTTP/2 stay available. A missing or mismatched certificate keeps the server from starting.</p>
     <CodeBlock label="Limits" copy={h3Limits} code={highlight(h3Limits, "zig")} />
     <p>The included binary reads <span class="mono">src/fixtures/http3_cert.pem</span> and <span class="mono">src/fixtures/http3_key.pem</span> when you pass <span class="mono">--http3</span>.</p>
     <CodeBlock label="Shell" copy={h3Run} code={highlight(h3Run, "shell")} />
-    <p><span class="mono">moon run bench-h3</span> is a handshake sample. Each stack uses its own client. <span class="mono">zig build rank -- --protocol h3</span> prints a measurement.</p>
+    <p><span class="mono">moon run bench-h3</span> is the local HTTP/3 sample. Each stack uses its own client. <span class="mono">zig build rank -- --protocol h3</span> prints a measurement.</p>
 
     <h3 id="grpc">gRPC</h3>
-    <p><span class="mono">grpc</span> serves one call on HTTP/2. The path is <span class="mono">POST /Service/Method</span>. The handler writes the reply, and <span class="mono">grpc-status</span> defaults to 0. The same call is served on HTTP/3 when <span class="mono">http3</span> is set as well.</p>
+    <p>Turn gRPC on and one call answers at <span class="mono">POST /Service/Method</span>. You write the reply. The same call answers on HTTP/3 when that is on too.</p>
     <CodeBlock label="Handler" copy={grpcHandler} code={highlight(grpcHandler, "zig")} />
     <CodeBlock label="Shell" copy={grpcRun} code={highlight(grpcRun, "shell")} />
-    <p>The local sample is <span class="mono">moon run bench-grpc</span>. A counted response is 200, <span class="mono">Hello, World!</span>, and <span class="mono">grpc-status: 0</span>.</p>
+    <p>The local sample is <span class="mono">moon run bench-grpc</span>. It answers <span class="mono">Hello, World!</span>.</p>
 
     <h3 id="protobuf">Protobuf</h3>
     <p>Name the message in a .proto file, or on the struct. The handler decodes the request, reads the fields, and encodes the reply.</p>
@@ -166,7 +173,7 @@ curl -sS http://127.0.0.1:8080/document`;
         <tr><td><span class="mono">moon run test</span></td><td>Framing, pipelining, keep-alive, chunked bodies, smuggling rejection</td></tr>
         <tr><td><span class="mono">moon run bench</span></td><td>HTTP/1.1 sample. Defaults to 64 connections, 1s warmup, 3s</td></tr>
         <tr><td><span class="mono">moon run bench-h2</span></td><td>HTTP/2 sample</td></tr>
-        <tr><td><span class="mono">moon run bench-h3</span></td><td>HTTP/3 handshake sample. Each stack uses its own client</td></tr>
+        <tr><td><span class="mono">moon run bench-h3</span></td><td>HTTP/3 sample. Each stack uses its own client</td></tr>
         <tr><td><span class="mono">moon run bench-grpc</span></td><td>gRPC sample</td></tr>
         <tr><td><span class="mono">moon run rank</span></td><td>Linux ranking report</td></tr>
       </tbody>

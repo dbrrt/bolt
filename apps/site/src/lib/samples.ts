@@ -164,8 +164,7 @@ try server.run();`;
 
 export const h2Client = `curl --http2-prior-knowledge -sS http://127.0.0.1:8080/plaintext`;
 
-export const h3Limits = `// cert_pem and key_pem are caller-owned ECDSA P-256 PEM.
-var server = bolt.Server.init("127.0.0.1", 8080, &handler, .{
+export const h3Limits = `var server = bolt.Server.init("127.0.0.1", 8080, &handler, .{
     .http3 = true,
     .http3_cert_pem = cert_pem,
     .http3_key_pem = key_pem,
@@ -200,6 +199,42 @@ grpc-status: 0
 Hello, bolt!`;
 
 export const grpcRun = `zig build run -Doptimize=ReleaseFast -- --grpc`;
+
+export const authProto = `syntax = "proto3";
+
+package auth.v1;
+
+service AuthService {
+  rpc UserInfo (UserInfoRequest)
+      returns (UserInfoResponse);
+}
+
+message UserInfoRequest {}
+
+message UserInfoResponse {
+  string id = 1;
+  string display_name = 2;
+  string email = 3;
+  bool active = 4;
+}`;
+
+export const authHandler = `fn handler(
+    req: *const bolt.Request,
+    resp: *bolt.Response,
+) void {
+    const auth = req.header("authorization") orelse {
+        resp.status = 401;
+        resp.body = "unauthorized\\n";
+        return;
+    };
+    if (!std.mem.startsWith(u8, auth, "Bearer ")) {
+        resp.status = 401;
+        resp.body = "unauthorized\\n";
+        return;
+    }
+
+    resp.body = "Hello, World!";
+}`;
 
 export const protobufFromFile = `const Hello = @import("hello.zig").Hello;
 
