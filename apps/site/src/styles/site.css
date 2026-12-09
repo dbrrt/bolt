@@ -209,13 +209,6 @@ h1 {
   letter-spacing: -0.045em;
 }
 .h1-break { display: none; }
-.lede {
-  max-width: 38rem;
-  margin: 1.65rem auto 0;
-  color: var(--ink-soft);
-  font-size: 1.125rem;
-  line-height: 1.5;
-}
 .actions {
   display: flex;
   flex-wrap: wrap;
@@ -671,7 +664,6 @@ html[data-protocol="grpc"] .proto-opt[data-protocol="grpc"] {
   .hero { padding: 0.7rem 0 0.85rem; min-height: 0; }
   .hero h1 { max-width: none; font-size: 2.05rem; line-height: 1.02; }
   .h1-break { display: block; }
-  .lede { margin-top: 0.4rem; font-size: 1rem; line-height: 1.4; }
   .hero .actions {
     display: grid;
     grid-template-columns: 1fr 1fr;

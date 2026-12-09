@@ -52,14 +52,11 @@ const sharedLead =
 
 <Base
   title="bolt — HTTP server for Zig"
-  description="HTTP server library for Zig. One handler for HTTP/1.1, cleartext HTTP/2, optional HTTP/3, and optional unary gRPC."
+  description="Pass an address, a port, and a handler. It runs for one HTTP request and answers 400 otherwise. HTTP/1.1 and HTTP/2 in the clear; a TLS handshake is closed."
 >
   <section class="hero">
     <div class="wrap">
-      <h1>One handler.<br class="h1-break" /> Borrowed request slices.</h1>
-      <p class="lede">
-        Pass an IPv4 address, a port, and a handler.
-      </p>
+      <h1>Serve HTTP<br class="h1-break" /> from one handler.</h1>
       <div class="actions">
         <a class="button" href="https://github.com/dbrrt/bolt">View on GitHub</a>
         <a class="button button-quiet" href={url("guide/")}>Read the guide</a>
@@ -109,8 +106,8 @@ const sharedLead =
               </div>
             </div>
           </figure>
-          <p class="proof-note for-proto for-proto-h1">The default listener answers HTTP/1.1.</p>
-          <p class="proof-note for-proto for-proto-h2">The same listener accepts cleartext HTTP/2. A TLS client hello is refused.</p>
+          <p class="proof-note for-proto for-proto-h1">The handler runs when the bytes are one HTTP request, and the status is 400 when they are not.</p>
+          <p class="proof-note for-proto for-proto-h2">The same handler answers HTTP/2 in the clear. A TLS handshake is closed.</p>
           <p class="proof-note for-proto for-proto-h3">Set <span class="mono">http3</span> with an ECDSA P-256 certificate to answer on UDP. TCP on that port still answers HTTP/1.1 and HTTP/2.</p>
           <p class="proof-note for-proto for-proto-grpc">Set <span class="mono">grpc</span>. Write the reply as the handler body.</p>
         </div>
@@ -161,11 +158,11 @@ const sharedLead =
   <section class="section" id="contract">
     <div class="wrap">
       <p class="label">How it works</p>
-      <h2>The handler runs after framing succeeds.</h2>
+      <h2>The handler runs for one HTTP request.</h2>
       <ul class="facts">
         <li>
-          <strong>Slices</strong>
-          <span>Request slices stay valid until the handler returns.</span>
+          <strong>Request bytes</strong>
+          <span>They stay valid until the handler returns.</span>
         </li>
         <li>
           <strong>The loop</strong>
@@ -175,7 +172,7 @@ const sharedLead =
           <strong class="for-proto for-proto-h1">The connection</strong>
           <span class="for-proto for-proto-h1">Keep-alive, pipelining, chunked bodies, and Expect: 100-continue work on the default listener.</span>
           <strong class="for-proto for-proto-h2">HTTP/2</strong>
-          <span class="for-proto for-proto-h2">Cleartext HTTP/2 uses the same handler. A TLS client hello is refused.</span>
+          <span class="for-proto for-proto-h2">HTTP/2 in the clear uses the same handler. A TLS handshake is closed.</span>
           <strong class="for-proto for-proto-h3">HTTP/3</strong>
           <span class="for-proto for-proto-h3">Set http3 to serve QUIC. TCP on that port still answers HTTP/1.1 and HTTP/2.</span>
           <strong class="for-proto for-proto-grpc">gRPC</strong>

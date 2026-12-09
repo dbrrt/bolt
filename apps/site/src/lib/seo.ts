@@ -1,5 +1,5 @@
 const product =
-  "HTTP/1.1 server library for Zig. One handler, borrowed request slices, and strict RFC 9110 / RFC 9112 framing.";
+  "Pass an address, a port, and a handler. It runs for one HTTP request and answers 400 otherwise. HTTP/1.1 and HTTP/2 in the clear; a TLS handshake is closed.";
 
 /** Absolute public URL for this page, without a query string or hash. */
 export function absolutePage(site: URL, pathname: string): string {

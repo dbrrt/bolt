@@ -1,7 +1,7 @@
 <h1 align="center">bolt</h1>
 
 <p align="center">
-<b>One handler. Borrowed request slices.</b>
+<b>Serve HTTP from one handler.</b>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 <a href="#benchmarks">Benchmarks</a>
 </p>
 
-[bolt](https://github.com/dbrrt/bolt) takes an IPv4 address, a port, and a handler, and rejects ambiguous RFC 9110 / RFC 9112 framing before that handler runs. The listener serves HTTP/1.1 and cleartext prior-knowledge HTTP/2, and refuses a TLS client hello.
+You pass an IPv4 address, a port, and a handler to `Server.init`. bolt calls that handler when the bytes are one HTTP request, and answers 400 without calling it when they are not. The port speaks HTTP/1.1 and HTTP/2 in the clear (`http://` or `curl --http2-prior-knowledge`); a TLS handshake is closed.
 
 `build.zig.zon` is version `0.0.1`. `zig fetch --save` pins the commit it resolves.
 
@@ -95,11 +95,11 @@ curl -sS http://127.0.0.1:8080/document
 fn handle(req: *const bolt.Request, resp: *bolt.Response) void
 ```
 
-Parsing and writing use buffers the connection already owns. Keep-alive, pipelining, chunked bodies, and `Expect: 100-continue` are implemented. The handler runs only after framing succeeds. bolt then writes the status line, headers, `Content-Length` (or `Transfer-Encoding: chunked`), and `Connection`. Header values and `resp.body` must still be valid for that copy. `formatBody` uses a 512-byte scratch buffer. The 33rd `setHeader` returns `error.TooManyHeaders` and the connection closes. `req.header(name)` is case-insensitive. `req.path()` drops the query. `req.query()` is the raw query when present. Request slices die when the handler returns.
+Parsing and writing use buffers the connection already owns. Keep-alive, pipelining, chunked bodies, and `Expect: 100-continue` are implemented. The handler runs only when the request is one HTTP message. bolt then writes the status line, headers, `Content-Length` (or `Transfer-Encoding: chunked`), and `Connection`. Header values and `resp.body` must still be valid for that copy. `formatBody` uses a 512-byte scratch buffer. The 33rd `setHeader` returns `error.TooManyHeaders` and the connection closes. `req.header(name)` is case-insensitive. `req.path()` drops the query. `req.query()` is the raw query when present. Request slices die when the handler returns.
 
 `Router` matches a static segment, then `:param`, then a trailing `*wildcard`. `HEAD` on a `GET` route runs the `GET` handler. An unknown path is 404. A known path with the wrong method is 405. With default limits the handler sees `GET`, `HEAD`, and `POST`. `allow_extended_methods` also admits `PUT`, `DELETE`, `OPTIONS`, and `PATCH`.
 
-Rejected requests are `400` (framing), `405` (method), `413` (body), `417` (expectation), or `431` (headers).
+Rejected requests are `400` when the bytes are not one HTTP message, `405` for the method, `413` for the body, `417` for the expectation, or `431` for the headers.
 
 Handler contract: [`specs/001-fast-http-library/contracts/public-api.md`](specs/001-fast-http-library/contracts/public-api.md). Framing: [`specs/001-fast-http-library/contracts/framing.md`](specs/001-fast-http-library/contracts/framing.md).
 
