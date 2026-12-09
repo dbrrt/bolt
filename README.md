@@ -141,10 +141,11 @@ A cell is requests per second from one local run of a 200 `Hello, World!`, and t
 
 | Target | keep | 8 calls |
 | --- | ---: | ---: |
-| **bolt** | **179,818** | **1,428,139** |
-| tonic 0.14.9 | 160,722 | 365,595 |
-| grpc-go 1.85.0 | 141,012 | 421,325 |
-| @grpc/grpc-js 1.14.7 | 47,049 | 78,867 |
+| **bolt** | **175,987** | **1,403,259** |
+| tonic 0.14.9 | 153,072 | 365,531 |
+| grpc-go 1.85.0 | 133,986 | 411,696 |
+| kotlinx-rpc 0.11.0-grpc-190 | 55,568 | 64,339 |
+| @grpc/grpc-js 1.14.7 | 45,077 | 70,227 |
 
 </details>
 

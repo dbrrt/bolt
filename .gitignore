@@ -17,3 +17,5 @@ bench/h3go/bolt-bench-h3-go
 bench/grpcgo/bolt-bench-grpc-go
 bench/grpcjs/node_modules/
 bench/tonic/target/
+bench/kxrpc/.gradle/
+bench/kxrpc/build/
