@@ -322,6 +322,7 @@ h1 {
   background: var(--night);
   border-left: 1px solid var(--line);
 }
+.proof .pane.night pre { white-space: pre-wrap; overflow-x: hidden; }
 .pane-label {
   margin: 0;
   font-size: 0.8rem;
