@@ -4,7 +4,6 @@ import type { Logo } from "../lib/logos";
 interface Row {
   name: string;
   logo: Logo;
-  language: string;
   times: string[];
 }
 
@@ -32,7 +31,6 @@ function barWidth(value: string): string {
     <thead>
       <tr>
         <th>Target</th>
-        <th class="lang">Language</th>
         {columns.map((column) => <th class:list={["num-col", { desk: wide }]}>{column}</th>)}
         {
           wide && (
@@ -56,7 +54,6 @@ function barWidth(value: string): string {
                 {row.name}
               </span>
             </th>
-            <td class="lang">{row.language}</td>
             {
               wide ? (
                 <>

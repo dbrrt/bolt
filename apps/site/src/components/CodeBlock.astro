@@ -1,4 +1,6 @@
 ---
+import FileMark from "./FileMark.astro";
+
 interface Props {
   label?: string;
   copy?: string;
@@ -13,7 +15,12 @@ const { label, copy, code, night = false } = Astro.props;
   {
     (label || copy) && (
       <div class="block-head">
-        {label && <p class="pane-label">{label}</p>}
+        {label && (
+          <p class="pane-label">
+            <FileMark name={label} />
+            {label}
+          </p>
+        )}
         {copy && (
           <button class="copy" type="button" data-copy={copy}>
             Copy

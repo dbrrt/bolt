@@ -8,6 +8,9 @@ import {
   fetchCommand,
   grpcHandler,
   grpcRun,
+  heroHello,
+  heroProto,
+  protobufFromFile,
   protobufSample,
   protobufWire,
   h2Client,
@@ -26,7 +29,7 @@ curl -sS http://127.0.0.1:8080/document`;
 
 <Base
   title="Guide — bolt"
-  description="Install bolt, write a handler, and serve HTTP/1.1 or HTTP/2 in the clear. HTTP/3 and unary gRPC are optional."
+  description="Install bolt, write a handler, and serve HTTP/1.1 or HTTP/2. HTTP/3 and gRPC are optional."
   mainClass="wrap guide"
 >
   <DocsNav page="guide" />
@@ -77,14 +80,14 @@ curl -sS http://127.0.0.1:8080/document`;
     <p><span class="mono">server.backend</span> defaults to <span class="mono">auto</span>: kqueue on macOS, io_uring on Linux, poll elsewhere. The included binary accepts <span class="mono">--address</span> (<span class="mono">127.0.0.1</span>), <span class="mono">--port</span> (<span class="mono">8080</span>), and <span class="mono">--backend</span> (<span class="mono">auto</span>).</p>
 
     <h2 id="protocols">Protocols</h2>
-    <p>HTTP/1.1 and HTTP/2 in the clear share the TCP listener. HTTP/3 and unary gRPC stay off until the limits say otherwise.</p>
+    <p>HTTP/1.1 and HTTP/2 share the same server. HTTP/3 and gRPC stay off until you turn them on.</p>
 
     <h3 id="http1">HTTP/1</h3>
     <p>The handler above is the HTTP/1.1 server. <span class="mono">moon run dev</span> listens on <span class="mono">127.0.0.1:8080</span>. <span class="mono">moon run bench</span> is the local sample.</p>
     <CodeBlock label="Shell" copy={curls} code={highlight(curls, "shell")} />
 
     <h3 id="http2">HTTP/2</h3>
-    <p>The same <span class="mono">Server.init</span> answers HTTP/2 in the clear. There is no HTTP/2 flag. The client sends the HTTP/2 preface, which <span class="mono">curl --http2-prior-knowledge</span> does. A TLS handshake is closed and the handler does not run. <span class="mono">zig build rank -- --protocol h2</span> prints a measurement.</p>
+    <p>The same server answers HTTP/2. There is no extra flag.</p>
     <CodeBlock label="Client" copy={h2Client} code={highlight(h2Client, "shell")} />
     <p>The body is still <span class="mono">Hello, World!</span>. The local sample is <span class="mono">moon run bench-h2</span>.</p>
 
@@ -96,15 +99,59 @@ curl -sS http://127.0.0.1:8080/document`;
     <p><span class="mono">moon run bench-h3</span> is a handshake sample. Each stack uses its own client. <span class="mono">zig build rank -- --protocol h3</span> prints a measurement.</p>
 
     <h3 id="grpc">gRPC</h3>
-    <p><span class="mono">grpc</span> serves one uncompressed call on cleartext HTTP/2. The path is <span class="mono">POST /Service/Method</span>, the content type is <span class="mono">application/grpc</span>, and the request includes <span class="mono">te: trailers</span>. Without that trailer the status is 400 and the handler does not run. The handler writes the reply, and <span class="mono">grpc-status</span> defaults to 0. The same call is served on HTTP/3 when <span class="mono">http3</span> is set as well. <span class="mono">zig build rank</span> does not turn gRPC on.</p>
+    <p><span class="mono">grpc</span> serves one call on HTTP/2. The path is <span class="mono">POST /Service/Method</span>. The handler writes the reply, and <span class="mono">grpc-status</span> defaults to 0. The same call is served on HTTP/3 when <span class="mono">http3</span> is set as well.</p>
     <CodeBlock label="Handler" copy={grpcHandler} code={highlight(grpcHandler, "zig")} />
     <CodeBlock label="Shell" copy={grpcRun} code={highlight(grpcRun, "shell")} />
     <p>The local sample is <span class="mono">moon run bench-grpc</span>. A counted response is 200, <span class="mono">Hello, World!</span>, and <span class="mono">grpc-status: 0</span>.</p>
 
     <h3 id="protobuf">Protobuf</h3>
-    <p>List the fields in <span class="mono">proto</span>. bolt writes <span class="mono">decode</span> and <span class="mono">encode</span> for you. This handler reads the name and writes <span class="mono">Hello, name!</span> into <span class="mono">resp.scratch</span>.</p>
-    <CodeBlock label="Handler" copy={protobufSample} code={highlight(protobufSample, "zig")} />
+    <p>Name the message in a .proto file, or on the struct. The handler decodes the request, reads the fields, and encodes the reply.</p>
+    <div class="decl" data-decl>
+      <div class="decl-tabs" role="tablist" aria-label="Message declaration">
+        <button type="button" class="decl-tab" role="tab" data-decl-tab="file" aria-selected="true">.proto</button>
+        <button type="button" class="decl-tab" role="tab" data-decl-tab="inline" aria-selected="false" tabindex="-1">inline proto</button>
+      </div>
+      <div data-decl-panel="file">
+        <CodeBlock label="hello.proto" copy={heroProto} code={highlight(heroProto, "proto")} />
+        <CodeBlock label="hello.zig" copy={heroHello} code={highlight(heroHello, "zig")} />
+        <CodeBlock label="Handler" copy={protobufFromFile} code={highlight(protobufFromFile, "zig")} />
+      </div>
+      <div data-decl-panel="inline" hidden>
+        <CodeBlock label="Handler" copy={protobufSample} code={highlight(protobufSample, "zig")} />
+      </div>
+    </div>
     <CodeBlock label="Messages" copy={protobufWire} code={highlight(protobufWire, "shell")} />
+    <script is:inline>
+      (() => {
+        const root = document.querySelector("[data-decl]");
+        if (!root) return;
+        const tabs = [...root.querySelectorAll("[data-decl-tab]")];
+        const panels = [...root.querySelectorAll("[data-decl-panel]")];
+        const select = (id) => {
+          tabs.forEach((tab) => {
+            const on = tab.dataset.declTab === id;
+            tab.setAttribute("aria-selected", on ? "true" : "false");
+            tab.tabIndex = on ? 0 : -1;
+          });
+          panels.forEach((panel) => {
+            panel.hidden = panel.dataset.declPanel !== id;
+          });
+        };
+        root.addEventListener("click", (event) => {
+          const tab = event.target.closest("[data-decl-tab]");
+          if (!tab) return;
+          select(tab.dataset.declTab);
+        });
+        root.addEventListener("keydown", (event) => {
+          if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+          const current = tabs.findIndex((tab) => tab.getAttribute("aria-selected") === "true");
+          const next = event.key === "ArrowRight" ? (current + 1) % tabs.length : (current + tabs.length - 1) % tabs.length;
+          tabs[next].focus();
+          select(tabs[next].dataset.declTab);
+          event.preventDefault();
+        });
+      })();
+    </script>
 
     <h2 id="build">Build</h2>
     <p>Zig 0.16.0 is the <span class="mono">minimum_zig_version</span> in <span class="mono">build.zig.zon</span>. Run the tasks with moon 2.</p>
@@ -118,9 +165,9 @@ curl -sS http://127.0.0.1:8080/document`;
         <tr><td><span class="mono">moon run dev</span></td><td>ReleaseFast example server. Defaults to 127.0.0.1:8080</td></tr>
         <tr><td><span class="mono">moon run test</span></td><td>Framing, pipelining, keep-alive, chunked bodies, smuggling rejection</td></tr>
         <tr><td><span class="mono">moon run bench</span></td><td>HTTP/1.1 sample. Defaults to 64 connections, 1s warmup, 3s</td></tr>
-        <tr><td><span class="mono">moon run bench-h2</span></td><td>Cleartext HTTP/2 sample</td></tr>
+        <tr><td><span class="mono">moon run bench-h2</span></td><td>HTTP/2 sample</td></tr>
         <tr><td><span class="mono">moon run bench-h3</span></td><td>HTTP/3 handshake sample. Each stack uses its own client</td></tr>
-        <tr><td><span class="mono">moon run bench-grpc</span></td><td>Cleartext unary gRPC sample</td></tr>
+        <tr><td><span class="mono">moon run bench-grpc</span></td><td>gRPC sample</td></tr>
         <tr><td><span class="mono">moon run rank</span></td><td>Linux ranking report</td></tr>
       </tbody>
     </table>

@@ -1,5 +1,5 @@
 const product =
-  "Pass an address, a port, and a handler. It runs for one HTTP request and answers 400 otherwise. HTTP/1.1 and HTTP/2 in the clear; a TLS handshake is closed.";
+  "Pass an address, a port, and a handler. It runs for one HTTP request and answers 400 otherwise.";
 
 /** Absolute public URL for this page, without a query string or hash. */
 export function absolutePage(site: URL, pathname: string): string {

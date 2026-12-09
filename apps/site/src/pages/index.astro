@@ -11,45 +11,41 @@ import {
   grpcWire,
   h3Wire,
   heroGrpc,
+  heroHello,
+  heroProto,
   heroGrpcMain,
   heroH2Client,
   heroH2Server,
   heroH3Limits,
   heroHandler,
-  heroProto,
   plaintextWire,
 } from "../lib/samples";
 import { url } from "../lib/url";
 
-const h1Rows: { name: string; logo: Logo; language: string; times: string[] }[] = [
-  { name: "bolt", logo: "zig", language: "Zig", times: ["188,265", "182,892", "1,461,880", "1,468,549"] },
-  { name: "C++", logo: "cplusplus", language: "C++", times: ["168,425", "170,499", "1,365,197", "1,145,579"] },
-  { name: "C", logo: "c", language: "C", times: ["176,162", "167,127", "1,173,440", "1,080,805"] },
-  { name: "Rust", logo: "rust", language: "Rust", times: ["164,447", "161,968", "752,147", "753,467"] },
-  { name: "Fastify", logo: "javascript", language: "JavaScript", times: ["99,756", "97,281", "148,000", "152,795"] },
+const h1Rows: { name: string; logo: Logo; times: string[] }[] = [
+  { name: "bolt", logo: "zig", times: ["188,265", "182,892", "1,461,880", "1,468,549"] },
+  { name: "axum 0.8.9", logo: "rust", times: ["164,447", "161,968", "752,147", "753,467"] },
+  { name: "fastify 5.12.8", logo: "javascript", times: ["99,756", "97,281", "148,000", "152,795"] },
 ];
 
-const h2Rows: { name: string; logo: Logo; language: string; times: string[] }[] = [
-  { name: "bolt", logo: "zig", language: "Zig", times: ["185,905", "1,444,835"] },
-  { name: "C++", logo: "cplusplus", language: "C++", times: ["173,362", "1,412,563"] },
-  { name: "Rust", logo: "rust", language: "Rust", times: ["158,257", "624,941"] },
-  { name: "Node", logo: "javascript", language: "JavaScript", times: ["87,543", "174,536"] },
-  { name: "Fastify", logo: "javascript", language: "JavaScript", times: ["53,263", "97,451"] },
+const h2Rows: { name: string; logo: Logo; times: string[] }[] = [
+  { name: "bolt", logo: "zig", times: ["185,905", "1,444,835"] },
+  { name: "axum 0.8.9", logo: "rust", times: ["158,257", "624,941"] },
+  { name: "node:http2", logo: "javascript", times: ["87,543", "174,536"] },
+  { name: "fastify 5.12.8", logo: "javascript", times: ["53,263", "97,451"] },
 ];
 
-const h3Rows: { name: string; logo: Logo; language: string; times: string[] }[] = [
-  { name: "bolt", logo: "zig", language: "Zig", times: ["6,831"] },
-  { name: "quic-go 0.54.0", logo: "go", language: "Go", times: ["5,150"] },
+const h3Rows: { name: string; logo: Logo; times: string[] }[] = [
+  { name: "bolt", logo: "zig", times: ["6,831"] },
+  { name: "quic-go 0.54.0", logo: "go", times: ["5,150"] },
 ];
 
-const grpcRows: { name: string; logo: Logo; language: string; times: string[] }[] = [
-  { name: "bolt", logo: "zig", language: "Zig", times: ["173,211", "1,423,248"] },
-  { name: "Go", logo: "go", language: "Go", times: ["61,990", "100,331"] },
-  { name: "Node", logo: "javascript", language: "JavaScript", times: ["49,419", "100,149"] },
+const grpcRows: { name: string; logo: Logo; times: string[] }[] = [
+  { name: "bolt", logo: "zig", times: ["179,818", "1,428,139"] },
+  { name: "tonic 0.14.9", logo: "rust", times: ["160,722", "365,595"] },
+  { name: "grpc-go 1.85.0", logo: "go", times: ["141,012", "421,325"] },
+  { name: "@grpc/grpc-js 1.14.7", logo: "javascript", times: ["47,049", "78,867"] },
 ];
-
-const sharedLead =
-  "Apple Silicon, 12 cores. 64 connections, 1 second warmup, 3 seconds. Requests per second. These samples are not a ranking.";
 
 const file = (name: string, source: string, lang: "zig" | "proto" = "zig") => ({
   id: name,
@@ -60,18 +56,19 @@ const file = (name: string, source: string, lang: "zig" | "proto" = "zig") => ({
 const handlerFile = file("handler.zig", heroHandler);
 const mainFile = file("main.zig", heroH2Server);
 const h3MainFile = file("main.zig", heroH3Limits);
+const grpcProtoFile = file("hello.proto", heroProto, "proto");
+const grpcHelloFile = file("hello.zig", heroHello);
 const grpcHandlerFile = file("handler.zig", heroGrpc);
-const protoFile = file("hello.proto", heroProto, "proto");
 const grpcMainFile = file("main.zig", heroGrpcMain);
 ---
 
 <Base
   title="bolt — HTTP server for Zig"
-  description="Pass an address, a port, and a handler. It runs for one HTTP request and answers 400 otherwise. HTTP/1.1 and HTTP/2 in the clear; a TLS handshake is closed."
+  description="Pass an address, a port, and a handler. It runs for one HTTP request and answers 400 otherwise."
 >
   <section class="hero">
     <div class="wrap">
-      <h1>Serve HTTP<br class="h1-break" /> from one handler.</h1>
+      <h1>Blazing fast HTTP<br class="h1-break" /> and gRPC framework <span class="h1-for">for <svg class="zig-logo" viewBox="0 0 400 140" role="img" aria-label="Zig"><g fill="#f7a41d"><polygon points="46,22 28,44 19,30"/><polygon points="46,22 33,33 28,44 22,44 22,95 31,95 20,100 12,117 0,117 0,22"/><polygon points="31,95 12,117 4,106"/><polygon points="56,22 62,36 37,44"/><polygon points="56,22 111,22 111,44 37,44 56,32"/><polygon points="116,95 97,117 90,104"/><polygon points="116,95 100,104 97,117 42,117 42,95"/><polygon points="150,0 52,117 3,140 101,22"/><polygon points="141,22 140,40 122,45"/><polygon points="153,22 153,117 106,117 120,105 125,95 131,95 131,45 122,45 132,36 141,22"/><polygon points="125,95 130,110 106,117"/></g><g class="zig-word"><polygon points="260,22 260,37 229,40 177,40 177,22"/><polygon points="260,37 207,99 207,103 176,103 229,40 229,37"/><polygon points="261,99 261,117 176,117 176,103 206,99"/><rect x="272" y="22" width="22" height="95"/><polygon points="394,67 394,106 376,106 376,81 360,70 346,67"/><polygon points="360,68 376,81 346,67"/><path d="M394,106c-10.2,7.3-24,12-37.7,12c-29,0-51.1-20.8-51.1-48.3c0-27.3,22.5-48.1,52-48.1c14.3,0,29.2,5.5,38.9,14l-13,15c-7.1-6.3-16.8-10-25.9-10c-17,0-30.2,12.9-30.2,29.5c0,16.8,13.3,29.6,30.3,29.6c5.7,0,12.8-2.3,19-5.5L394,106z"/></g></svg></span></h1>
       <div class="actions">
         <a class="button" href="https://github.com/dbrrt/bolt">View on GitHub</a>
         <a class="button button-quiet" href={url("guide/")}>Read the guide</a>
@@ -118,7 +115,7 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
             </div>
             <div class="for-proto for-proto-grpc">
               <div class="proof-body">
-                <ProofFiles group="grpc" files={[grpcHandlerFile, protoFile, grpcMainFile]} />
+                <ProofFiles group="grpc" files={[grpcProtoFile, grpcHelloFile, grpcHandlerFile, grpcMainFile]} />
                 <div class="pane night">
                   <div class="block-head">
                     <p class="pane-label">Call</p>
@@ -129,10 +126,6 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
               </div>
             </div>
           </figure>
-          <p class="proof-note for-proto for-proto-h1">The handler runs when the bytes are one HTTP request, and the status is 400 when they are not.</p>
-          <p class="proof-note for-proto for-proto-h2">The same handler answers HTTP/2 in the clear. A TLS handshake is closed.</p>
-          <p class="proof-note for-proto for-proto-h3">HTTP/3 answers on UDP when the certificate is ECDSA P-256. TCP on that port still answers HTTP/1.1 and HTTP/2.</p>
-          <p class="proof-note for-proto for-proto-grpc">A unary call brings one message. The handler writes the reply, and <span class="mono">grpc-status</span> defaults to 0.</p>
         </div>
       </div>
     </div>
@@ -154,26 +147,21 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
   <section class="section" id="benchmarks">
     <div class="wrap">
       <p class="label">Benchmarks</p>
+      <p class="section-lead">A cell is requests per second from one local run, and these samples are not a ranking.</p>
       <ProtocolSwitch name="bolt-protocol-bench" />
       <div class="for-proto for-proto-h1">
-        <h2>HTTP/1.1 on this Mac</h2>
-        <p class="section-lead">{sharedLead} A counted response is 200 and Hello, World!.</p>
         <BenchTable rows={h1Rows} columns={["Plain keep", "Doc keep", "Plain pipe", "Doc pipe"]} wide />
       </div>
       <div class="for-proto for-proto-h2">
-        <h2>HTTP/2 on this Mac</h2>
-        <p class="section-lead">{sharedLead} A counted response is 200 and Hello, World!.</p>
         <BenchTable rows={h2Rows} columns={["Keep", "8 streams"]} />
       </div>
       <div class="for-proto for-proto-h3">
-        <h2>HTTP/3 on this Mac</h2>
-        <p class="section-lead">{sharedLead} A counted response is 200 and Hello, World!. Each stack uses its own client. quic-go recorded 1 error.</p>
         <BenchTable rows={h3Rows} columns={["Handshake"]} />
+        <p class="note">Each stack uses its own client, and quic-go recorded 1 error.</p>
       </div>
       <div class="for-proto for-proto-grpc">
-        <h2>gRPC on this Mac</h2>
-        <p class="section-lead">{sharedLead} A counted response is 200, Hello, World!, and grpc-status: 0.</p>
         <BenchTable rows={grpcRows} columns={["Keep", "8 calls"]} />
+        <p class="note">A gRPC response also has <span class="mono">grpc-status: 0</span>.</p>
       </div>
     </div>
   </section>
@@ -181,25 +169,25 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
   <section class="section" id="contract">
     <div class="wrap">
       <p class="label">How it works</p>
-      <h2>The handler runs for one HTTP request.</h2>
+      <h2>Bind a port. Clients call it.</h2>
       <ul class="facts">
         <li>
-          <strong>Request bytes</strong>
-          <span>They stay valid until the handler returns.</span>
+          <strong>The port</strong>
+          <span>HTTP/1.1 and HTTP/2 answer on the address you choose.</span>
         </li>
         <li>
-          <strong>The loop</strong>
-          <span>Linux uses io_uring, macOS uses kqueue, and other targets use poll.</span>
+          <strong>Routes</strong>
+          <span>A path can be fixed, take a parameter, or catch what follows.</span>
         </li>
         <li>
-          <strong class="for-proto for-proto-h1">The connection</strong>
-          <span class="for-proto for-proto-h1">Keep-alive, pipelining, chunked bodies, and Expect: 100-continue work on the default listener.</span>
-          <strong class="for-proto for-proto-h2">HTTP/2</strong>
-          <span class="for-proto for-proto-h2">HTTP/2 in the clear uses the same handler. A TLS handshake is closed.</span>
-          <strong class="for-proto for-proto-h3">HTTP/3</strong>
-          <span class="for-proto for-proto-h3">HTTP/3 answers on UDP. TCP on that port still answers HTTP/1.1 and HTTP/2.</span>
-          <strong class="for-proto for-proto-grpc">gRPC</strong>
-          <span class="for-proto for-proto-grpc">A unary call needs grpc. The same call is served on HTTP/3 when http3 is set as well.</span>
+          <strong class="for-proto for-proto-h1">Ready to call</strong>
+          <span class="for-proto for-proto-h1">Start the server and request a path. An unknown path is 404.</span>
+          <strong class="for-proto for-proto-h2">Already on</strong>
+          <span class="for-proto for-proto-h2">HTTP/2 answers on that same port. There is no extra switch.</span>
+          <strong class="for-proto for-proto-h3">Add a certificate</strong>
+          <span class="for-proto for-proto-h3">HTTP/3 answers on that port. HTTP/1.1 and HTTP/2 stay on.</span>
+          <strong class="for-proto for-proto-grpc">Turn on a call</strong>
+          <span class="for-proto for-proto-grpc">A gRPC call reads the message and writes the reply.</span>
         </li>
       </ul>
     </div>
