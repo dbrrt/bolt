@@ -1,7 +1,7 @@
 <h1 align="center">bolt</h1>
 
 <p align="center">
-<b>HTTP/1.1 server library for Zig — one handler, borrowed request slices, and strict RFC 9110 / RFC 9112 framing.</b>
+<b>One handler. Borrowed request slices.</b>
 </p>
 
 <p align="center">
@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+<a href="https://dbrrt.github.io/bolt/">Docs</a> ·
 <a href="#install">Install</a> ·
 <a href="#quick-start">Quick start</a> ·
 <a href="#usage">Usage</a> ·
@@ -17,15 +18,13 @@
 <a href="#benchmarks">Benchmarks</a>
 </p>
 
-[bolt](https://github.com/dbrrt/bolt) takes an IPv4 address, a port, and a handler. Parsing and writing use buffers the connection already owns. Linux uses `io_uring`, macOS uses `kqueue`, and other targets use `poll`. Keep-alive, pipelining, chunked bodies, and `Expect: 100-continue` are implemented. Ambiguous framing is rejected before the handler runs.
-
-The same listener serves HTTP/1.1 and cleartext prior-knowledge HTTP/2. A TLS client hello on that port is refused. `zig build rank` is still the four HTTP/1.1 workloads. `zig build rank -- --protocol h2` prints an HTTP/2 measurement and is not a speed claim. HTTP/3 over QUIC is served only when the operator passes `--http3`, and the default listener stays TCP ([spec](specs/004-http3-quic/spec.md)). `zig build rank -- --protocol h3` prints an HTTP/3 measurement and is not a speed claim. `moon run bench-h3` is a local handshake measurement and is not a speed claim. After it: TCP TLS ([spec](specs/005-tcp-tls/spec.md)), a client ([spec](specs/006-client-api/spec.md)), and QUIC extensions ([spec](specs/007-quic-extensions/spec.md)). Unary gRPC is off unless the operator passes `--grpc`. One uncompressed call on cleartext HTTP/2 returns the handler bytes and a trailer status. The same call is served on HTTP/3 when `--http3` is set as well. `zig build rank` does not turn gRPC on ([spec](specs/008-grpc/spec.md)). `bolt.protobuf` reads and writes protobuf fields in the caller's buffer. A struct with `proto` generates encode and decode. Specified after those, with no tasks and no code: server-streaming gRPC ([spec](specs/009-grpc-server-stream/spec.md)), an HTTPS client ([spec](specs/010-https-client/spec.md)), and an HTTP/3 client ([spec](specs/011-http3-client/spec.md)).
+[bolt](https://github.com/dbrrt/bolt) takes an IPv4 address, a port, and a handler, and rejects ambiguous RFC 9110 / RFC 9112 framing before that handler runs. The listener serves HTTP/1.1 and cleartext prior-knowledge HTTP/2, and refuses a TLS client hello.
 
 `build.zig.zon` is version `0.0.1`. `zig fetch --save` pins the commit it resolves.
 
 ## Install
 
-**Zig** 0.16.0 (`zig` on `PATH`). Tasks use [moon](https://moonrepo.dev) 2 (`moon` on `PATH`). With [proto](https://moonrepo.dev/proto), `.prototools` selects both.
+**Zig** 0.16.0 (`zig` on `PATH`). Tasks use [moon](https://moonrepo.dev) 2.6.8 (`moon` on `PATH`). With [proto](https://moonrepo.dev/proto), `.prototools` selects both.
 
 ```bash
 zig fetch --save git+https://github.com/dbrrt/bolt.git
@@ -88,14 +87,15 @@ curl -sS http://127.0.0.1:8080/document
 | `Request` | Method, target, version, headers, and the decoded body |
 | `Response` | Status, up to 32 headers, body, and an optional close |
 | `Router` | Comptime routes with `:param` and `*wildcard` segments |
-| `Limits` | Header size, body size, idle timeout, worker count, extended methods |
+| `Limits` | Header size, body size, idle timeout, worker count, extended methods, HTTP/3, and gRPC |
 | `Backend` | `auto`, `poll`, `kqueue`, or `io_uring` |
+| `protobuf` | Read and write fields in the caller's buffer. A struct with `proto` generates encode and decode |
 
 ```text
 fn handle(req: *const bolt.Request, resp: *bolt.Response) void
 ```
 
-The handler runs only after framing succeeds. bolt then writes the status line, headers, `Content-Length` (or `Transfer-Encoding: chunked`), and `Connection`. Header values and `resp.body` must still be valid for that copy. `formatBody` uses a 512-byte scratch buffer. The 33rd `setHeader` returns `error.TooManyHeaders` and the connection closes. `req.header(name)` is case-insensitive. `req.path()` drops the query. `req.query()` is the raw query when present. Request slices die when the handler returns.
+Parsing and writing use buffers the connection already owns. Keep-alive, pipelining, chunked bodies, and `Expect: 100-continue` are implemented. The handler runs only after framing succeeds. bolt then writes the status line, headers, `Content-Length` (or `Transfer-Encoding: chunked`), and `Connection`. Header values and `resp.body` must still be valid for that copy. `formatBody` uses a 512-byte scratch buffer. The 33rd `setHeader` returns `error.TooManyHeaders` and the connection closes. `req.header(name)` is case-insensitive. `req.path()` drops the query. `req.query()` is the raw query when present. Request slices die when the handler returns.
 
 `Router` matches a static segment, then `:param`, then a trailing `*wildcard`. `HEAD` on a `GET` route runs the `GET` handler. An unknown path is 404. A known path with the wrong method is 405. With default limits the handler sees `GET`, `HEAD`, and `POST`. `allow_extended_methods` also admits `PUT`, `DELETE`, `OPTIONS`, and `PATCH`.
 
@@ -112,32 +112,47 @@ Handler contract: [`specs/001-fast-http-library/contracts/public-api.md`](specs/
 | `idle_timeout_ms` | 60,000 | Close a connection idle this long |
 | `workers` | one per CPU | `null` uses the CPU count, capped at 128 |
 | `allow_extended_methods` | `false` | Also accept `PUT`, `DELETE`, `OPTIONS`, and `PATCH` |
+| `max_concurrent_streams` | 128 | Advertised `SETTINGS_MAX_CONCURRENT_STREAMS`, clamped at 128 |
+| `http3` | `false` | Bind UDP. The default listener stays TCP ([spec](specs/004-http3-quic/spec.md)) |
+| `http3_cert_pem` | empty | Caller-owned ECDSA P-256 PEM. Required when `http3` is set |
+| `http3_key_pem` | empty | Caller-owned PEM. Must match the certificate |
+| `grpc` | `false` | Decode a unary gRPC message. Does not bind a socket |
 
-`server.backend` defaults to `auto`: `kqueue` on macOS, `io_uring` on Linux, `poll` elsewhere. The included binary accepts `--address` (`127.0.0.1`), `--port` (`8080`), and `--backend` (`auto`).
+When `http3` is set, `listen` returns `error.Crypto` if the certificate is missing, not PEM, not ECDSA P-256, or does not match the key.
+
+`server.backend` defaults to `auto`: `kqueue` on macOS, `io_uring` on Linux, `poll` elsewhere.
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--address` | `127.0.0.1` | Bind address |
+| `--port` | `8080` | Bind port |
+| `--backend` | `auto` | `auto`, `poll`, `kqueue`, or `io_uring` |
+| `--http3` | off | Serve HTTP/3. The default listener stays TCP |
+| `--grpc` | off | Serve unary gRPC |
 
 ## Build from source
 
-**Zig** 0.16.0, the `minimum_zig_version` in `build.zig.zon`. Run the tasks with moon 2.
+**Zig** 0.16.0, the `minimum_zig_version` in `build.zig.zon`. Run the tasks with moon 2.6.8.
 
 | Task | Description |
 | --- | --- |
 | `moon run build` | Debug build. Installs under `zig-out/debug` |
-| `moon run build-release` | ReleaseFast build. Installs under `zig-out/release` |
+| `moon run build-release` | ReleaseFast build. Installs bolt and bolt-bench under `zig-out/release` |
 | `moon run dev -- [address] [port]` | ReleaseFast example server. Defaults to `127.0.0.1:8080` |
 | `moon run dev-fastify -- [address] [port]` | fastify 5.12.8. Defaults to `127.0.0.1:8081` |
 | `moon run dev-rust -- [address] [port]` | axum 0.8.9. Defaults to `127.0.0.1:8082` |
 | `moon run dev-c -- [address] [port]` | C server. Defaults to `127.0.0.1:8083` |
 | `moon run dev-cpp -- [address] [port]` | C++ server. Defaults to `127.0.0.1:8084` |
 | `moon run bench -- [connections] [warmup] [duration]` | HTTP/1.1 sample against the C and C++ servers, axum, and fastify. Defaults to 64, 1, 3 |
-| `moon run bench-h2 -- [connections] [warmup] [duration]` | Cleartext HTTP/2 sample against the C++ server, axum, node:http2, and fastify |
-| `moon run bench-h3 -- [connections] [warmup] [duration]` | HTTP/3 handshake sample against quic-go |
-| `moon run bench-grpc -- [connections] [warmup] [duration]` | Cleartext unary gRPC sample against grpc-go, tonic, and @grpc/grpc-js |
+| `moon run bench-h2 -- [connections] [warmup] [duration]` | Cleartext HTTP/2 sample against the C++ server, axum, node:http2, and fastify. Defaults to 64, 1, 3 |
+| `moon run bench-h3 -- [connections] [warmup] [duration]` | HTTP/3 handshake sample against quic-go. Defaults to 64, 1, 3 |
+| `moon run bench-grpc -- [connections] [warmup] [duration]` | Cleartext unary gRPC sample against grpc-go, tonic, and @grpc/grpc-js. Defaults to 64, 1, 3 |
 | `moon run test` | Framing, pipelining, keep-alive, chunked bodies, smuggling rejection |
 | `moon run rank` | Linux ranking report ([contract](specs/001-fast-http-library/contracts/ranking.md)) |
 
 ## Benchmarks
 
-Apple Silicon, 12 cores. 64 connections, 1s warmup, 3s. req/s. A counted response is 200 and `Hello, World!` (gRPC also `grpc-status: 0`). quic-go recorded 1 error. These samples are not a ranking.
+A cell is req/s from one local run on this Apple Silicon machine (12 cores) for a 200 `Hello, World!` (gRPC also `grpc-status: 0`); quic-go recorded 1 error, and these samples are not a ranking.
 
 <details name="proto" open>
 <summary>HTTP/1 · <code>moon run bench</code></summary>
