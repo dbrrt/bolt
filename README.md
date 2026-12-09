@@ -69,7 +69,7 @@ pub fn main() !void {
 }
 ```
 
-`run` binds and blocks. `listen` returns `error.BadAddress` or `error.AddressInUse` when the port cannot be taken. `stop`, from another thread, makes `run` return.
+`run` binds and blocks.
 
 ```bash
 moon run dev
@@ -95,13 +95,44 @@ curl -sS http://127.0.0.1:8080/document
 fn handle(req: *const bolt.Request, resp: *bolt.Response) void
 ```
 
-Parsing and writing use buffers the connection already owns. Keep-alive, pipelining, chunked bodies, and `Expect: 100-continue` are implemented. The handler runs only when the request is one HTTP message. bolt then writes the status line, headers, `Content-Length` (or `Transfer-Encoding: chunked`), and `Connection`. Header values and `resp.body` must still be valid for that copy. `formatBody` uses a 512-byte scratch buffer. The 33rd `setHeader` returns `error.TooManyHeaders` and the connection closes. `req.header(name)` is case-insensitive. `req.path()` drops the query. `req.query()` is the raw query when present. Request slices die when the handler returns.
+| Call | What it does |
+| --- | --- |
+| `run` | Bind and block |
+| `listen` | Return `error.BadAddress` or `error.AddressInUse` when the port cannot be taken |
+| `stop` | From another thread, make `run` return |
 
-`Router` matches a static segment, then `:param`, then a trailing `*wildcard`. `HEAD` on a `GET` route runs the `GET` handler. An unknown path is 404. A known path with the wrong method is 405. With default limits the handler sees `GET`, `HEAD`, and `POST`. `allow_extended_methods` also admits `PUT`, `DELETE`, `OPTIONS`, and `PATCH`.
+Request bytes stay valid until the handler returns. Keep-alive, pipelining, chunked bodies, and `Expect: 100-continue` work on this listener.
 
-Rejected requests are `400` when the bytes are not one HTTP message, `405` for the method, `413` for the body, `417` for the expectation, or `431` for the headers.
+| Call | What it does |
+| --- | --- |
+| `req.header(name)` | Case-insensitive header lookup |
+| `req.path()` | Target with the query removed |
+| `req.query()` | Raw query when present |
 
-Handler contract: [`specs/001-fast-http-library/contracts/public-api.md`](specs/001-fast-http-library/contracts/public-api.md). Framing: [`specs/001-fast-http-library/contracts/framing.md`](specs/001-fast-http-library/contracts/framing.md).
+bolt writes the status line, headers, `Content-Length` or `Transfer-Encoding: chunked`, and `Connection`. Header values and `resp.body` must still be valid for that copy.
+
+| Call | What it does |
+| --- | --- |
+| `setHeader` | Add a header. The 33rd returns `error.TooManyHeaders` and the connection closes |
+| `formatBody` | Write the body into a 512-byte buffer. A format that does not fit hits `unreachable` |
+
+`Router` matches a static segment, then `:param`, then a trailing `*wildcard`. With default limits the handler sees `GET`, `HEAD`, and `POST`.
+
+| Case | What happens |
+| --- | --- |
+| `HEAD` on a `GET` route | Runs the `GET` handler |
+| Unknown path | 404 |
+| Known path, wrong method | 405 |
+
+| Status | When |
+| --- | --- |
+| 400 | The bytes are not one HTTP message ([framing](specs/001-fast-http-library/contracts/framing.md)) |
+| 405 | Method |
+| 413 | Body |
+| 417 | Expectation |
+| 431 | Headers |
+
+Handler contract: [`specs/001-fast-http-library/contracts/public-api.md`](specs/001-fast-http-library/contracts/public-api.md).
 
 ### Configuration
 
