@@ -51,18 +51,18 @@ const grpcRows: { name: string; logo: Logo; language: string; times: string[] }[
 const sharedLead =
   "Apple Silicon, 12 cores. 64 connections, 1 second warmup, 3 seconds. Requests per second. These samples are not a ranking.";
 
-const file = (id: string, label: string, source: string) => ({
-  id,
-  label,
+const file = (name: string, source: string, lang: "zig" | "proto" = "zig") => ({
+  id: name,
+  label: name,
   copy: source,
-  code: highlight(source, "zig"),
+  code: highlight(source, lang),
 });
-const handlerFile = file("handler", "handler", heroHandler);
-const mainFile = file("main", "main", heroH2Server);
-const h3MainFile = file("main", "main", heroH3Limits);
-const grpcHandlerFile = file("handler", "handler", heroGrpc);
-const protoFile = file("proto", "proto", heroProto);
-const grpcMainFile = file("main", "main", heroGrpcMain);
+const handlerFile = file("handler.zig", heroHandler);
+const mainFile = file("main.zig", heroH2Server);
+const h3MainFile = file("main.zig", heroH3Limits);
+const grpcHandlerFile = file("handler.zig", heroGrpc);
+const protoFile = file("hello.proto", heroProto, "proto");
+const grpcMainFile = file("main.zig", heroGrpcMain);
 ---
 
 <Base
@@ -131,8 +131,8 @@ const grpcMainFile = file("main", "main", heroGrpcMain);
           </figure>
           <p class="proof-note for-proto for-proto-h1">The handler runs when the bytes are one HTTP request, and the status is 400 when they are not.</p>
           <p class="proof-note for-proto for-proto-h2">The same handler answers HTTP/2 in the clear. A TLS handshake is closed.</p>
-          <p class="proof-note for-proto for-proto-h3">Set <span class="mono">http3</span> with an ECDSA P-256 certificate to answer on UDP. TCP on that port still answers HTTP/1.1 and HTTP/2.</p>
-          <p class="proof-note for-proto for-proto-grpc">Set <span class="mono">grpc</span>. Write the reply as the handler body.</p>
+          <p class="proof-note for-proto for-proto-h3">HTTP/3 answers on UDP when the certificate is ECDSA P-256. TCP on that port still answers HTTP/1.1 and HTTP/2.</p>
+          <p class="proof-note for-proto for-proto-grpc">A unary call brings one message. The handler writes the reply, and <span class="mono">grpc-status</span> defaults to 0.</p>
         </div>
       </div>
     </div>
@@ -197,9 +197,9 @@ const grpcMainFile = file("main", "main", heroGrpcMain);
           <strong class="for-proto for-proto-h2">HTTP/2</strong>
           <span class="for-proto for-proto-h2">HTTP/2 in the clear uses the same handler. A TLS handshake is closed.</span>
           <strong class="for-proto for-proto-h3">HTTP/3</strong>
-          <span class="for-proto for-proto-h3">Set http3 to serve QUIC. TCP on that port still answers HTTP/1.1 and HTTP/2.</span>
+          <span class="for-proto for-proto-h3">HTTP/3 answers on UDP. TCP on that port still answers HTTP/1.1 and HTTP/2.</span>
           <strong class="for-proto for-proto-grpc">gRPC</strong>
-          <span class="for-proto for-proto-grpc">Set grpc for a unary call. Set http3 as well to serve that call on HTTP/3.</span>
+          <span class="for-proto for-proto-grpc">A unary call needs grpc. The same call is served on HTTP/3 when http3 is set as well.</span>
         </li>
       </ul>
     </div>

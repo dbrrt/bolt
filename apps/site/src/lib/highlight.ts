@@ -150,7 +150,105 @@ function highlightShell(source: string): string {
   return out;
 }
 
-export function highlight(source: string, lang: "zig" | "shell"): string {
+const protoKeywords = new Set([
+  "syntax",
+  "package",
+  "import",
+  "option",
+  "message",
+  "enum",
+  "service",
+  "rpc",
+  "returns",
+  "repeated",
+  "optional",
+  "required",
+  "map",
+  "oneof",
+  "reserved",
+  "stream",
+  "true",
+  "false",
+]);
+
+const protoTypes = new Set([
+  "double",
+  "float",
+  "int32",
+  "int64",
+  "uint32",
+  "uint64",
+  "sint32",
+  "sint64",
+  "fixed32",
+  "fixed64",
+  "sfixed32",
+  "sfixed64",
+  "bool",
+  "string",
+  "bytes",
+]);
+
+function highlightProto(source: string): string {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const char = source[i];
+    if (/\s/.test(char)) {
+      const end = readWhile(source, i, (c) => /\s/.test(c));
+      out += source.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (char === "/" && source[i + 1] === "/") {
+      const end = source.indexOf("\n", i);
+      const stop = end === -1 ? source.length : end;
+      out += span("cm", source.slice(i, stop));
+      i = stop;
+      continue;
+    }
+    if (char === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      const stop = end === -1 ? source.length : end + 2;
+      out += span("cm", source.slice(i, stop));
+      i = stop;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      let end = i + 1;
+      while (end < source.length && source[end] !== char) {
+        end += source[end] === "\\" ? 2 : 1;
+      }
+      if (end < source.length) end += 1;
+      out += span("st", source.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (/[0-9]/.test(char)) {
+      const end = readWhile(source, i, (c) => /[0-9.]/.test(c));
+      out += span("nu", source.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(char)) {
+      const end = readWhile(source, i, isIdent);
+      const word = source.slice(i, end);
+      if (protoKeywords.has(word)) out += span("kw", word);
+      else if (protoTypes.has(word)) out += span("ty", word);
+      else if (/[A-Z]/.test(word[0])) out += span("ty", word);
+      else out += esc(word);
+      i = end;
+      continue;
+    }
+    const end = readWhile(source, i, (c) => !/[\s"'/A-Za-z0-9_]/.test(c));
+    out += span("op", source.slice(i, end === i ? i + 1 : end));
+    i = end === i ? i + 1 : end;
+  }
+  return out;
+}
+
+export function highlight(source: string, lang: "zig" | "shell" | "proto"): string {
   if (lang === "shell") return highlightShell(source);
+  if (lang === "proto") return highlightProto(source);
   return highlightZig(source);
 }

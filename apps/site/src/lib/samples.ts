@@ -93,12 +93,15 @@ export const heroGrpc = `fn handler(
     resp.body = "Hello, World!";
 }`;
 
-export const heroProto = `const Hello = struct {
-    name: []const u8 = "",
-    pub const proto = .{
-        bolt.protobuf.string("name", 1),
-    };
-};`;
+export const heroProto = `syntax = "proto3";
+
+service Greeter {
+  rpc SayHello (Hello) returns (Hello);
+}
+
+message Hello {
+  string name = 1;
+}`;
 
 export const heroGrpcMain = `var server = bolt.Server.init(
     "127.0.0.1",
