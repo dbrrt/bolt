@@ -14,6 +14,10 @@ bench/cpp/bolt-bench-cpp-h2
 bench/fastify/node_modules/
 bench/rust/target/
 bench/h3go/bolt-bench-h3-go
+bench/fasthttp/bolt-bench-fasthttp
+bench/h2go/bolt-bench-h2-go
+bench/actix/target/
+bench/h3quinn/target/
 bench/grpcgo/bolt-bench-grpc-go
 bench/grpcjs/node_modules/
 bench/tonic/target/

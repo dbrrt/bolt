@@ -13,6 +13,8 @@ echo "A sample counts when status is 200 and the body is Hello, World!." >&2
 
 c++ -O3 -std=c++20 -Wall -Wextra -Werror -pthread bench/cpp/h2server.cpp -o bench/cpp/bolt-bench-cpp-h2
 "$CARGO" build --release --quiet --manifest-path bench/rust/Cargo.toml --target-dir bench/rust/target
+"$CARGO" build --release --quiet --manifest-path bench/actix/Cargo.toml --target-dir bench/actix/target
+(cd bench/h2go && go build -o bolt-bench-h2-go .)
 
 rows=/tmp/bolt-h2-rows.txt
 : >"$rows"
@@ -45,6 +47,8 @@ run_target "bolt-zig" 18080 ./zig-out/release/bin/bolt --port 18080
 run_target "node" 18085 node bench/node/h2server.mjs --port 18085
 run_target "cpp" 18086 ./bench/cpp/bolt-bench-cpp-h2 --port 18086
 run_target "rust" 18082 ./bench/rust/target/release/bolt-bench-rust --port 18082
+run_target "actix" 18088 ./bench/actix/target/release/bolt-bench-actix --port 18088
+run_target "x-net-http2" 18089 ./bench/h2go/bolt-bench-h2-go --port 18089
 run_target "fastify" 18081 node bench/fastify/server.mjs --http2 --port 18081
 
 echo

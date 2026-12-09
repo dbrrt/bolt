@@ -4,20 +4,24 @@ root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 cd "$root"
 # shellcheck disable=SC1091
 . "$root/bench/tasks/args.sh"
+load_cargo
 sample_args "$@"
 
 echo "HTTP/3, one new connection and one GET /plaintext. Not a ranking claim." >&2
-echo "bolt uses the in-tree client. quic-go uses the quic-go client. The handshakes are not interchangeable." >&2
+echo "bolt, quic-go, and quinn each use their own client. The handshakes are not interchangeable." >&2
 
 (cd bench/h3go && go build -o bolt-bench-h3-go .)
+"$CARGO" build --release --quiet --manifest-path bench/h3quinn/Cargo.toml --target-dir bench/h3quinn/target
 
 cleanup() {
     [ -n "${bp:-}" ] && kill "$bp" 2>/dev/null || true
     [ -n "${gp:-}" ] && kill "$gp" 2>/dev/null || true
+    [ -n "${qp:-}" ] && kill "$qp" 2>/dev/null || true
     wait 2>/dev/null || true
 }
 bp=
 gp=
+qp=
 trap cleanup EXIT
 
 ./zig-out/release/bin/bolt --http3 --port 18090 >/tmp/bolt-h3.log 2>&1 &
@@ -26,10 +30,17 @@ bp=$!
     --cert src/fixtures/http3_cert.pem --key src/fixtures/http3_key.pem \
     >/tmp/quicgo-h3.log 2>&1 &
 gp=$!
+./bench/h3quinn/target/release/bolt-bench-h3-quinn --mode server --addr 127.0.0.1:18092 \
+    --cert src/fixtures/http3_cert.pem --key src/fixtures/http3_key.pem \
+    >/tmp/quinn-h3.log 2>&1 &
+qp=$!
 sleep 0.3
 
 ./zig-out/release/bin/bolt-bench --protocol h3 --name bolt --port 18090 \
     --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION"
 ./bench/h3go/bolt-bench-h3-go --mode load --name quic-go \
     --url https://127.0.0.1:18091/plaintext \
+    --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION"
+./bench/h3quinn/target/release/bolt-bench-h3-quinn --mode load --name quinn \
+    --url https://127.0.0.1:18092/plaintext \
     --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION"

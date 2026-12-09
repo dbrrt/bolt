@@ -23,28 +23,33 @@ import {
 import { url } from "../lib/url";
 
 const h1Rows: { name: string; logo: Logo; times: string[] }[] = [
-  { name: "bolt", logo: "zig", times: ["188,265", "182,892", "1,461,880", "1,468,549"] },
-  { name: "axum 0.8.9", logo: "rust", times: ["164,447", "161,968", "752,147", "753,467"] },
-  { name: "fastify 5.12.8", logo: "javascript", times: ["99,756", "97,281", "148,000", "152,795"] },
+  { name: "axum 0.8.9", logo: "rust", times: ["170,430", "169,220", "767,243", "770,240"] },
+  { name: "bolt", logo: "zig", times: ["166,913", "177,282", "1,360,960", "1,286,464"] },
+  { name: "actix-web 4.22.0", logo: "rust", times: ["159,761", "159,937", "1,240,000", "1,236,552"] },
+  { name: "fasthttp 1.82.0", logo: "go", times: ["147,052", "143,626", "1,175,157", "1,172,744"] },
+  { name: "fastify 5.12.8", logo: "javascript", times: ["97,568", "90,465", "151,107", "153,853"] },
 ];
 
 const h2Rows: { name: string; logo: Logo; times: string[] }[] = [
-  { name: "bolt", logo: "zig", times: ["185,905", "1,444,835"] },
-  { name: "axum 0.8.9", logo: "rust", times: ["158,257", "624,941"] },
-  { name: "node:http2", logo: "javascript", times: ["87,543", "174,536"] },
-  { name: "fastify 5.12.8", logo: "javascript", times: ["53,263", "97,451"] },
+  { name: "bolt", logo: "zig", times: ["184,463", "1,353,733"] },
+  { name: "axum 0.8.9", logo: "rust", times: ["152,914", "690,165"] },
+  { name: "actix-web 4.22.0", logo: "rust", times: ["145,153", "1,142,413"] },
+  { name: "x/net/http2 0.64.0", logo: "go", times: ["92,473", "158,901"] },
+  { name: "fastify 5.12.8", logo: "javascript", times: ["47,782", "97,024"] },
 ];
 
 const h3Rows: { name: string; logo: Logo; times: string[] }[] = [
-  { name: "bolt", logo: "zig", times: ["6,831"] },
-  { name: "quic-go 0.54.0", logo: "go", times: ["5,150"] },
+  { name: "quic-go 0.59.1", logo: "go", times: ["4,917"] },
+  { name: "quinn 0.11.12", logo: "rust", times: ["1,710"] },
+  { name: "bolt", logo: "zig", times: ["0"] },
 ];
 
 const grpcRows: { name: string; logo: Logo; times: string[] }[] = [
-  { name: "bolt", logo: "zig", times: ["179,818", "1,428,139"] },
-  { name: "tonic 0.14.9", logo: "rust", times: ["160,722", "365,595"] },
-  { name: "grpc-go 1.85.0", logo: "go", times: ["141,012", "421,325"] },
-  { name: "@grpc/grpc-js 1.14.7", logo: "javascript", times: ["47,049", "78,867"] },
+  { name: "bolt", logo: "zig", times: ["175,987", "1,403,259"] },
+  { name: "tonic 0.14.9", logo: "rust", times: ["153,072", "365,531"] },
+  { name: "grpc-go 1.85.0", logo: "go", times: ["133,986", "411,696"] },
+  { name: "kotlinx-rpc 0.11.0-grpc-190", logo: "kotlin", times: ["55,568", "64,339"] },
+  { name: "@grpc/grpc-js 1.14.7", logo: "javascript", times: ["45,077", "70,227"] },
 ];
 
 const file = (name: string, source: string, lang: "zig" | "proto" = "zig") => ({
@@ -156,7 +161,7 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
       </div>
       <div class="for-proto for-proto-h3">
         <BenchTable rows={h3Rows} columns={["Handshake"]} />
-        <p class="note">Each stack uses its own client, and quic-go recorded 1 error.</p>
+        <p class="note">Each stack uses its own client. bolt recorded 64 timeouts, and quic-go recorded 1 error.</p>
       </div>
       <div class="for-proto for-proto-grpc">
         <BenchTable rows={grpcRows} columns={["Keep", "8 calls"]} />

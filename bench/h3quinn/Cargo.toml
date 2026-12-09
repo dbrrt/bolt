@@ -1,0 +1,14 @@
+[package]
+name = "bolt-bench-h3-quinn"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+bytes = "1"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+quinn = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

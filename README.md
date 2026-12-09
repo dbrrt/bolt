@@ -112,9 +112,11 @@ A cell is requests per second from one local run of a 200 `Hello, World!`, and t
 
 | Target | plain keep | doc keep | plain pipe | doc pipe |
 | --- | ---: | ---: | ---: | ---: |
-| **bolt** | **188,265** | **182,892** | **1,461,880** | **1,468,549** |
-| axum 0.8.9 | 164,447 | 161,968 | 752,147 | 753,467 |
-| fastify 5.12.8 | 99,756 | 97,281 | 148,000 | 152,795 |
+| axum 0.8.9 | 170,430 | 169,220 | 767,243 | 770,240 |
+| **bolt** | **166,913** | **177,282** | **1,360,960** | **1,286,464** |
+| actix-web 4.22.0 | 159,761 | 159,937 | 1,240,000 | 1,236,552 |
+| fasthttp 1.82.0 | 147,052 | 143,626 | 1,175,157 | 1,172,744 |
+| fastify 5.12.8 | 97,568 | 90,465 | 151,107 | 153,853 |
 
 </details>
 <details name="proto">
@@ -122,18 +124,21 @@ A cell is requests per second from one local run of a 200 `Hello, World!`, and t
 
 | Target | keep | 8 streams |
 | --- | ---: | ---: |
-| **bolt** | **185,905** | **1,444,835** |
-| axum 0.8.9 | 158,257 | 624,941 |
-| fastify 5.12.8 | 53,263 | 97,451 |
+| **bolt** | **184,463** | **1,353,733** |
+| axum 0.8.9 | 152,914 | 690,165 |
+| actix-web 4.22.0 | 145,153 | 1,142,413 |
+| x/net/http2 0.64.0 | 92,473 | 158,901 |
+| fastify 5.12.8 | 47,782 | 97,024 |
 
 </details>
 <details name="proto">
-<summary>HTTP/3 · <code>moon run bolt:bench-h3</code> · separate clients · quic-go recorded 1 error</summary>
+<summary>HTTP/3 · <code>moon run bolt:bench-h3</code> · separate clients · bolt recorded 64 timeouts · quic-go recorded 1 error</summary>
 
 | Target | handshake |
 | --- | ---: |
-| **bolt** | **6,831** |
-| quic-go 0.54.0 | 5,150 |
+| quic-go 0.59.1 | 4,917 |
+| quinn 0.11.12 | 1,710 |
+| **bolt** | **0** |
 
 </details>
 <details name="proto">

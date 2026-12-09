@@ -12,6 +12,8 @@ echo "HTTP/1.1 local sample. Not a ranking claim." >&2
 cc -O3 -std=c11 -Wall -Wextra -Werror -pthread bench/c/server.c -o bench/c/bolt-bench-c
 c++ -O3 -std=c++20 -Wall -Wextra -Werror -pthread bench/cpp/server.cpp -o bench/cpp/bolt-bench-cpp
 "$CARGO" build --release --quiet --manifest-path bench/rust/Cargo.toml --target-dir bench/rust/target
+"$CARGO" build --release --quiet --manifest-path bench/actix/Cargo.toml --target-dir bench/actix/target
+(cd bench/fasthttp && go build -o bolt-bench-fasthttp .)
 
 run_target() {
     name=$1
@@ -42,4 +44,6 @@ run_target "bolt-zig" 18080 ./zig-out/release/bin/bolt --port 18080
 run_target "c" 18083 ./bench/c/bolt-bench-c --port 18083
 run_target "cpp" 18084 ./bench/cpp/bolt-bench-cpp --port 18084
 run_target "rust" 18082 ./bench/rust/target/release/bolt-bench-rust --port 18082
+run_target "actix" 18088 ./bench/actix/target/release/bolt-bench-actix --port 18088
+run_target "fasthttp" 18087 ./bench/fasthttp/bolt-bench-fasthttp --port 18087
 run_target "fastify" 18081 node bench/fastify/server.mjs --port 18081
