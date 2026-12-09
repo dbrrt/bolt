@@ -124,13 +124,13 @@ Handler contract: [`specs/001-fast-http-library/contracts/public-api.md`](specs/
 | `moon run build` | Debug build. Installs under `zig-out/debug` |
 | `moon run build-release` | ReleaseFast build. Installs under `zig-out/release` |
 | `moon run dev -- [address] [port]` | ReleaseFast example server. Defaults to `127.0.0.1:8080` |
-| `moon run dev-fastify -- [address] [port]` | Node server. Defaults to `127.0.0.1:8081` |
-| `moon run dev-rust -- [address] [port]` | Rust server. Defaults to `127.0.0.1:8082` |
+| `moon run dev-fastify -- [address] [port]` | fastify 5.12.8. Defaults to `127.0.0.1:8081` |
+| `moon run dev-rust -- [address] [port]` | axum 0.8.9. Defaults to `127.0.0.1:8082` |
 | `moon run dev-c -- [address] [port]` | C server. Defaults to `127.0.0.1:8083` |
 | `moon run dev-cpp -- [address] [port]` | C++ server. Defaults to `127.0.0.1:8084` |
-| `moon run bench -- [connections] [warmup] [duration]` | HTTP/1.1 sample. Defaults to 64, 1, 3 |
-| `moon run bench-h2 -- [connections] [warmup] [duration]` | Cleartext HTTP/2 sample |
-| `moon run bench-h3 -- [connections] [warmup] [duration]` | HTTP/3 handshake sample |
+| `moon run bench -- [connections] [warmup] [duration]` | HTTP/1.1 sample against the C and C++ servers, axum, and fastify. Defaults to 64, 1, 3 |
+| `moon run bench-h2 -- [connections] [warmup] [duration]` | Cleartext HTTP/2 sample against the C++ server, axum, node:http2, and fastify |
+| `moon run bench-h3 -- [connections] [warmup] [duration]` | HTTP/3 handshake sample against quic-go |
 | `moon run bench-grpc -- [connections] [warmup] [duration]` | Cleartext unary gRPC sample against grpc-go, tonic, and @grpc/grpc-js |
 | `moon run test` | Framing, pipelining, keep-alive, chunked bodies, smuggling rejection |
 | `moon run rank` | Linux ranking report ([contract](specs/001-fast-http-library/contracts/ranking.md)) |
@@ -147,8 +147,8 @@ Apple Silicon, 12 cores. 64 connections, 1s warmup, 3s. req/s. A counted respons
 | **bolt** | **188,265** | **182,892** | **1,461,880** | **1,468,549** |
 | C++ | 168,425 | 170,499 | 1,365,197 | 1,145,579 |
 | C | 176,162 | 167,127 | 1,173,440 | 1,080,805 |
-| Rust | 164,447 | 161,968 | 752,147 | 753,467 |
-| Fastify | 99,756 | 97,281 | 148,000 | 152,795 |
+| axum 0.8.9 | 164,447 | 161,968 | 752,147 | 753,467 |
+| fastify 5.12.8 | 99,756 | 97,281 | 148,000 | 152,795 |
 
 </details>
 <details name="proto">
@@ -158,9 +158,9 @@ Apple Silicon, 12 cores. 64 connections, 1s warmup, 3s. req/s. A counted respons
 | --- | ---: | ---: |
 | **bolt** | **185,905** | **1,444,835** |
 | C++ | 173,362 | 1,412,563 |
-| Rust | 158,257 | 624,941 |
-| Node | 87,543 | 174,536 |
-| Fastify | 53,263 | 97,451 |
+| axum 0.8.9 | 158,257 | 624,941 |
+| node:http2 | 87,543 | 174,536 |
+| fastify 5.12.8 | 53,263 | 97,451 |
 
 </details>
 <details name="proto">
