@@ -93,6 +93,21 @@ export const heroGrpc = `fn handler(
     resp.body = "Hello, World!";
 }`;
 
+export const heroProto = `const Hello = struct {
+    name: []const u8 = "",
+    pub const proto = .{
+        bolt.protobuf.string("name", 1),
+    };
+};`;
+
+export const heroGrpcMain = `var server = bolt.Server.init(
+    "127.0.0.1",
+    8080,
+    &handler,
+    .{ .grpc = true },
+);
+try server.run();`;
+
 export const plaintextWire = `HTTP/1.1 200 OK
 content-type: text/plain; charset=utf-8
 content-length: 13

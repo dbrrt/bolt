@@ -1,0 +1,42 @@
+---
+import CodeBlock from "./CodeBlock.astro";
+
+export interface ProofFile {
+  id: string;
+  label: string;
+  copy: string;
+  code: string;
+}
+
+interface Props {
+  group: string;
+  files: ProofFile[];
+}
+
+const { group, files } = Astro.props;
+const open = files[0]?.id;
+---
+
+<div class="proof-files" role="radiogroup" aria-label="Files">
+  {
+    files.map((file) => (
+      <label class="proof-file">
+        <input type="radio" name={`proof-files-${group}`} value={file.id} checked={file.id === open} />
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+          <path d="M14 3v5h5" />
+        </svg>
+        <span>{file.label}</span>
+      </label>
+    ))
+  }
+</div>
+<div class="proof-code">
+  {
+    files.map((file) => (
+      <div class="file-pane" data-file={file.id}>
+        <CodeBlock label={file.label} copy={file.copy} code={file.code} />
+      </div>
+    ))
+  }
+</div>

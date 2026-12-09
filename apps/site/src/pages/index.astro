@@ -1,6 +1,6 @@
 ---
 import BenchTable from "../components/BenchTable.astro";
-import CodeBlock from "../components/CodeBlock.astro";
+import ProofFiles from "../components/ProofFiles.astro";
 import ProtocolSwitch from "../components/ProtocolSwitch.astro";
 import ProtocolTabs from "../components/ProtocolTabs.astro";
 import Base from "../layouts/Base.astro";
@@ -11,10 +11,12 @@ import {
   grpcWire,
   h3Wire,
   heroGrpc,
+  heroGrpcMain,
   heroH2Client,
   heroH2Server,
   heroH3Limits,
   heroHandler,
+  heroProto,
   plaintextWire,
 } from "../lib/samples";
 import { url } from "../lib/url";
@@ -48,6 +50,19 @@ const grpcRows: { name: string; logo: Logo; language: string; times: string[] }[
 
 const sharedLead =
   "Apple Silicon, 12 cores. 64 connections, 1 second warmup, 3 seconds. Requests per second. These samples are not a ranking.";
+
+const file = (id: string, label: string, source: string) => ({
+  id,
+  label,
+  copy: source,
+  code: highlight(source, "zig"),
+});
+const handlerFile = file("handler", "handler", heroHandler);
+const mainFile = file("main", "main", heroH2Server);
+const h3MainFile = file("main", "main", heroH3Limits);
+const grpcHandlerFile = file("handler", "handler", heroGrpc);
+const protoFile = file("proto", "proto", heroProto);
+const grpcMainFile = file("main", "main", heroGrpcMain);
 ---
 
 <Base
@@ -66,43 +81,51 @@ const sharedLead =
           <figure class="proof">
             <ProtocolTabs />
             <div class="for-proto for-proto-h1">
-              <CodeBlock label="Handler" copy={heroHandler} code={highlight(heroHandler, "zig")} />
-              <div class="pane night">
-                <div class="block-head">
-                  <p class="pane-label">GET /plaintext</p>
-                  <button class="copy" type="button" data-copy={plaintextWire}>Copy</button>
+              <div class="proof-body">
+                <ProofFiles group="h1" files={[handlerFile, mainFile]} />
+                <div class="pane night">
+                  <div class="block-head">
+                    <p class="pane-label">GET /plaintext</p>
+                    <button class="copy" type="button" data-copy={plaintextWire}>Copy</button>
+                  </div>
+                  <pre><code set:html={highlight(plaintextWire, "shell")} /></pre>
                 </div>
-                <pre><code set:html={highlight(plaintextWire, "shell")} /></pre>
               </div>
             </div>
             <div class="for-proto for-proto-h2">
-              <CodeBlock label="Server" copy={heroH2Server} code={highlight(heroH2Server, "zig")} />
-              <div class="pane night">
-                <div class="block-head">
-                  <p class="pane-label">Client</p>
-                  <button class="copy" type="button" data-copy={heroH2Client}>Copy</button>
+              <div class="proof-body">
+                <ProofFiles group="h2" files={[handlerFile, mainFile]} />
+                <div class="pane night">
+                  <div class="block-head">
+                    <p class="pane-label">Client</p>
+                    <button class="copy" type="button" data-copy={heroH2Client}>Copy</button>
+                  </div>
+                  <pre><code set:html={highlight(heroH2Client, "shell")} /></pre>
                 </div>
-                <pre><code set:html={highlight(heroH2Client, "shell")} /></pre>
               </div>
             </div>
             <div class="for-proto for-proto-h3">
-              <CodeBlock label="Limits" copy={heroH3Limits} code={highlight(heroH3Limits, "zig")} />
-              <div class="pane night">
-                <div class="block-head">
-                  <p class="pane-label">GET /plaintext</p>
-                  <button class="copy" type="button" data-copy={h3Wire}>Copy</button>
+              <div class="proof-body">
+                <ProofFiles group="h3" files={[handlerFile, h3MainFile]} />
+                <div class="pane night">
+                  <div class="block-head">
+                    <p class="pane-label">GET /plaintext</p>
+                    <button class="copy" type="button" data-copy={h3Wire}>Copy</button>
+                  </div>
+                  <pre><code set:html={highlight(h3Wire, "shell")} /></pre>
                 </div>
-                <pre><code set:html={highlight(h3Wire, "shell")} /></pre>
               </div>
             </div>
             <div class="for-proto for-proto-grpc">
-              <CodeBlock label="Handler" copy={heroGrpc} code={highlight(heroGrpc, "zig")} />
-              <div class="pane night">
-                <div class="block-head">
-                  <p class="pane-label">Call</p>
-                  <button class="copy" type="button" data-copy={grpcWire}>Copy</button>
+              <div class="proof-body">
+                <ProofFiles group="grpc" files={[grpcHandlerFile, protoFile, grpcMainFile]} />
+                <div class="pane night">
+                  <div class="block-head">
+                    <p class="pane-label">Call</p>
+                    <button class="copy" type="button" data-copy={grpcWire}>Copy</button>
+                  </div>
+                  <pre><code set:html={highlight(grpcWire, "shell")} /></pre>
                 </div>
-                <pre><code set:html={highlight(grpcWire, "shell")} /></pre>
               </div>
             </div>
           </figure>

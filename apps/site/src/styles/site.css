@@ -256,12 +256,55 @@ h1 {
 }
 .proof .block { border: 0; background: transparent; border-radius: 0; }
 .proof > .proto-tabs { grid-column: 1 / -1; }
-.proof > .for-proto {
-  grid-column: 1 / -1;
+.proof > .for-proto { grid-column: 1 / -1; min-width: 0; }
+.proof-body {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.9fr);
+  grid-template-columns: 8.75rem minmax(0, 1.35fr) minmax(0, 0.9fr);
   min-width: 0;
 }
+.proof-files {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  margin: 0;
+  padding: 0.55rem 0.4rem;
+  border-right: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.proof-file {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0.48rem 0.5rem;
+  border-radius: 8px;
+  color: var(--muted);
+  font-family: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.2;
+  cursor: pointer;
+}
+.proof-file svg { width: 0.95rem; height: 0.95rem; flex: none; }
+.proof-file input {
+  position: absolute;
+  opacity: 0;
+  inset: 0;
+  margin: 0;
+  cursor: pointer;
+}
+.proof-file:hover { color: var(--ink); }
+.proof-file:has(input:checked) {
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+.proof-file:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px; }
+.proof-code { min-width: 0; background: var(--panel); }
+.file-pane { display: none; min-width: 0; }
+.proof-body:has(input[value="handler"]:checked) .file-pane[data-file="handler"],
+.proof-body:has(input[value="main"]:checked) .file-pane[data-file="main"],
+.proof-body:has(input[value="proto"]:checked) .file-pane[data-file="proto"] { display: block; }
 .proof .block,
 .proof .pane,
 .proof pre {
@@ -674,7 +717,14 @@ html[data-protocol="grpc"] .proto-opt[data-protocol="grpc"] {
   .hero-grid { margin-top: 0.65rem; }
   .proof-wrap { max-width: none; }
   .proof { grid-template-columns: minmax(0, 1fr); }
-  .proof > .for-proto { grid-template-columns: minmax(0, 1fr); }
+  .proof-body { grid-template-columns: minmax(0, 1fr); }
+  .proof-files {
+    flex-direction: row;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+  }
+  .proof-file { flex: none; }
   .proto-tab {
     flex: 0 0 auto;
     padding: 0.7rem 0.55rem 0.65rem;
