@@ -1,0 +1,121 @@
+---
+import CodeBlock from "../components/CodeBlock.astro";
+import DocsNav from "../components/DocsNav.astro";
+import Base from "../layouts/Base.astro";
+import { highlight } from "../lib/highlight";
+import {
+  buildZig,
+  fetchCommand,
+  grpcHandler,
+  grpcRun,
+  h2Client,
+  h3Limits,
+  h3Run,
+  handler,
+  limitsSample,
+  pathDep,
+  routerSample,
+} from "../lib/samples";
+
+const dev = "moon run dev";
+const curls = `curl -sS http://127.0.0.1:8080/plaintext
+curl -sS http://127.0.0.1:8080/document`;
+---
+
+<Base
+  title="Guide — bolt"
+  description="Install bolt, write a handler, and serve HTTP/1.1, cleartext HTTP/2, HTTP/3, or unary gRPC."
+  mainClass="wrap guide"
+>
+  <DocsNav page="guide" />
+
+  <article class="prose">
+    <h1 class="sr-only">Guide</h1>
+
+    <h2 id="install">Install</h2>
+    <p>Zig 0.16.0 on <span class="mono">PATH</span>. Tasks use moon 2. With proto, <span class="mono">.prototools</span> selects both.</p>
+    <h3 id="fetch">Fetch the package</h3>
+    <CodeBlock label="Shell" copy={fetchCommand} code={highlight(fetchCommand, "shell")} />
+    <h3 id="build-zig">Add it to build.zig</h3>
+    <CodeBlock label="build.zig" copy={buildZig} code={highlight(buildZig, "zig")} />
+    <h3 id="path-dependency">Use a local path</h3>
+    <p>A checkout can point at a directory instead of a fetch.</p>
+    <CodeBlock label="build.zig.zon" copy={pathDep} code={highlight(pathDep, "zig")} />
+
+    <h2 id="handler">Handler</h2>
+    <p>
+      <span class="mono">run</span> binds and blocks. <span class="mono">listen</span> returns <span class="mono">error.BadAddress</span> or <span class="mono">error.AddressInUse</span> when the port cannot be taken. <span class="mono">stop</span>, from another thread, makes <span class="mono">run</span> return.
+    </p>
+    <CodeBlock label="main.zig" copy={handler} code={highlight(handler, "zig")} />
+    <CodeBlock label="Shell" copy={`${dev}\n${curls}`} code={highlight(`${dev}\n${curls}`, "shell")} />
+    <p><span class="mono">GET /plaintext</span> returns <span class="mono">Hello, World!</span>. <span class="mono">GET /document</span> returns <span class="mono">{`{"message":"Hello, World!"}`}</span>. Any other path is 404.</p>
+    <p>The same server, without moon: <span class="mono">zig build run -Doptimize=ReleaseFast -- --address 127.0.0.1 --port 8080</span>.</p>
+
+    <h2 id="router">Router</h2>
+    <p>
+      <span class="mono">Router</span> matches a static segment, then <span class="mono">:param</span>, then a trailing <span class="mono">*wildcard</span>. <span class="mono">HEAD</span> on a <span class="mono">GET</span> route runs the <span class="mono">GET</span> handler. An unknown path is 404. A known path with the wrong method is 405.
+    </p>
+    <CodeBlock label="Routes" copy={routerSample} code={highlight(routerSample, "zig")} />
+
+    <h2 id="limits">Limits</h2>
+    <p>With default limits the handler sees <span class="mono">GET</span>, <span class="mono">HEAD</span>, and <span class="mono">POST</span>. <span class="mono">allow_extended_methods</span> also admits <span class="mono">PUT</span>, <span class="mono">DELETE</span>, <span class="mono">OPTIONS</span>, and <span class="mono">PATCH</span>.</p>
+    <CodeBlock label="Limits" copy={limitsSample} code={highlight(limitsSample, "zig")} />
+    <table>
+      <thead>
+        <tr><th>Field</th><th>Default</th><th>Purpose</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><span class="mono">max_head_len</span></td><td>8,192</td><td>Maximum header block</td></tr>
+        <tr><td><span class="mono">max_body_len</span></td><td>1,048,576</td><td>Maximum body, after chunked decoding</td></tr>
+        <tr><td><span class="mono">idle_timeout_ms</span></td><td>60,000</td><td>Close a connection idle this long</td></tr>
+        <tr><td><span class="mono">workers</span></td><td>one per CPU</td><td><span class="mono">null</span> uses the CPU count, capped at 128</td></tr>
+        <tr><td><span class="mono">allow_extended_methods</span></td><td><span class="mono">false</span></td><td>Also accept PUT, DELETE, OPTIONS, and PATCH</td></tr>
+      </tbody>
+    </table>
+    <p><span class="mono">server.backend</span> defaults to <span class="mono">auto</span>: kqueue on macOS, io_uring on Linux, poll elsewhere. The included binary accepts <span class="mono">--address</span> (<span class="mono">127.0.0.1</span>), <span class="mono">--port</span> (<span class="mono">8080</span>), and <span class="mono">--backend</span> (<span class="mono">auto</span>).</p>
+
+    <h2 id="protocols">Protocols</h2>
+    <p>HTTP/1.1 and cleartext HTTP/2 share the TCP listener. HTTP/3 and unary gRPC stay off until the limits say otherwise.</p>
+
+    <h3 id="http1">HTTP/1</h3>
+    <p>The handler above is the HTTP/1.1 server. <span class="mono">moon run dev</span> listens on <span class="mono">127.0.0.1:8080</span>. <span class="mono">moon run bench</span> is the local sample.</p>
+    <CodeBlock label="Shell" copy={curls} code={highlight(curls, "shell")} />
+
+    <h3 id="http2">HTTP/2</h3>
+    <p>The same <span class="mono">Server.init</span> accepts a cleartext prior-knowledge preface. There is no HTTP/2 flag. A TLS client hello on that port is refused. <span class="mono">zig build rank -- --protocol h2</span> prints a measurement.</p>
+    <CodeBlock label="Client" copy={h2Client} code={highlight(h2Client, "shell")} />
+    <p>The body is still <span class="mono">Hello, World!</span>. The local sample is <span class="mono">moon run bench-h2</span>.</p>
+
+    <h3 id="http3">HTTP/3</h3>
+    <p><span class="mono">http3</span> binds one UDP socket on the TCP port. <span class="mono">http3_cert_pem</span> and <span class="mono">http3_key_pem</span> are caller-owned ECDSA P-256 PEM. Empty or mismatched bytes fail in <span class="mono">listen</span> with <span class="mono">error.Crypto</span>. The TCP listener stays up. <span class="mono">:scheme</span> must be <span class="mono">https</span>.</p>
+    <CodeBlock label="Limits" copy={h3Limits} code={highlight(h3Limits, "zig")} />
+    <p>The included binary reads <span class="mono">src/fixtures/http3_cert.pem</span> and <span class="mono">src/fixtures/http3_key.pem</span> when you pass <span class="mono">--http3</span>.</p>
+    <CodeBlock label="Shell" copy={h3Run} code={highlight(h3Run, "shell")} />
+    <p><span class="mono">moon run bench-h3</span> is a handshake sample. Each stack uses its own client. <span class="mono">zig build rank -- --protocol h3</span> prints a measurement.</p>
+
+    <h3 id="grpc">gRPC</h3>
+    <p>Set <span class="mono">grpc</span> for one uncompressed call on cleartext HTTP/2. The path is <span class="mono">POST /Service/Method</span>, the content type is <span class="mono">application/grpc</span>, and HTTP/2 must send <span class="mono">te: trailers</span>. Without that trailer request the status is 400 and the handler does not run. The handler body is the message. <span class="mono">grpc-status</span> defaults to 0. The same call is served on HTTP/3 when <span class="mono">http3</span> is set as well. <span class="mono">zig build rank</span> does not turn gRPC on.</p>
+    <CodeBlock label="Handler" copy={grpcHandler} code={highlight(grpcHandler, "zig")} />
+    <CodeBlock label="Shell" copy={grpcRun} code={highlight(grpcRun, "shell")} />
+    <p>The local sample is <span class="mono">moon run bench-grpc</span>. A counted response is 200, <span class="mono">Hello, World!</span>, and <span class="mono">grpc-status: 0</span>.</p>
+
+    <h2 id="build">Build</h2>
+    <p>Zig 0.16.0 is the <span class="mono">minimum_zig_version</span> in <span class="mono">build.zig.zon</span>. Run the tasks with moon 2.</p>
+    <table>
+      <thead>
+        <tr><th>Task</th><th>Description</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><span class="mono">moon run build</span></td><td>Debug build. Installs under zig-out/debug</td></tr>
+        <tr><td><span class="mono">moon run build-release</span></td><td>ReleaseFast build. Installs under zig-out/release</td></tr>
+        <tr><td><span class="mono">moon run dev</span></td><td>ReleaseFast example server. Defaults to 127.0.0.1:8080</td></tr>
+        <tr><td><span class="mono">moon run test</span></td><td>Framing, pipelining, keep-alive, chunked bodies, smuggling rejection</td></tr>
+        <tr><td><span class="mono">moon run bench</span></td><td>HTTP/1.1 sample. Defaults to 64 connections, 1s warmup, 3s</td></tr>
+        <tr><td><span class="mono">moon run bench-h2</span></td><td>Cleartext HTTP/2 sample</td></tr>
+        <tr><td><span class="mono">moon run bench-h3</span></td><td>HTTP/3 handshake sample. Each stack uses its own client</td></tr>
+        <tr><td><span class="mono">moon run bench-grpc</span></td><td>Cleartext unary gRPC sample</td></tr>
+        <tr><td><span class="mono">moon run rank</span></td><td>Linux ranking report</td></tr>
+      </tbody>
+    </table>
+  </article>
+</Base>

@@ -1,5 +1,8 @@
 .zig-cache/
 zig-out/
+apps/site/node_modules/
+apps/site/dist/
+apps/site/.astro/
 .moon/cache/
 .DS_Store
 *.tmp

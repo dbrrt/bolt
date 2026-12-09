@@ -1,0 +1,31 @@
+---
+interface Props {
+  name: string;
+}
+
+const { name } = Astro.props;
+
+const protocols = [
+  { id: "h1", label: "HTTP/1" },
+  { id: "h2", label: "HTTP/2" },
+  { id: "h3", label: "HTTP/3" },
+  { id: "grpc", label: "gRPC" },
+];
+---
+
+<div class="proto" role="radiogroup" aria-label="Protocol">
+  {
+    protocols.map((protocol) => (
+      <label class="proto-opt" data-protocol={protocol.id}>
+        <input
+          type="radio"
+          name={name}
+          value={protocol.id}
+          data-protocol-input
+          checked={protocol.id === "h1"}
+        />
+        {protocol.label}
+      </label>
+    ))
+  }
+</div>

@@ -1,0 +1,106 @@
+---
+import type { Logo } from "../lib/logos";
+
+interface Row {
+  name: string;
+  logo: Logo;
+  language: string;
+  times: string[];
+}
+
+interface Props {
+  rows: Row[];
+  columns: string[];
+  wide?: boolean;
+}
+
+const { rows, columns, wide = false } = Astro.props;
+
+function parseRate(value: string): number {
+  return Number(value.replace(/[^\d]/g, ""));
+}
+
+const fastest = Math.max(...rows.map((row) => parseRate(row.times[0] ?? "0")));
+
+function barWidth(value: string): string {
+  return `${Math.max(8, Math.round((parseRate(value) / fastest) * 100))}%`;
+}
+---
+
+<div class="table-scroll">
+  <table class:list={["bench", { "bench-wide": wide }]}>
+    <thead>
+      <tr>
+        <th>Target</th>
+        <th class="lang">Language</th>
+        {columns.map((column) => <th class:list={["num-col", { desk: wide }]}>{column}</th>)}
+        {
+          wide && (
+            <>
+              <th class="num-col mob">Keep</th>
+              <th class="num-col mob">Pipe</th>
+            </>
+          )
+        }
+      </tr>
+    </thead>
+    <tbody>
+      {
+        rows.map((row) => (
+          <tr class={row.name === "bolt" ? "ours" : undefined}>
+            <th scope="row">
+              <span class="target">
+                <svg class="tech-logo" viewBox="0 0 24 24" aria-hidden="true">
+                  <use href={`#logo-${row.logo}`} />
+                </svg>
+                {row.name}
+              </span>
+            </th>
+            <td class="lang">{row.language}</td>
+            {
+              wide ? (
+                <>
+                  <td class="num-col desk">
+                    <span class="filter">
+                      <span class="track"><i style={`width: ${barWidth(row.times[0])}`} /></span>
+                      <span class="time">{row.times[0]}</span>
+                    </span>
+                  </td>
+                  <td class="num-col desk">{row.times[1]}</td>
+                  <td class="num-col desk">{row.times[2]}</td>
+                  <td class="num-col desk">{row.times[3]}</td>
+                  <td class="num-col mob">
+                    <span class="stack pair">
+                      <span class="track"><i style={`width: ${barWidth(row.times[0])}`} /></span>
+                      <span class="time">{row.times[0]}</span>
+                      <span class="time">{row.times[1]}</span>
+                    </span>
+                  </td>
+                  <td class="num-col mob">
+                    <span class="stack">
+                      <span class="time">{row.times[2]}</span>
+                      <span class="time">{row.times[3]}</span>
+                    </span>
+                  </td>
+                </>
+              ) : (
+                row.times.map((time, index) => (
+                  <td class="num-col">
+                    {index === 0 ? (
+                      <span class="filter">
+                        <span class="track"><i style={`width: ${barWidth(time)}`} /></span>
+                        <span class="time">{time}</span>
+                      </span>
+                    ) : (
+                      time
+                    )}
+                  </td>
+                ))
+              )
+            }
+          </tr>
+        ))
+      }
+    </tbody>
+  </table>
+</div>

@@ -1,0 +1,72 @@
+---
+import DocsNav from "../components/DocsNav.astro";
+import Base from "../layouts/Base.astro";
+
+---
+
+<Base
+  title="Reference — bolt"
+  description="Server, Request, Response, Router, and Limits, including HTTP/3 and unary gRPC."
+  mainClass="wrap guide"
+>
+  <DocsNav page="reference" />
+
+  <article class="prose">
+    <h1 class="sr-only">Reference</h1>
+
+    <h2 id="server">Server</h2>
+    <p>Bind an IPv4 address, run one worker per CPU, and stop from another thread.</p>
+    <p><span class="mono">Server.init</span> takes the address, the port, the handler, and limits. <span class="mono">run</span> binds and blocks. <span class="mono">listen</span> returns <span class="mono">error.BadAddress</span> or <span class="mono">error.AddressInUse</span> when the port cannot be taken. <span class="mono">stop</span>, from another thread, makes <span class="mono">run</span> return.</p>
+    <p>The handler signature is <span class="mono">fn handle(req: *const bolt.Request, resp: *bolt.Response) void</span>.</p>
+
+    <h2 id="request">Request</h2>
+    <p>Method, target, version, headers, and the decoded body.</p>
+    <p><span class="mono">req.header(name)</span> is case-insensitive. <span class="mono">req.path()</span> drops the query. <span class="mono">req.query()</span> is the raw query when present. Request slices die when the handler returns.</p>
+    <p>With default limits the handler sees <span class="mono">GET</span>, <span class="mono">HEAD</span>, and <span class="mono">POST</span>.</p>
+
+    <h2 id="response">Response</h2>
+    <p>Status, up to 32 headers, body, and an optional close.</p>
+    <p>bolt writes the status line, headers, <span class="mono">Content-Length</span> or <span class="mono">Transfer-Encoding: chunked</span>, and <span class="mono">Connection</span>. Header values and <span class="mono">resp.body</span> must still be valid for that copy. <span class="mono">formatBody</span> uses a 512-byte scratch buffer. The 33rd <span class="mono">setHeader</span> returns <span class="mono">error.TooManyHeaders</span> and the connection closes.</p>
+
+    <h2 id="router">Router</h2>
+    <p>Comptime routes with <span class="mono">:param</span> and <span class="mono">*wildcard</span> segments.</p>
+    <p>Match order is a static segment, then <span class="mono">:param</span>, then a trailing <span class="mono">*wildcard</span>. <span class="mono">HEAD</span> on a <span class="mono">GET</span> route runs the <span class="mono">GET</span> handler. An unknown path is 404. A known path with the wrong method is 405.</p>
+
+    <h2 id="limits">Limits</h2>
+    <table>
+      <thead>
+        <tr><th>Field</th><th>Default</th><th>Purpose</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><span class="mono">max_head_len</span></td><td>8,192</td><td>Maximum header block</td></tr>
+        <tr><td><span class="mono">max_body_len</span></td><td>1,048,576</td><td>Maximum body, after chunked decoding</td></tr>
+        <tr><td><span class="mono">idle_timeout_ms</span></td><td>60,000</td><td>Close a connection idle this long</td></tr>
+        <tr><td><span class="mono">workers</span></td><td>one per CPU</td><td><span class="mono">null</span> uses the CPU count, capped at 128</td></tr>
+        <tr><td><span class="mono">allow_extended_methods</span></td><td><span class="mono">false</span></td><td>Also accept PUT, DELETE, OPTIONS, and PATCH</td></tr>
+        <tr><td><span class="mono">max_concurrent_streams</span></td><td>128</td><td>HTTP/2 and HTTP/3 stream cap. Values above 128 are clamped</td></tr>
+        <tr><td><span class="mono">http3</span></td><td><span class="mono">false</span></td><td>Bind UDP and serve HTTP/3. TCP still serves HTTP/1.1 and HTTP/2</td></tr>
+        <tr><td><span class="mono">http3_cert_pem</span></td><td>empty</td><td>Caller-owned ECDSA P-256 certificate. Required when http3 is set</td></tr>
+        <tr><td><span class="mono">http3_key_pem</span></td><td>empty</td><td>Caller-owned key that matches the certificate. Required when http3 is set</td></tr>
+        <tr><td><span class="mono">grpc</span></td><td><span class="mono">false</span></td><td>Decode one unary gRPC message on HTTP/2, and on HTTP/3 when that is also set</td></tr>
+      </tbody>
+    </table>
+    <p><span class="mono">Backend</span> is <span class="mono">auto</span>, <span class="mono">poll</span>, <span class="mono">kqueue</span>, or <span class="mono">io_uring</span>. <span class="mono">auto</span> selects kqueue on macOS, io_uring on Linux, and poll elsewhere.</p>
+
+    <h2 id="status">Status</h2>
+    <p>Rejected requests use these statuses.</p>
+    <table>
+      <thead>
+        <tr><th>Status</th><th>When</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>400</td><td>Framing</td></tr>
+        <tr><td>404</td><td>Unknown path</td></tr>
+        <tr><td>405</td><td>Method</td></tr>
+        <tr><td>413</td><td>Body</td></tr>
+        <tr><td>417</td><td>Expectation</td></tr>
+        <tr><td>431</td><td>Headers</td></tr>
+      </tbody>
+    </table>
+    <p>A gRPC call that is missing <span class="mono">te: trailers</span> on HTTP/2 is 400 and does not run the handler. A gRPC framing failure keeps transport status 200 and sets the trailer <span class="mono">grpc-status</span> to 8 or 13.</p>
+  </article>
+</Base>

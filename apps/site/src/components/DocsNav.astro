@@ -1,0 +1,184 @@
+---
+import { url } from "../lib/url";
+
+interface Child {
+  id: string;
+  label: string;
+}
+
+interface Item {
+  id: string;
+  label: string;
+  page: "guide" | "reference";
+  icon?: string[];
+  children?: Child[];
+}
+
+interface Props {
+  page: "guide" | "reference";
+}
+
+const { page } = Astro.props;
+
+const guide: Item[] = [
+  {
+    id: "install",
+    label: "Install",
+    page: "guide",
+    icon: ["M12 3v12", "m7 10 5 5 5-5", "M5 21h14"],
+    children: [
+      { id: "fetch", label: "Fetch the package" },
+      { id: "build-zig", label: "Add it to build.zig" },
+      { id: "path-dependency", label: "Use a local path" },
+    ],
+  },
+  {
+    id: "handler",
+    label: "Handler",
+    page: "guide",
+    icon: ["M4 4h16v16H4z", "M8 9h8M8 12h8M8 15h5"],
+  },
+  {
+    id: "router",
+    label: "Router",
+    page: "guide",
+    icon: ["M4 7h16", "M4 12h10", "M4 17h16"],
+  },
+  {
+    id: "limits",
+    label: "Limits",
+    page: "guide",
+    icon: ["M4 19V5", "M4 19h16", "M8 15l3-4 3 2 4-6"],
+  },
+  {
+    id: "protocols",
+    label: "Protocols",
+    page: "guide",
+    icon: ["M12 3v18", "M3 12h18"],
+    children: [
+      { id: "http1", label: "HTTP/1" },
+      { id: "http2", label: "HTTP/2" },
+      { id: "http3", label: "HTTP/3" },
+      { id: "grpc", label: "gRPC" },
+    ],
+  },
+  {
+    id: "build",
+    label: "Build",
+    page: "guide",
+    icon: ["M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4L15 12l-3-3 2.7-2.7z"],
+  },
+];
+
+const reference: Item[] = [
+  { id: "server", label: "Server", page: "reference" },
+  { id: "request", label: "Request", page: "reference" },
+  { id: "response", label: "Response", page: "reference" },
+  { id: "router", label: "Router", page: "reference" },
+  { id: "limits", label: "Limits", page: "reference" },
+  { id: "status", label: "Status", page: "reference" },
+];
+
+const hrefFor = (itemPage: "guide" | "reference", id: string) =>
+  page === itemPage ? `#${id}` : url(`${itemPage}/#${id}`);
+
+const initial = page === "guide" ? "Install" : "Server";
+---
+
+<nav class="rail" aria-label="Docs">
+  <button class="rail-toggle" type="button" aria-expanded="false" data-rail-toggle>
+    <span class="rail-kicker">Docs</span>
+    <span class="rail-current" data-rail-current>{initial}</span>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+  </button>
+  <div class="rail-list">
+    <p class="rail-label" data-current={page === "guide" ? "true" : undefined}>Guide</p>
+    {
+      guide.map(({ id, label, icon, children }) => (
+        <div class="rail-group" data-section={id}>
+          <a class="rail-top" href={hrefFor("guide", id)} data-label={label}>
+            {icon && (
+              <svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                {icon.map((d) => <path d={d} />)}
+              </svg>
+            )}
+            {label}
+          </a>
+          {children && (
+            <div class="rail-sub">
+              {children.map((child) => (
+                <a href={hrefFor("guide", child.id)} data-label={child.label}>{child.label}</a>
+              ))}
+            </div>
+          )}
+        </div>
+      ))
+    }
+    <p class="rail-label" data-current={page === "reference" ? "true" : undefined}>Reference</p>
+    {
+      reference.map(({ id, label }) => (
+        <div class="rail-group" data-section={id}>
+          <a class="rail-top" href={hrefFor("reference", id)} data-label={label}>{label}</a>
+        </div>
+      ))
+    }
+  </div>
+</nav>
+
+<script>
+  const links = [...document.querySelectorAll<HTMLAnchorElement>(".rail a")];
+  const pageLinks = links.filter((a) => (a.getAttribute("href") ?? "").startsWith("#"));
+  const byId = new Map(pageLinks.map((a) => [a.getAttribute("href")!.slice(1), a]));
+  const targets = [...byId.keys()].map((id) => document.getElementById(id)).filter((el): el is HTMLElement => !!el);
+  const setActive = (id: string) => {
+    links.forEach((a) => a.removeAttribute("aria-current"));
+    const link = byId.get(id);
+    if (!link) return;
+    link.setAttribute("aria-current", "true");
+    const group = link.closest(".rail-group");
+    const topLink = group?.querySelector(".rail-top");
+    const top = topLink?.getAttribute("data-label") ?? "";
+    const name = link.getAttribute("data-label") ?? "";
+    const label = document.querySelector("[data-rail-current]");
+    if (label) label.textContent = link.classList.contains("rail-top") ? top : `${top} · ${name}`;
+    document.querySelectorAll(".rail-group").forEach((g) => g.classList.toggle("open", g === group));
+  };
+  const activationLine = () => {
+    const pad = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
+    const margin = targets[0] ? parseFloat(getComputedStyle(targets[0]).scrollMarginTop) || 0 : 0;
+    return pad + margin + 1;
+  };
+  const update = () => {
+    const line = activationLine();
+    const atBottom = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
+    let current = atBottom ? targets[targets.length - 1] : targets[0];
+    if (!atBottom) {
+      for (const el of targets) {
+        if (el.getBoundingClientRect().top <= line) current = el;
+      }
+    }
+    if (current) setActive(current.id);
+  };
+  const rail = document.querySelector<HTMLElement>(".rail");
+  const toggle = document.querySelector<HTMLButtonElement>("[data-rail-toggle]");
+  const setRail = (open: boolean) => {
+    rail?.toggleAttribute("data-open", open);
+    toggle?.setAttribute("aria-expanded", String(open));
+  };
+  toggle?.addEventListener("click", () => setRail(!rail?.hasAttribute("data-open")));
+  links.forEach((a) =>
+    a.addEventListener("click", () => {
+      setRail(false);
+      const href = a.getAttribute("href") ?? "";
+      if (href.startsWith("#")) setActive(href.slice(1));
+    }),
+  );
+  const header = document.querySelector<HTMLElement>(".top");
+  const measure = () => document.documentElement.style.setProperty("--header-h", `${header?.offsetHeight ?? 54}px`);
+  measure();
+  window.addEventListener("resize", measure);
+  window.addEventListener("scroll", update, { passive: true });
+  window.addEventListener("scrollend", update);
+  window.addEventListener("hashchange", update);
+  update();
+</script>
