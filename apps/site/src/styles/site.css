@@ -510,7 +510,7 @@ html[data-protocol="grpc"] .proto-opt[data-protocol="grpc"] {
 .proto-tabs {
   display: flex;
   flex-wrap: wrap;
-  justify-content: flex-start;
+  justify-content: center;
   align-items: end;
   margin: 0;
   padding: 0.55rem 0.7rem 0;
