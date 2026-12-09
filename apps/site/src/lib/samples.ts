@@ -232,8 +232,12 @@ export const authHandler = `fn handler(
         resp.body = "unauthorized\\n";
         return;
     }
-
-    resp.body = "Hello, World!";
+    const token = auth["Bearer ".len..];
+    if (token.len == 0) {
+        resp.status = 401;
+        resp.body = "unauthorized\\n";
+        return;
+    }
 }`;
 
 export const protobufFromFile = `const Hello = @import("hello.zig").Hello;

@@ -65,9 +65,12 @@ curl -sS http://127.0.0.1:8080/document`;
     <CodeBlock label="Routes" copy={routerSample} code={highlight(routerSample, "zig")} />
 
     <h2 id="authentication">Authentication</h2>
-    <p>Send the bearer token to Authdog at <span class="mono">POST /auth.v1.AuthService/UserInfo</span>. Authdog returns the user. A missing token is 401.</p>
-    <CodeBlock label="auth.proto" copy={authProto} code={highlight(authProto, "proto")} />
+    <p>Read <span class="mono">authorization</span> on the request. No header, or a value that does not start with <span class="mono">Bearer </span>, is 401. Send that token to your IdP. The reply is the user.</p>
     <CodeBlock label="Handler" copy={authHandler} code={highlight(authHandler, "zig")} />
+
+    <h3 id="authdog">Authdog</h3>
+    <p>Send the token to <span class="mono">POST /auth.v1.AuthService/UserInfo</span>. The reply is <span class="mono">id</span>, <span class="mono">display_name</span>, <span class="mono">email</span>, and <span class="mono">active</span>.</p>
+    <CodeBlock label="auth.proto" copy={authProto} code={highlight(authProto, "proto")} />
 
     <h2 id="limits">Limits</h2>
     <p>With default limits the handler sees <span class="mono">GET</span>, <span class="mono">HEAD</span>, and <span class="mono">POST</span>. <span class="mono">allow_extended_methods</span> also admits <span class="mono">PUT</span>, <span class="mono">DELETE</span>, <span class="mono">OPTIONS</span>, and <span class="mono">PATCH</span>.</p>
@@ -171,7 +174,7 @@ curl -sS http://127.0.0.1:8080/document`;
         <tr><td><span class="mono">moon run build-release</span></td><td>ReleaseFast build. Installs under zig-out/release</td></tr>
         <tr><td><span class="mono">moon run dev</span></td><td>ReleaseFast example server. Defaults to 127.0.0.1:8080</td></tr>
         <tr><td><span class="mono">moon run test</span></td><td>Framing, pipelining, keep-alive, chunked bodies, smuggling rejection</td></tr>
-        <tr><td><span class="mono">moon run bench</span></td><td>HTTP/1.1 sample. Defaults to 64 connections, 1s warmup, 3s</td></tr>
+        <tr><td><span class="mono">moon run bench</span></td><td>HTTP/1.1 sample</td></tr>
         <tr><td><span class="mono">moon run bench-h2</span></td><td>HTTP/2 sample</td></tr>
         <tr><td><span class="mono">moon run bench-h3</span></td><td>HTTP/3 sample. Each stack uses its own client</td></tr>
         <tr><td><span class="mono">moon run bench-grpc</span></td><td>gRPC sample</td></tr>
