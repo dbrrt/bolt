@@ -39,17 +39,20 @@ const h2Rows: { name: string; logo: Logo; times: string[] }[] = [
 ];
 
 const h3Rows: { name: string; logo: Logo; times: string[] }[] = [
-  { name: "quic-go 0.59.1", logo: "go", times: ["4,917"] },
-  { name: "quinn 0.11.12", logo: "rust", times: ["1,710"] },
-  { name: "bolt", logo: "zig", times: ["0"] },
+  { name: "bolt", logo: "zig", times: ["5,590"] },
+  { name: "quic-go 0.59.1", logo: "go", times: ["4,248"] },
+  { name: "quinn 0.11.12", logo: "rust", times: ["1,522"] },
+  { name: "aioquic 1.9.3", logo: "python", times: ["340"] },
 ];
 
 const grpcRows: { name: string; logo: Logo; times: string[] }[] = [
-  { name: "bolt", logo: "zig", times: ["175,987", "1,403,259"] },
-  { name: "tonic 0.14.9", logo: "rust", times: ["153,072", "365,531"] },
-  { name: "grpc-go 1.85.0", logo: "go", times: ["133,986", "411,696"] },
-  { name: "kotlinx-rpc 0.11.0-grpc-190", logo: "kotlin", times: ["55,568", "64,339"] },
-  { name: "@grpc/grpc-js 1.14.7", logo: "javascript", times: ["45,077", "70,227"] },
+  { name: "bolt", logo: "zig", times: ["182,377", "1,426,659"] },
+  { name: "tonic 0.14.9", logo: "rust", times: ["148,772", "344,576"] },
+  { name: "grpc-go 1.85.0", logo: "go", times: ["132,501", "377,256"] },
+  { name: "grpc-java 1.81.0", logo: "java", times: ["68,478", "69,453"] },
+  { name: "kotlinx-rpc 0.11.0-grpc-190", logo: "kotlin", times: ["49,711", "54,029"] },
+  { name: "@grpc/grpc-js 1.14.7", logo: "javascript", times: ["41,310", "73,813"] },
+  { name: "grpcio 1.86.0", logo: "python", times: ["11,810", "10,195"] },
 ];
 
 const file = (name: string, source: string, lang: "zig" | "proto" = "zig") => ({
@@ -161,7 +164,7 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
       </div>
       <div class="for-proto for-proto-h3">
         <BenchTable rows={h3Rows} columns={["Handshake"]} />
-        <p class="note">Each stack uses its own client. bolt recorded 64 timeouts, and quic-go recorded 1 error.</p>
+        <p class="note">Each stack uses its own client. quic-go recorded 1 error.</p>
       </div>
       <div class="for-proto for-proto-grpc">
         <BenchTable rows={grpcRows} columns={["Keep", "8 calls"]} />

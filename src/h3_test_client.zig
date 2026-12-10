@@ -257,6 +257,11 @@ pub fn fetch(port: u16, path: []const u8, authority: []const u8, body_buf: []u8)
         var wrapped: [4096]u8 = undefined;
         const wn = try wrapStream(&wrapped, resp_re.buf[0..resp_re.have]);
         const reply = try h3.readReply(wrapped[0..wn], body_buf);
+        const close_frame = [_]u8{ 0x1c, 0x00, 0x00, 0x00 };
+        const app_c = quic_tls.quicKeys(client.client_app_secret, client.suite);
+        if (quic.writeShortPacket(&packet, &server_cid, &close_frame, app_c, 1)) |close_n| {
+            sendUdp(fd, port, packet[0..close_n]) catch {};
+        } else |_| {}
         return .{ .status = reply.status, .body = body_buf[0..reply.body_len] };
     }
     return error.Timeout;

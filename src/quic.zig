@@ -671,6 +671,34 @@ pub fn readCrypto(payload: []const u8, dst: []u8) Error!usize {
     return used;
 }
 
+/// True when `payload` contains a CONNECTION_CLOSE frame.
+pub fn closesConnection(payload: []const u8) bool {
+    var pos: usize = 0;
+    while (pos < payload.len) {
+        const b = payload[pos];
+        if (b == 0x1c or b == 0x1d) return true;
+        if (b == 0x06 or b & 0xf8 == 0x08) {
+            pos += 1;
+            _ = readVarint(payload, &pos) catch return false;
+            if (b != 0x06 and b & 0x04 != 0) {
+                _ = readVarint(payload, &pos) catch return false;
+            }
+            const rest = payload.len - pos;
+            const len = if (b == 0x06 or b & 0x02 != 0)
+                readVarint(payload, &pos) catch return false
+            else
+                rest;
+            if (pos + len > payload.len) return false;
+            pos += @intCast(len);
+            continue;
+        }
+        const before = pos;
+        if (!(skipAuxFrame(payload, &pos) catch return false)) return false;
+        if (pos == before) return false;
+    }
+    return false;
+}
+
 /// PADDING, PING, ACK, HANDSHAKE_DONE, and flow-control frames. CRYPTO and STREAM stay put.
 pub fn skipAuxFrame(buf: []const u8, pos: *usize) Error!bool {
     if (pos.* >= buf.len) return error.Packet;
@@ -1106,6 +1134,13 @@ test "application keys install on the slot and a 0-RTT datagram does not move st
     try std.testing.expect(conn.streams[0].active);
     try std.testing.expectEqual(@as(u16, 1), conn.stream_count);
     try std.testing.expectEqual(@as(usize, 0), conn.header_arena_used);
+}
+
+test "connection close frame is recognized" {
+    try std.testing.expect(closesConnection(&[_]u8{ 0x1c, 0x00, 0x00, 0x00 }));
+    try std.testing.expect(closesConnection(&[_]u8{ 0x00, 0x1d, 0x00, 0x00 }));
+    try std.testing.expect(!closesConnection(&[_]u8{0x01}));
+    try std.testing.expect(!closesConnection(&[_]u8{ 0x08, 0x00, 0x1c }));
 }
 
 test "lossless handshake finishes inside the amplification budget" {

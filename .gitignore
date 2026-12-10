@@ -23,3 +23,7 @@ bench/grpcjs/node_modules/
 bench/tonic/target/
 bench/kxrpc/.gradle/
 bench/kxrpc/build/
+bench/h3aioquic/.venv/
+bench/grpcpy/.venv/
+bench/grpcjava/.gradle/
+bench/grpcjava/build/

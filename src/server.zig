@@ -939,8 +939,10 @@ pub const UdpSlot = struct {
         if (dgram.len > copy.len or at >= reply.len) return 0;
         @memcpy(copy[0..dgram.len], dgram);
         const opened = quic.openShortPayload(copy[0..dgram.len], 8, c.levels[2].client, plain) catch return 0;
+        const payload = plain[0..opened.payload_len];
+        if (quic.closesConnection(payload)) c.discard = true;
         var frames: [8192]u8 = undefined;
-        const framed = h3.serve(c, srv.limits, plain[0..opened.payload_len], srv.handler, &frames) catch return 0;
+        const framed = h3.serve(c, srv.limits, payload, srv.handler, &frames) catch return 0;
         if (framed == 0) return 0;
         h3.releaseAnswered(c);
         const pn = c.spaces[2].next_send;

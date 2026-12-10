@@ -132,13 +132,14 @@ A cell is requests per second from one local run of a 200 `Hello, World!`, and t
 
 </details>
 <details name="proto">
-<summary>HTTP/3 · <code>moon run bolt:bench-h3</code> · separate clients · bolt recorded 64 timeouts · quic-go recorded 1 error</summary>
+<summary>HTTP/3 · <code>moon run bolt:bench-h3</code> · separate clients · quic-go recorded 1 error</summary>
 
 | Target | handshake |
 | --- | ---: |
-| quic-go 0.59.1 | 4,917 |
-| quinn 0.11.12 | 1,710 |
-| **bolt** | **0** |
+| **bolt** | **5,590** |
+| quic-go 0.59.1 | 4,248 |
+| quinn 0.11.12 | 1,522 |
+| aioquic 1.9.3 | 340 |
 
 </details>
 <details name="proto">
@@ -146,11 +147,13 @@ A cell is requests per second from one local run of a 200 `Hello, World!`, and t
 
 | Target | keep | 8 calls |
 | --- | ---: | ---: |
-| **bolt** | **175,987** | **1,403,259** |
-| tonic 0.14.9 | 153,072 | 365,531 |
-| grpc-go 1.85.0 | 133,986 | 411,696 |
-| kotlinx-rpc 0.11.0-grpc-190 | 55,568 | 64,339 |
-| @grpc/grpc-js 1.14.7 | 45,077 | 70,227 |
+| **bolt** | **182,377** | **1,426,659** |
+| tonic 0.14.9 | 148,772 | 344,576 |
+| grpc-go 1.85.0 | 132,501 | 377,256 |
+| grpc-java 1.81.0 | 68,478 | 69,453 |
+| kotlinx-rpc 0.11.0-grpc-190 | 49,711 | 54,029 |
+| @grpc/grpc-js 1.14.7 | 41,310 | 73,813 |
+| grpcio 1.86.0 | 11,810 | 10,195 |
 
 </details>
 
