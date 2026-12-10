@@ -19,10 +19,15 @@ function parseRate(value: string): number {
   return Number(value.replace(/[^\d]/g, ""));
 }
 
-const fastest = Math.max(...rows.map((row) => parseRate(row.times[0] ?? "0")));
+const peaks = columns.map((_, index) =>
+  Math.max(0, ...rows.map((row) => parseRate(row.times[index] ?? "0"))),
+);
 
-function barWidth(value: string): string {
-  return `${Math.max(8, Math.round((parseRate(value) / fastest) * 100))}%`;
+function barWidth(value: string, index: number): string {
+  const rate = parseRate(value);
+  const peak = peaks[index] ?? 0;
+  if (rate <= 0 || peak <= 0) return "0%";
+  return `${Math.max(8, Math.round((rate / peak) * 100))}%`;
 }
 ---
 
@@ -59,16 +64,31 @@ function barWidth(value: string): string {
                 <>
                   <td class="num-col desk">
                     <span class="filter">
-                      <span class="track"><i style={`width: ${barWidth(row.times[0])}`} /></span>
+                      <span class="track">{parseRate(row.times[0]) > 0 && <i style={`width: ${barWidth(row.times[0], 0)}`} />}</span>
                       <span class="time">{row.times[0]}</span>
                     </span>
                   </td>
-                  <td class="num-col desk">{row.times[1]}</td>
-                  <td class="num-col desk">{row.times[2]}</td>
-                  <td class="num-col desk">{row.times[3]}</td>
+                  <td class="num-col desk">
+                    <span class="filter">
+                      <span class="track">{parseRate(row.times[1]) > 0 && <i style={`width: ${barWidth(row.times[1], 1)}`} />}</span>
+                      <span class="time">{row.times[1]}</span>
+                    </span>
+                  </td>
+                  <td class="num-col desk">
+                    <span class="filter">
+                      <span class="track">{parseRate(row.times[2]) > 0 && <i style={`width: ${barWidth(row.times[2], 2)}`} />}</span>
+                      <span class="time">{row.times[2]}</span>
+                    </span>
+                  </td>
+                  <td class="num-col desk">
+                    <span class="filter">
+                      <span class="track">{parseRate(row.times[3]) > 0 && <i style={`width: ${barWidth(row.times[3], 3)}`} />}</span>
+                      <span class="time">{row.times[3]}</span>
+                    </span>
+                  </td>
                   <td class="num-col mob">
                     <span class="stack pair">
-                      <span class="track"><i style={`width: ${barWidth(row.times[0])}`} /></span>
+                      <span class="track">{parseRate(row.times[0]) > 0 && <i style={`width: ${barWidth(row.times[0], 0)}`} />}</span>
                       <span class="time">{row.times[0]}</span>
                       <span class="time">{row.times[1]}</span>
                     </span>
@@ -83,14 +103,10 @@ function barWidth(value: string): string {
               ) : (
                 row.times.map((time, index) => (
                   <td class="num-col">
-                    {index === 0 ? (
-                      <span class="filter">
-                        <span class="track"><i style={`width: ${barWidth(time)}`} /></span>
-                        <span class="time">{time}</span>
-                      </span>
-                    ) : (
-                      time
-                    )}
+                    <span class="filter">
+                      <span class="track">{parseRate(time) > 0 && <i style={`width: ${barWidth(time, index)}`} />}</span>
+                      <span class="time">{time}</span>
+                    </span>
                   </td>
                 ))
               )

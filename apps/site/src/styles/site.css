@@ -10,6 +10,7 @@
   --line-strong: #d4d9e1;
   --teal: #5468ff;
   --teal-bright: #5468ff;
+  --label: #7386ff;
   --focus: #5468ff;
   --nav: #444950;
   --grad: #5468ff;
@@ -65,6 +66,7 @@ html[data-theme="dark"] {
   --glow-2: rgba(84, 104, 255, 0.12);
   --shadow-proof: inset 1px 1px 0 0 #2c2e40, 0 3px 8px 0 #000309;
   --ours: rgba(84, 104, 255, 0.16);
+  --label: #9aa6ff;
   --syn-kw: #8b97ff;
   --syn-fn: #c4b5fd;
   --syn-ty: #fdba74;
@@ -464,7 +466,7 @@ h2 {
 }
 .label {
   margin: 0 0 0.9rem;
-  color: var(--teal);
+  color: var(--label);
   font-family: "IBM Plex Mono", ui-monospace, Menlo, monospace;
   font-size: 0.76rem;
   font-weight: 600;
