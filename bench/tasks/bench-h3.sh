@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+set -o pipefail
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 cd "$root"
 # shellcheck disable=SC1091
@@ -48,14 +49,20 @@ qp=$!
 ap=$!
 sleep 0.3
 
-./zig-out/release/bin/bolt-bench --protocol h3 --name bolt --port 18090 \
-    --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION"
-./bench/h3go/bolt-bench-h3-go --mode load --name quic-go \
+rows=/tmp/bolt-h3-rows.txt
+: >"$rows"
+
+python3 bench/resources.py --name bolt --pid "$bp" -- ./zig-out/release/bin/bolt-bench --protocol h3 --name bolt --port 18090 \
+    --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION" | tee -a "$rows"
+python3 bench/resources.py --name quic-go --pid "$gp" -- ./bench/h3go/bolt-bench-h3-go --mode load --name quic-go \
     --url https://127.0.0.1:18091/plaintext \
-    --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION"
-./bench/h3quinn/target/release/bolt-bench-h3-quinn --mode load --name quinn \
+    --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION" | tee -a "$rows"
+python3 bench/resources.py --name quinn --pid "$qp" -- ./bench/h3quinn/target/release/bolt-bench-h3-quinn --mode load --name quinn \
     --url https://127.0.0.1:18092/plaintext \
-    --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION"
-./bench/h3aioquic/.venv/bin/python bench/h3aioquic/main.py --mode load --name aioquic \
+    --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION" | tee -a "$rows"
+python3 bench/resources.py --name aioquic --pid "$ap" -- ./bench/h3aioquic/.venv/bin/python bench/h3aioquic/main.py --mode load --name aioquic \
     --url https://127.0.0.1:18098/plaintext \
-    --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION"
+    --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION" | tee -a "$rows"
+
+echo
+python3 bench/h2table.py "$rows"

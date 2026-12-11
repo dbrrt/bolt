@@ -39,6 +39,14 @@
   --syn-tg: #a16207;
   --syn-op: #64748b;
   --hover-ink: #0f172a;
+  --art-deep-1: #4254f0;
+  --art-deep-2: #5468ff;
+  --art-deep-3: #8f9bff;
+  --art-pale-1: #9aa6ff;
+  --art-pale-2: #b3bcff;
+  --art-pale-3: #cdd3ff;
+  --art-mist: #dfe3ff;
+  --art-shade: #2a36b8;
   color-scheme: light;
 }
 
@@ -78,6 +86,14 @@ html[data-theme="dark"] {
   --syn-tg: #fde68a;
   --syn-op: #8896ad;
   --hover-ink: #fff;
+  --art-deep-1: #3646d6;
+  --art-deep-2: #5468ff;
+  --art-deep-3: #8b97ff;
+  --art-pale-1: #7f8cff;
+  --art-pale-2: #a5afff;
+  --art-pale-3: #c4b5fd;
+  --art-mist: #eef0ff;
+  --art-shade: #161d7a;
   color-scheme: dark;
 }
 
@@ -193,7 +209,67 @@ html[data-nav-open] .burger .bars { display: none; }
 html[data-nav-open] .burger .cross { display: inline; }
 .nav-backdrop { display: none; }
 
-.hero { padding: 6rem 0 2.5rem; text-align: center; }
+.hero {
+  position: relative;
+  isolation: isolate;
+  padding: clamp(6.6rem, 13vw, 14.3rem) 0 2.5rem;
+  text-align: center;
+}
+.hero-art {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+}
+.hero-art svg {
+  position: absolute;
+  top: 0;
+  left: max(min(0px, 57vw - 451px), 50vw - 880px);
+  width: clamp(820px, 100vw, 1760px);
+  height: auto;
+  aspect-ratio: 1440 / 700;
+  overflow: visible;
+}
+.art-ink-deep stop:nth-child(1) { stop-color: var(--art-deep-1); }
+.art-ink-deep stop:nth-child(2) { stop-color: var(--art-deep-2); }
+.art-ink-deep stop:nth-child(3) { stop-color: var(--art-deep-3); }
+.art-ink-pale stop:nth-child(1) { stop-color: var(--art-pale-1); }
+.art-ink-pale stop:nth-child(2) { stop-color: var(--art-pale-2); }
+.art-ink-pale stop:nth-child(3) { stop-color: var(--art-pale-3); }
+.art-ink-mist stop { stop-color: var(--art-mist); }
+.art-ink-amber stop:nth-child(1) { stop-color: #ffcf4a; }
+.art-ink-amber stop:nth-child(2) { stop-color: #fdb528; }
+.art-ink-amber stop:nth-child(3) { stop-color: #f7961d; }
+.art-ink-flare stop:nth-child(1) { stop-color: #ffb02e; }
+.art-ink-flare stop:nth-child(2) { stop-color: #f9812a; }
+.art-ink-flare stop:nth-child(3) { stop-color: #f0562b; }
+.art-ink-antelope stop:nth-child(1) { stop-color: #ffc233; }
+.art-ink-antelope stop:nth-child(2) { stop-color: #f7961d; }
+.art-ink-antelope stop:nth-child(3) { stop-color: #f0562b; }
+.art-light { fill: #fff; opacity: 0.34; }
+.art-shade { fill: var(--art-shade); opacity: 0.3; }
+.art-amber .art-shade, .art-flare .art-shade, .art-antelope .art-shade { fill: #b4420f; }
+.art-far { fill: #d9731a; }
+.art-reveal {
+  stroke-dasharray: 1 2;
+  animation: art-draw var(--art-time) cubic-bezier(0.33, 0, 0.67, 0.4) calc(var(--art-delay) + var(--art-skip, 0ms)) both;
+}
+.art-antelope {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: art-leap 240ms cubic-bezier(0.2, 0.7, 0.3, 1) calc(760ms + var(--art-skip, 0ms)) both;
+}
+@keyframes art-draw {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes art-leap {
+  from { opacity: 0; transform: translate(-150px, 44px) rotate(-10deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .art-reveal, .art-antelope { animation: none; }
+}
 @media (min-width: 761px) {
   .hero {
     display: flex;

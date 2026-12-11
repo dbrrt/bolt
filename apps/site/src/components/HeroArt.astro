@@ -1,0 +1,53 @@
+---
+import { heroArt } from "../lib/heroArt";
+
+const { width, height, inks, ribbons, antelope, place } = heroArt;
+---
+
+<div class="hero-art" aria-hidden="true">
+  <svg viewBox={`0 0 ${width} ${height}`} focusable="false">
+    <defs>
+      {
+        Object.entries(inks).map(([tone, [x1, y1, x2, y2]]) => (
+          <linearGradient id={`art-${tone}`} class={`art-ink-${tone}`} gradientUnits="userSpaceOnUse" x1={x1} y1={y1} x2={x2} y2={y2}>
+            <stop offset="0" />
+            <stop offset="0.55" />
+            <stop offset="1" />
+          </linearGradient>
+        ))
+      }
+      {
+        ribbons.map((ribbon) => (
+          <mask id={`art-reveal-${ribbon.id}`} maskUnits="userSpaceOnUse" x="-300" y="-150" width={width + 600} height={height + 300}>
+            <path
+              class="art-reveal"
+              d={ribbon.reveal}
+              pathLength="1"
+              fill="none"
+              stroke="#fff"
+              stroke-width={ribbon.girth}
+              style={`--art-delay:${ribbon.delay}ms;--art-time:${ribbon.duration}ms`}
+            />
+          </mask>
+        ))
+      }
+    </defs>
+    {
+      ribbons.map((ribbon) => (
+        <g class={`art-${ribbon.tone}`} mask={`url(#art-reveal-${ribbon.id})`}>
+          <path class="art-body" d={ribbon.body} fill={`url(#art-${ribbon.tone})`} />
+          <path class="art-light" d={ribbon.lights.join("")} />
+          <path class="art-shade" d={ribbon.shades.join("")} />
+        </g>
+      ))
+    }
+    <g transform={`translate(${place.x} ${place.y}) rotate(${place.turn}) scale(${place.scale})`}>
+      <g class="art-antelope">
+        <path class="art-far" d={antelope.far} />
+        <path class="art-body" d={antelope.near} fill="url(#art-antelope)" />
+        <path class="art-light" d={antelope.lights.join("")} />
+        <path class="art-shade" d={antelope.shades.join("")} />
+      </g>
+    </g>
+  </svg>
+</div>

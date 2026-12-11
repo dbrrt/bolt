@@ -36,7 +36,7 @@ run_target() {
         fi
         sleep 0.1
     done
-    ./zig-out/release/bin/bolt-bench --protocol h2 --name "$name" --port "$port" \
+    python3 bench/resources.py --name "$name" --pid "$pid" -- ./zig-out/release/bin/bolt-bench --protocol h2 --name "$name" --port "$port" \
         --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION" | tee -a "$rows"
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true

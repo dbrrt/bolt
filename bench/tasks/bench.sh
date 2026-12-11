@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+set -o pipefail
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 cd "$root"
 # shellcheck disable=SC1091
@@ -14,6 +15,9 @@ c++ -O3 -std=c++20 -Wall -Wextra -Werror -pthread bench/cpp/server.cpp -o bench/
 "$CARGO" build --release --quiet --manifest-path bench/rust/Cargo.toml --target-dir bench/rust/target
 "$CARGO" build --release --quiet --manifest-path bench/actix/Cargo.toml --target-dir bench/actix/target
 (cd bench/fasthttp && go build -o bolt-bench-fasthttp .)
+
+rows=/tmp/bolt-h1-rows.txt
+: >"$rows"
 
 run_target() {
     name=$1
@@ -31,8 +35,8 @@ run_target() {
         fi
         sleep 0.1
     done
-    ./zig-out/release/bin/bolt-bench --name "$name" --port "$port" \
-        --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION"
+    python3 bench/resources.py --name "$name" --pid "$pid" -- ./zig-out/release/bin/bolt-bench --name "$name" --port "$port" \
+        --connections "$CONNECTIONS" --warmup "$WARMUP" --duration "$DURATION" | tee -a "$rows"
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     trap - EXIT
@@ -47,3 +51,6 @@ run_target "rust" 18082 ./bench/rust/target/release/bolt-bench-rust --port 18082
 run_target "actix" 18088 ./bench/actix/target/release/bolt-bench-actix --port 18088
 run_target "fasthttp" 18087 ./bench/fasthttp/bolt-bench-fasthttp --port 18087
 run_target "fastify" 18081 node bench/fastify/server.mjs --port 18081
+
+echo
+python3 bench/h2table.py "$rows"
