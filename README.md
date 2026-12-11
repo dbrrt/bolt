@@ -1,4 +1,9 @@
-<h1 align="center">bolt</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="apps/site/public/logo-dark.png">
+    <img src="apps/site/public/logo.png" alt="bolt" width="480">
+  </picture>
+</h1>
 
 <p align="center">
 <b>Blazing fast HTTP and gRPC framework for Zig</b>

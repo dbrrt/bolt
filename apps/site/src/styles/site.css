@@ -155,7 +155,7 @@ a:hover { color: var(--hover-ink); }
   letter-spacing: -0.03em;
 }
 .mark:hover { color: var(--ink); }
-.brand-mark { display: block; width: 1.35rem; height: 1.35rem; color: var(--teal); }
+.brand-mark { display: block; height: 2.5rem; width: auto; }
 .nav {
   display: flex;
   align-items: center;
