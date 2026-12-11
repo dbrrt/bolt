@@ -12,7 +12,8 @@ interface Props {
 }
 
 const { title, description, mainClass } = Astro.props;
-const favicon = url("favicon.png");
+const favicon = url("favicon.svg");
+const faviconPng = url("favicon.png");
 const touchIcon = url("apple-touch-icon.png");
 const site = Astro.site ?? new URL("https://dbrrt.github.io");
 const canonical = absolutePage(site, Astro.url.pathname);
@@ -54,7 +55,8 @@ const jsonLd = structuredData({
     <meta name="twitter:description" content={description} />
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#090a11" media="(prefers-color-scheme: dark)" />
-    <link rel="icon" href={favicon} type="image/png" />
+    <link rel="icon" href={faviconPng} type="image/png" sizes="256x256" />
+    <link rel="icon" href={favicon} type="image/svg+xml" />
     <link rel="apple-touch-icon" href={touchIcon} />
     <script type="application/ld+json" set:html={jsonLd} />
     <link rel="preconnect" href="https://fonts.googleapis.com" />

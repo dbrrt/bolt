@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="apps/site/public/logo-dark.png">
-    <img src="apps/site/public/logo.png" alt="bolt" width="480">
+    <source media="(prefers-color-scheme: dark)" srcset="apps/site/public/logo-dark.svg">
+    <img src="apps/site/public/logo.svg" alt="bolt" width="220">
   </picture>
 </h1>
 
