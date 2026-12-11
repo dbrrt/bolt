@@ -625,37 +625,89 @@ pub fn staticEntry(index: usize) ?struct { name: []const u8, value: []const u8 }
     return .{ .name = static_name[index], .value = static_value[index] };
 }
 
-pub fn decodeHuffman(src: []const u8, dst: []u8) ?usize {
-    var acc: u32 = 0;
-    var acc_bits: usize = 0;
-    var out: usize = 0;
-    var bi: usize = 0;
-    const total = src.len * 8;
-    while (bi < total) {
-        const bit: u32 = @intCast((src[bi / 8] >> @intCast(7 - (bi % 8))) & 1);
-        bi += 1;
-        acc = (acc << 1) | bit;
-        acc_bits += 1;
-        if (acc_bits > 30) return null;
-        var matched = false;
+const HuffFast = struct {
+    /// Indexed by the next 8 bits. Low byte is the symbol, high byte the code length. 0 means the code is longer than 8 bits.
+    short: [256]u16,
+    first_code: [31]u32,
+    count: [31]u16,
+    offset: [31]u16,
+    syms: [256]u8,
+};
+
+const huff_fast: HuffFast = blk: {
+    @setEvalBranchQuota(400_000);
+    var t: HuffFast = undefined;
+    var idx: usize = 0;
+    var l: usize = 0;
+    while (l <= 30) : (l += 1) {
+        t.offset[l] = @intCast(idx);
+        t.count[l] = 0;
+        t.first_code[l] = 0;
+        var prev: ?u32 = null;
         for (huff, 0..) |e, sym| {
-            if (e.bits == acc_bits and e.code == acc) {
-                if (out >= dst.len) return null;
-                dst[out] = @intCast(sym);
-                out += 1;
-                acc = 0;
-                acc_bits = 0;
-                matched = true;
-                break;
-            }
+            if (e.bits != l) continue;
+            if (prev) |p| {
+                if (e.code != p + 1) @compileError("Huffman code is not canonical");
+            } else t.first_code[l] = e.code;
+            prev = e.code;
+            t.syms[idx] = @intCast(sym);
+            idx += 1;
+            t.count[l] += 1;
         }
-        if (!matched and acc_bits >= 30) return null;
     }
-    if (acc_bits >= 8) return null;
-    if (acc_bits > 0) {
-        const mask = (@as(u32, 1) << @intCast(acc_bits)) - 1;
-        if (acc != mask) return null;
+    for (&t.short) |*s| s.* = 0;
+    for (huff, 0..) |e, sym| {
+        if (e.bits > 8) continue;
+        const shift = 8 - e.bits;
+        const base = e.code << shift;
+        var k: usize = 0;
+        while (k < (1 << shift)) : (k += 1) t.short[base + k] = (@as(u16, e.bits) << 8) | @as(u16, @intCast(sym));
     }
+    break :blk t;
+};
+
+pub fn decodeHuffman(src: []const u8, dst: []u8) ?usize {
+    var acc: u64 = 0;
+    var nbits: usize = 0;
+    var i: usize = 0;
+    var out: usize = 0;
+    while (true) {
+        while (nbits <= 48 and i < src.len) {
+            acc = (acc << 8) | src[i];
+            i += 1;
+            nbits += 8;
+        }
+        if (nbits == 0) return out;
+        const top: u8 = if (nbits >= 8)
+            @truncate(acc >> @intCast(nbits - 8))
+        else
+            @truncate((acc << @intCast(8 - nbits)) | ((@as(u64, 1) << @intCast(8 - nbits)) - 1));
+        const e = huff_fast.short[top];
+        var len: usize = e >> 8;
+        var sym: u8 = @truncate(e);
+        if (len == 0) {
+            var l: usize = 9;
+            const limit = @min(nbits, 30);
+            while (l <= limit) : (l += 1) {
+                const code: u32 = @truncate(acc >> @intCast(nbits - l));
+                const rel = code -% huff_fast.first_code[l];
+                if (rel < huff_fast.count[l]) {
+                    sym = huff_fast.syms[huff_fast.offset[l] + rel];
+                    len = l;
+                    break;
+                }
+            }
+            if (len == 0) break;
+        } else if (len > nbits) break;
+        if (out >= dst.len) return null;
+        dst[out] = sym;
+        out += 1;
+        nbits -= len;
+        acc &= (@as(u64, 1) << @intCast(nbits)) - 1;
+    }
+    // What is left must be padding: fewer than 8 bits, all ones.
+    if (i < src.len or nbits >= 8) return null;
+    if (acc != (@as(u64, 1) << @intCast(nbits)) - 1) return null;
     return out;
 }
 
@@ -796,4 +848,66 @@ test "HPACK rejects an index that does not exist" {
     var arena: [64]u8 = undefined;
     const bad = [_]u8{0xff, 0x00};
     try std.testing.expectError(error.Compression, decode(&table, &bad, &headers, &arena));
+}
+
+fn decodeHuffmanBitwise(src: []const u8, dst: []u8) ?usize {
+    var acc: u32 = 0;
+    var acc_bits: usize = 0;
+    var out: usize = 0;
+    var bi: usize = 0;
+    const total = src.len * 8;
+    while (bi < total) {
+        const bit: u32 = @intCast((src[bi / 8] >> @intCast(7 - (bi % 8))) & 1);
+        bi += 1;
+        acc = (acc << 1) | bit;
+        acc_bits += 1;
+        if (acc_bits > 30) return null;
+        var matched = false;
+        for (huff, 0..) |e, sym| {
+            if (e.bits == acc_bits and e.code == acc) {
+                if (out >= dst.len) return null;
+                dst[out] = @intCast(sym);
+                out += 1;
+                acc = 0;
+                acc_bits = 0;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched and acc_bits >= 30) return null;
+    }
+    if (acc_bits >= 8) return null;
+    if (acc_bits > 0) {
+        const mask = (@as(u32, 1) << @intCast(acc_bits)) - 1;
+        if (acc != mask) return null;
+    }
+    return out;
+}
+
+
+test "table Huffman decoder agrees with the bit-at-a-time decoder" {
+    var prng = std.Random.DefaultPrng.init(0x1234);
+    const r = prng.random();
+    var round: usize = 0;
+    while (round < 20000) : (round += 1) {
+        var plain: [48]u8 = undefined;
+        const n = r.uintLessThan(usize, plain.len + 1);
+        for (plain[0..n]) |*c| c.* = if (r.boolean()) r.int(u8) else r.intRangeAtMost(u8, 0x20, 0x7e);
+        var enc: [256]u8 = undefined;
+        const en = encodeHuffman(plain[0..n], &enc).?;
+        var a: [64]u8 = undefined;
+        var b: [64]u8 = undefined;
+        const an = decodeHuffman(enc[0..en], &a).?;
+        const bn = decodeHuffmanBitwise(enc[0..en], &b).?;
+        try std.testing.expectEqualSlices(u8, plain[0..n], a[0..an]);
+        try std.testing.expectEqualSlices(u8, b[0..bn], a[0..an]);
+        // arbitrary bytes: both must accept or reject together, and agree when they accept
+        var junk: [24]u8 = undefined;
+        const jn = r.uintLessThan(usize, junk.len + 1);
+        r.bytes(junk[0..jn]);
+        const ja = decodeHuffman(junk[0..jn], &a);
+        const jb = decodeHuffmanBitwise(junk[0..jn], &b);
+        try std.testing.expectEqual(jb == null, ja == null);
+        if (ja) |len_a| try std.testing.expectEqualSlices(u8, b[0..jb.?], a[0..len_a]);
+    }
 }

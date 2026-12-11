@@ -36,11 +36,6 @@ pub const PnSpace = struct {
     largest_recv: u64 = 0,
     recv_seen: bool = false,
     ack_eliciting_recv: bool = false,
-    crypto_recv: [16384]u8 = undefined,
-    crypto_recv_len: usize = 0,
-    crypto_send: [16384]u8 = undefined,
-    crypto_send_len: usize = 0,
-    crypto_send_off: usize = 0,
 };
 
 pub const Recovery = struct {
@@ -160,15 +155,15 @@ pub fn destroy(gpa: std.mem.Allocator, conn: *QuicConn) void {
 
 /// Copy Initial, Handshake, and Application keys onto the slot. 0-RTT keys are not installed.
 pub fn installKeys(conn: *QuicConn, hs: *const quic_tls.Handshake) void {
-    conn.levels[0] = quic_tls.initialLevel(&hs.original_dcid);
-    if (hs.hs_keys_ready) {
+    if (!conn.levels[0].installed) conn.levels[0] = quic_tls.initialLevel(&hs.original_dcid);
+    if (hs.hs_keys_ready and !conn.levels[1].installed) {
         conn.levels[1] = .{
             .client = quic_tls.quicKeys(hs.client_hs_secret, hs.suite),
             .server = quic_tls.quicKeys(hs.server_hs_secret, hs.suite),
             .installed = true,
         };
     }
-    if (hs.app_keys_ready) {
+    if (hs.app_keys_ready and !conn.levels[2].installed) {
         conn.levels[2] = .{
             .client = quic_tls.quicKeys(hs.client_app_secret, hs.suite),
             .server = quic_tls.quicKeys(hs.server_app_secret, hs.suite),
@@ -330,8 +325,8 @@ fn ingestLong(conn: *QuicConn, source: Source, hdr: Header, packet: []const u8) 
     @memcpy(copy[0..packet.len], packet);
     var plain: [2048]u8 = undefined;
     const opened = if (hdr.kind == .initial) blk: {
-        const level = quic_tls.initialLevel(conn.original_dcid.slice());
-        break :blk try openLongPayload(copy[0..packet.len], level.client, &plain);
+        if (!conn.levels[0].installed) conn.levels[0] = quic_tls.initialLevel(conn.original_dcid.slice());
+        break :blk try openLongPayload(copy[0..packet.len], conn.levels[0].client, &plain);
     } else blk: {
         if (!conn.levels[1].installed) return error.State;
         break :blk try openLongPayload(copy[0..packet.len], conn.levels[1].client, &plain);
@@ -352,8 +347,7 @@ fn ingestLong(conn: *QuicConn, source: Source, hdr: Header, packet: []const u8) 
 }
 
 fn installConnKeys(conn: *QuicConn) void {
-    const hs = conn.hs;
-    installKeys(conn, &hs);
+    installKeys(conn, &conn.hs);
 }
 
 fn addressedTo(conn: *const QuicConn, dcid: []const u8) bool {
