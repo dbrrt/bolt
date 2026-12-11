@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tag matches build.zig.zon version
+        run: |
+          zon_version=$(sed -n 's/^ *\.version = "\(.*\)",.*/\1/p' build.zig.zon)
+          if [ "v${zon_version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match build.zig.zon version v${zon_version}" >&2
+            exit 1
+          fi
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-aarch64
+          - os: macos-15-intel
+            target: macos-x86_64
+          - os: macos-latest
+            target: macos-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Test
+        run: zig build test
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseFast --prefix dist
+
+      - name: Package
+        run: |
+          name="bolt-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir "$name"
+          cp dist/bin/* LICENSE README.md "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          (sha256sum "$name.tar.gz" 2>/dev/null || shasum -a 256 "$name.tar.gz") > "$name.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: bolt-${{ matrix.target }}
+          path: |
+            bolt-*.tar.gz
+            bolt-*.tar.gz.sha256
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: bolt-*
+          merge-multiple: true
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" bolt-*.tar.gz bolt-*.tar.gz.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
