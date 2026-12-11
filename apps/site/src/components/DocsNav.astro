@@ -101,7 +101,7 @@ const reference: Item[] = [
 ];
 
 const hrefFor = (itemPage: "guide" | "reference", id: string) =>
-  page === itemPage ? `#${id}` : url(`${itemPage}/#${id}`);
+  page === itemPage ? `#${id}` : url(`${itemPage === "guide" ? "docs" : itemPage}/#${id}`);
 
 const initial = page === "guide" ? "Install" : "Server";
 ---

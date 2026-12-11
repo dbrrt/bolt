@@ -133,6 +133,7 @@ const jsonLd = structuredData({
         });
         markProtoTabs(protocol);
         placeProtoTabs();
+        placeProtoPill();
         try {
           localStorage.setItem("bolt-protocol", protocol);
         } catch {}
@@ -161,10 +162,31 @@ const jsonLd = structuredData({
         applyProtocol(tab.dataset.protoTab);
         tab.focus();
       });
+      const placeProtoPill = () => {
+        const protocol = document.documentElement.dataset.protocol ?? "h1";
+        document.querySelectorAll<HTMLElement>(".proto").forEach((group) => {
+          const pill = group.querySelector<HTMLElement>(".proto-pill");
+          const opt = group.querySelector<HTMLElement>(`.proto-opt[data-protocol="${protocol}"]`);
+          if (!pill || !opt) return;
+          pill.style.width = `${opt.offsetWidth}px`;
+          pill.style.height = `${opt.offsetHeight}px`;
+          pill.style.transform = `translate(${opt.offsetLeft}px, ${opt.offsetTop}px)`;
+          group.classList.add("proto-ready");
+        });
+      };
       if (document.querySelector("[data-protocol-input], [data-proto-tab]")) {
         applyProtocol(document.documentElement.dataset.protocol ?? "h1");
-        window.addEventListener("resize", placeProtoTabs);
-        document.fonts?.ready.then(placeProtoTabs);
+        requestAnimationFrame(() => {
+          document.querySelectorAll(".proto").forEach((group) => group.classList.add("proto-slide"));
+        });
+        window.addEventListener("resize", () => {
+          placeProtoTabs();
+          placeProtoPill();
+        });
+        document.fonts?.ready.then(() => {
+          placeProtoTabs();
+          placeProtoPill();
+        });
       }
       document.querySelectorAll("[data-copy]").forEach((button) => {
         button.addEventListener("click", async () => {

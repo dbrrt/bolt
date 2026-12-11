@@ -45,7 +45,7 @@ pub fn main() !void {
 
 ## Install
 
-Zig 0.16.0. The [install guide](https://dbrrt.github.io/bolt/guide/#install) uses this fetch.
+Zig 0.16.0. The [install guide](https://dbrrt.github.io/bolt/docs/#install) uses this fetch.
 
 ```bash
 zig fetch --save git+https://github.com/dbrrt/bolt.git
