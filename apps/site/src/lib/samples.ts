@@ -228,32 +228,106 @@ Hello, bolt!`;
 
 export const grpcRun = `zig build run -Doptimize=ReleaseFast -- --grpc`;
 
-export const authProto = `syntax = "proto3";
+export const authRuntime = `var io_state: std.Io.Threaded = undefined;
 
-package auth.v1;
-
-service AuthService {
-  rpc UserInfo (UserInfoRequest)
-      returns (UserInfoResponse);
-}
-
-message UserInfoRequest {}
-
-message UserInfoResponse {
-  string id = 1;
-  string display_name = 2;
-  string email = 3;
-  bool active = 4;
+pub fn main() !void {
+    io_state = .init(std.heap.page_allocator, .{});
+    defer io_state.deinit();
+    var server = bolt.Server.init("127.0.0.1", 8080, &handler, .{});
+    try server.run();
 }`;
 
-export const auth0UserInfo = `curl -sS "https://{domain}/userinfo" \\
-  -H "Authorization: Bearer $TOKEN"`;
+export const authdogUser = `const authdog = @import("authdog");
 
-export const oktaUserInfo = `curl -sS "https://{domain}/oauth2/{server}/v1/userinfo" \\
-  -H "Authorization: Bearer $TOKEN"`;
+fn authdogUser(resp: *bolt.Response, token: []const u8) void {
+    var client = authdog.AuthdogClient.init(std.heap.page_allocator, .{
+        .base_url = "https://api.authdog.com",
+        .io = io_state.io(),
+    }) catch {
+        resp.status = 502;
+        return;
+    };
+    defer client.deinit();
 
-export const entraUserInfo = `curl -sS https://graph.microsoft.com/oidc/userinfo \\
-  -H "Authorization: Bearer $TOKEN"`;
+    const info = client.getUserInfo(token) catch |err| {
+        const rejected = authdog.isAuthenticationError(err);
+        resp.status = if (rejected) 401 else 502;
+        return;
+    };
+    defer info.deinit();
+
+    if (!info.user.active) {
+        resp.status = 403;
+        return;
+    }
+
+    const email = if (info.user.emails.len == 0) "" else info.user.emails[0].value;
+    resp.body = resp.formatBody("{s} {s} {s}", .{
+        info.user.id,
+        info.user.display_name,
+        email,
+    });
+}`;
+
+const idpUser = (name: string, url: string) => `fn ${name}(resp: *bolt.Response, token: []const u8) void {
+    const Profile = struct {
+        sub: []const u8,
+        name: ?[]const u8 = null,
+        email: ?[]const u8 = null,
+    };
+    const allocator = std.heap.page_allocator;
+    var client: std.http.Client = .{
+        .allocator = allocator,
+        .io = io_state.io(),
+    };
+    defer client.deinit();
+
+    const authorization = std.fmt.allocPrint(allocator, "Bearer {s}", .{token}) catch {
+        resp.status = 500;
+        return;
+    };
+    defer allocator.free(authorization);
+
+    var body: std.Io.Writer.Allocating = .init(allocator);
+    defer body.deinit();
+
+    const result = client.fetch(.{
+        .location = .{ .url = "${url}" },
+        .headers = .{
+            .authorization = .{ .override = authorization },
+        },
+        .response_writer = &body.writer,
+    }) catch {
+        resp.status = 502;
+        return;
+    };
+    if (result.status != .ok) {
+        resp.status = if (result.status == .unauthorized) 401 else 502;
+        return;
+    }
+
+    const profile = std.json.parseFromSlice(Profile, allocator, body.written(), .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        resp.status = 502;
+        return;
+    };
+    defer profile.deinit();
+
+    const name = profile.value.name orelse "";
+    const email = profile.value.email orelse "";
+    resp.body = resp.formatBody("{s} {s} {s}", .{
+        profile.value.sub,
+        name,
+        email,
+    });
+}`;
+
+export const auth0User = idpUser("auth0User", "https://{domain}/userinfo");
+
+export const oktaUser = idpUser("oktaUser", "https://{domain}/oauth2/{server}/v1/userinfo");
+
+export const entraUser = idpUser("entraUser", "https://graph.microsoft.com/oidc/userinfo");
 
 export const authHandler = `fn handler(
     req: *const bolt.Request,

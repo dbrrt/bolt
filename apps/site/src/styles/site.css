@@ -415,7 +415,8 @@ h1 {
   height: 1.06em;
   width: calc(1.06em * 301 / 140);
   margin-inline: 0.1em 0;
-  vertical-align: -0.42em;
+  /* Letter baseline is y=117 in the 140-tall wordmark; the bolt hangs below it. */
+  vertical-align: calc(-1.06em * 23 / 140);
 }
 .zig-logo-dark { display: none; }
 html[data-theme="dark"] .zig-logo-light { display: none; }

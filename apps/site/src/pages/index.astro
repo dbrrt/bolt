@@ -109,7 +109,7 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
             <ProtocolTabs />
             <div class="for-proto for-proto-h1">
               <div class="proof-body">
-                <ProofFiles group="h1" files={[handlerFile, mainFile]} />
+                <ProofFiles group="h1" files={[mainFile, handlerFile]} />
                 <div class="pane night">
                   <div class="block-head">
                     <p class="pane-label">GET /plaintext</p>
@@ -121,7 +121,7 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
             </div>
             <div class="for-proto for-proto-h2">
               <div class="proof-body">
-                <ProofFiles group="h2" files={[handlerFile, mainFile]} />
+                <ProofFiles group="h2" files={[mainFile, handlerFile]} />
                 <div class="pane night">
                   <div class="block-head">
                     <p class="pane-label">Client</p>
@@ -133,7 +133,7 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
             </div>
             <div class="for-proto for-proto-h3">
               <div class="proof-body">
-                <ProofFiles group="h3" files={[handlerFile, h3MainFile]} />
+                <ProofFiles group="h3" files={[h3MainFile, handlerFile]} />
                 <div class="pane night">
                   <div class="block-head">
                     <p class="pane-label">GET /plaintext</p>
@@ -145,7 +145,7 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
             </div>
             <div class="for-proto for-proto-grpc">
               <div class="proof-body">
-                <ProofFiles group="grpc" files={[grpcProtoFile, grpcHelloFile, grpcHandlerFile, grpcMainFile]} />
+                <ProofFiles group="grpc" files={[grpcMainFile, grpcProtoFile, grpcHelloFile, grpcHandlerFile]} />
                 <div class="pane night">
                   <div class="block-head">
                     <p class="pane-label">Call</p>
