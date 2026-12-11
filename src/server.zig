@@ -756,10 +756,39 @@ pub fn flushWrites(c: *ConnMeta, wbuf: *[write_cap]u8, ext: *ExtBody) bool {
 }
 
 pub const udp_scratch_len = 65535;
-const udp_conn_cap = 256;
-const udp_map_cap = 512;
+const udp_conn_cap = 512;
+/// Slots in the connection-id table. A power of two, and at least four times the ids a full worker holds.
+const cid_table_cap = 4096;
+const cid_table_mask = cid_table_cap - 1;
+/// Ids one connection can own: its own, the client's first destination id, and one spare.
+const cids_per_conn = 3;
+const sweep_interval_ms = 1000;
+/// Datagrams taken from the socket in one `recvmmsg`, and replies sent in one `sendmmsg`.
+const mmsg_in = 32;
+const mmsg_out = 16;
+/// A datagram longer than this is dropped on the batched path. The 4 KiB copy buffer rejects it later anyway.
+const mmsg_dgram_cap = 4096;
+const reply_cap = 8192;
 
-/// One worker's UDP socket, datagram scratch, and connection-id map.
+const CidEntry = struct {
+    cid: [20]u8 = undefined,
+    len: u8 = 0,
+    idx: u16 = 0,
+    hash: u32 = 0,
+};
+
+const CidKey = struct {
+    cid: [20]u8 = undefined,
+    len: u8 = 0,
+};
+
+const is_linux = builtin.os.tag == .linux;
+
+fn hashCid(cid: []const u8) u32 {
+    return @truncate(std.hash.Wyhash.hash(0, cid));
+}
+
+/// One worker's UDP socket, datagram scratch, and connection-id table.
 pub const UdpSlot = struct {
     fd: posix.fd_t = -1,
     gpa: std.mem.Allocator = undefined,
@@ -769,10 +798,15 @@ pub const UdpSlot = struct {
     plain: []u8 = &.{},
     conns: []?*quic.QuicConn = &.{},
     conn_count: u16 = 0,
-    map_cid: [][20]u8 = &.{},
-    map_cid_len: []u8 = &.{},
-    map_idx: []u16 = &.{},
-    map_used: usize = 0,
+    /// Open-addressed table keyed by connection id. Deletion shifts entries back, so there are no tombstones.
+    cids: []CidEntry = &.{},
+    cid_count: usize = 0,
+    /// The ids each connection slot put in `cids`, so freeing the slot removes exactly those.
+    slot_keys: [][cids_per_conn]CidKey = &.{},
+    slot_key_count: [udp_conn_cap]u8 = [_]u8{0} ** udp_conn_cap,
+    free_stack: [udp_conn_cap]u16 = undefined,
+    free_len: usize = 0,
+    next_sweep_ms: i64 = 0,
     map_mu: std.c.pthread_mutex_t = .{},
     /// Which fan-out worker owns each connection slot. Used only when `fans` is set.
     home: [udp_conn_cap]u8 = [_]u8{0} ** udp_conn_cap,
@@ -783,11 +817,24 @@ pub const UdpSlot = struct {
     /// Wiped connection objects kept for the next handshake so each one is not a fresh mapping.
     spare: [32]?*quic.QuicConn = [_]?*quic.QuicConn{null} ** 32,
     spare_len: usize = 0,
+    /// Linux batching. `in_*` hold datagrams taken by one `recvmmsg`, `out_*` the replies waiting for `sendmmsg`.
+    in_bufs: []u8 = &.{},
+    in_msgs: []mmsghdr = &.{},
+    in_iov: []posix.iovec = &.{},
+    in_addr: []posix.sockaddr.in = &.{},
+    out_bufs: []u8 = &.{},
+    out_msgs: []mmsghdr = &.{},
+    out_iov: []posix.iovec = &.{},
+    out_addr: []posix.sockaddr.in = &.{},
+    out_n: usize = 0,
+    batching: bool = false,
+
+    const mmsghdr = if (is_linux) std.os.linux.mmsghdr else extern struct { len: u32 };
 
     pub fn init(gpa: std.mem.Allocator, fd: posix.fd_t) !UdpSlot {
         const scratch = try gpa.alloc(u8, udp_scratch_len);
         errdefer gpa.free(scratch);
-        const reply = try gpa.alloc(u8, 8192);
+        const reply = try gpa.alloc(u8, reply_cap);
         errdefer gpa.free(reply);
         const copy = try gpa.alloc(u8, 4096);
         errdefer gpa.free(copy);
@@ -796,13 +843,12 @@ pub const UdpSlot = struct {
         const conns = try gpa.alloc(?*quic.QuicConn, udp_conn_cap);
         errdefer gpa.free(conns);
         @memset(conns, null);
-        const map_cid = try gpa.alloc([20]u8, udp_map_cap);
-        errdefer gpa.free(map_cid);
-        const map_cid_len = try gpa.alloc(u8, udp_map_cap);
-        errdefer gpa.free(map_cid_len);
-        @memset(map_cid_len, 0);
-        const map_idx = try gpa.alloc(u16, udp_map_cap);
-        return .{
+        const cids = try gpa.alloc(CidEntry, cid_table_cap);
+        errdefer gpa.free(cids);
+        for (cids) |*e| e.len = 0;
+        const slot_keys = try gpa.alloc([cids_per_conn]CidKey, udp_conn_cap);
+        errdefer gpa.free(slot_keys);
+        var self: UdpSlot = .{
             .fd = fd,
             .gpa = gpa,
             .scratch = scratch,
@@ -810,10 +856,30 @@ pub const UdpSlot = struct {
             .copy = copy,
             .plain = plain,
             .conns = conns,
-            .map_cid = map_cid,
-            .map_cid_len = map_cid_len,
-            .map_idx = map_idx,
+            .cids = cids,
+            .slot_keys = slot_keys,
         };
+        if (is_linux) try self.initBatch();
+        return self;
+    }
+
+    fn initBatch(self: *UdpSlot) !void {
+        const gpa = self.gpa;
+        self.in_bufs = try gpa.alloc(u8, mmsg_in * mmsg_dgram_cap);
+        errdefer gpa.free(self.in_bufs);
+        self.in_msgs = try gpa.alloc(mmsghdr, mmsg_in);
+        errdefer gpa.free(self.in_msgs);
+        self.in_iov = try gpa.alloc(posix.iovec, mmsg_in);
+        errdefer gpa.free(self.in_iov);
+        self.in_addr = try gpa.alloc(posix.sockaddr.in, mmsg_in);
+        errdefer gpa.free(self.in_addr);
+        self.out_bufs = try gpa.alloc(u8, mmsg_out * reply_cap);
+        errdefer gpa.free(self.out_bufs);
+        self.out_msgs = try gpa.alloc(mmsghdr, mmsg_out);
+        errdefer gpa.free(self.out_msgs);
+        self.out_iov = try gpa.alloc(posix.iovec, mmsg_out);
+        errdefer gpa.free(self.out_iov);
+        self.out_addr = try gpa.alloc(posix.sockaddr.in, mmsg_out);
     }
 
     pub fn deinit(self: *UdpSlot) void {
@@ -833,18 +899,39 @@ pub const UdpSlot = struct {
         self.gpa.free(self.copy);
         self.gpa.free(self.plain);
         self.gpa.free(self.conns);
-        self.gpa.free(self.map_cid);
-        self.gpa.free(self.map_cid_len);
-        self.gpa.free(self.map_idx);
+        self.gpa.free(self.cids);
+        self.gpa.free(self.slot_keys);
+        if (self.in_bufs.len != 0) {
+            self.gpa.free(self.in_bufs);
+            self.gpa.free(self.in_msgs);
+            self.gpa.free(self.in_iov);
+            self.gpa.free(self.in_addr);
+            self.gpa.free(self.out_bufs);
+            self.gpa.free(self.out_msgs);
+            self.gpa.free(self.out_iov);
+            self.gpa.free(self.out_addr);
+            self.in_bufs = &.{};
+        }
         self.scratch = &.{};
         self.conn_count = 0;
-        self.map_used = 0;
+        self.cid_count = 0;
+    }
+
+    /// The map lock only matters when fan-out threads share the table. Without them it is skipped.
+    inline fn lock(self: *UdpSlot) void {
+        if (self.fans != null) _ = std.c.pthread_mutex_lock(&self.map_mu);
+    }
+
+    inline fn unlock(self: *UdpSlot) void {
+        if (self.fans != null) _ = std.c.pthread_mutex_unlock(&self.map_mu);
     }
 
     /// Drain every datagram already queued, then demux on the destination connection id.
     pub fn pump(self: *UdpSlot, srv: *Server) void {
         if (self.fd < 0 or self.scratch.len == 0 or !srv.limits.http3) return;
         ensureFans(self, srv);
+        self.maybeSweep(monotonicMs());
+        if (is_linux and self.fans == null and self.in_bufs.len != 0) return self.pumpBatched(srv);
         while (true) {
             var src: posix.sockaddr.in = undefined;
             var slen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
@@ -861,6 +948,92 @@ pub const UdpSlot = struct {
         }
     }
 
+    /// `recvmmsg` up to `mmsg_in` datagrams, handle each, then send every reply with one `sendmmsg`.
+    /// A short read means the queue was empty, so the extra `recvfrom` that ends the plain loop is skipped.
+    fn pumpBatched(self: *UdpSlot, srv: *Server) void {
+        if (!is_linux) return;
+        const linux = std.os.linux;
+        self.batching = true;
+        defer self.batching = false;
+        while (true) {
+            for (self.in_msgs, 0..) |*m, k| {
+                self.in_iov[k] = .{ .base = self.in_bufs[k * mmsg_dgram_cap ..].ptr, .len = mmsg_dgram_cap };
+                m.* = .{
+                    .hdr = .{
+                        .name = @ptrCast(&self.in_addr[k]),
+                        .namelen = @sizeOf(posix.sockaddr.in),
+                        .iov = @ptrCast(&self.in_iov[k]),
+                        .iovlen = 1,
+                        .control = null,
+                        .controllen = 0,
+                        .flags = 0,
+                    },
+                    .len = 0,
+                };
+            }
+            const rc = linux.recvmmsg(self.fd, self.in_msgs.ptr, mmsg_in, linux.MSG.DONTWAIT, null);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return,
+            }
+            const got: usize = rc;
+            for (self.in_msgs[0..got], 0..) |m, k| {
+                const n: usize = m.len;
+                if (n == 0 or (m.hdr.flags & linux.MSG.TRUNC) != 0) continue;
+                if (m.hdr.namelen < @sizeOf(posix.sockaddr.in) or self.in_addr[k].family != posix.AF.INET) continue;
+                const dgram = self.in_bufs[k * mmsg_dgram_cap ..][0..n];
+                const slot = self.out_bufs[self.out_n * reply_cap ..][0..reply_cap];
+                self.handleDatagram(srv, dgram, self.in_addr[k], m.hdr.namelen, slot, self.copy, self.plain);
+            }
+            self.flushOut();
+            if (got < mmsg_in) return;
+        }
+    }
+
+    /// Queue one reply of `n` bytes held in `reply`, or send it now when not batching. At most one
+    /// reply is queued per datagram, and the datagram's `reply` slice is the slot at `out_n`.
+    fn emit(self: *UdpSlot, reply: []u8, n: usize, src: posix.sockaddr.in, slen: posix.socklen_t) void {
+        if (!(is_linux and self.batching)) {
+            _ = posix.system.sendto(self.fd, reply.ptr, n, 0, @ptrCast(&src), slen);
+            return;
+        }
+        const i = self.out_n;
+        self.out_addr[i] = src;
+        self.out_iov[i] = .{ .base = reply.ptr, .len = n };
+        self.out_msgs[i] = .{
+            .hdr = .{
+                .name = @ptrCast(&self.out_addr[i]),
+                .namelen = @sizeOf(posix.sockaddr.in),
+                .iov = @ptrCast(&self.out_iov[i]),
+                .iovlen = 1,
+                .control = null,
+                .controllen = 0,
+                .flags = 0,
+            },
+            .len = 0,
+        };
+        self.out_n += 1;
+        if (self.out_n == mmsg_out) self.flushOut();
+    }
+
+    fn flushOut(self: *UdpSlot) void {
+        if (!is_linux) return;
+        const linux = std.os.linux;
+        var sent: usize = 0;
+        var attempts: usize = 0;
+        while (sent < self.out_n and attempts < 2 * mmsg_out) : (attempts += 1) {
+            const rc = linux.sendmmsg(self.fd, self.out_msgs[sent..].ptr, @intCast(self.out_n - sent), linux.MSG.NOSIGNAL);
+            switch (linux.errno(rc)) {
+                .SUCCESS => sent += rc,
+                .INTR => {},
+                // A full send buffer or an ICMP error for the first reply drops it, as a failed `sendto` did.
+                else => sent += 1,
+            }
+        }
+        self.out_n = 0;
+    }
+
     fn handleDatagram(
         self: *UdpSlot,
         srv: *Server,
@@ -875,9 +1048,7 @@ pub const UdpSlot = struct {
         var conn = self.find(dcid);
         if (conn == null) {
             if (quic.negotiateVersion(dgram, reply)) |vn| {
-                if (vn != 0) {
-                    _ = posix.system.sendto(self.fd, reply.ptr, vn, 0, @ptrCast(&src), slen);
-                }
+                if (vn != 0) self.emit(reply, vn, src, slen);
                 return;
             }
             if (!isNewInitial(dgram)) return;
@@ -904,10 +1075,8 @@ pub const UdpSlot = struct {
             .idle_timeout_ms = srv.limits.idle_timeout_ms,
         }, dgram, reply) catch 0;
         if (c.discard) {
-            if (flight != 0) {
-                _ = posix.system.sendto(self.fd, reply.ptr, flight, 0, @ptrCast(&src), slen);
-            }
-            _ = std.c.pthread_mutex_lock(&self.map_mu);
+            if (flight != 0) self.emit(reply, flight, src, slen);
+            self.lock();
             if (self.fans == null) {
                 self.release(c);
             } else if (self.indexOf(c)) |i| {
@@ -915,14 +1084,14 @@ pub const UdpSlot = struct {
                 self.closing[i] = true;
                 if (self.inflight[i] == 0) self.release(c);
             }
-            _ = std.c.pthread_mutex_unlock(&self.map_mu);
+            self.unlock();
             return;
         }
         var total: usize = flight;
         if ((dgram[0] & 0x80) == 0 and c.handshake_done) {
             total += replyApplication(c, dgram, srv, flight, reply, copy, plain);
         }
-        _ = std.c.pthread_mutex_lock(&self.map_mu);
+        self.lock();
         _ = self.remember(c, &c.local_cid);
         if (c.original_dcid.len != 0) _ = self.remember(c, c.original_dcid.slice());
         // A finished response leaves the connection in place so the next datagram
@@ -935,10 +1104,8 @@ pub const UdpSlot = struct {
             if (c.discard) self.closing[i] = true;
             if (self.closing[i] and self.inflight[i] == 0) self.release(c);
         }
-        _ = std.c.pthread_mutex_unlock(&self.map_mu);
-        if (total != 0) {
-            _ = posix.system.sendto(self.fd, reply.ptr, total, 0, @ptrCast(&src), slen);
-        }
+        self.unlock();
+        if (total != 0) self.emit(reply, total, src, slen);
     }
 
     fn replyApplication(c: *quic.QuicConn, dgram: []const u8, srv: *Server, at: usize, reply: []u8, copy: []u8, plain: []u8) usize {
@@ -958,34 +1125,64 @@ pub const UdpSlot = struct {
         return n;
     }
 
+    /// Free connections whose idle timer ran out. Runs at most once per `sweep_interval_ms`, and only
+    /// when a datagram arrives, so a quiet server keeps its slots until it hears from anyone.
+    fn maybeSweep(self: *UdpSlot, now_ms: i64) void {
+        if (now_ms < self.next_sweep_ms) return;
+        self.next_sweep_ms = now_ms + sweep_interval_ms;
+        self.lock();
+        defer self.unlock();
+        self.sweepIdle(now_ms);
+    }
+
+    /// The caller holds the map lock when there is one.
+    fn sweepIdle(self: *UdpSlot, now_ms: i64) void {
+        var i: usize = 0;
+        while (i < self.conn_count) : (i += 1) {
+            const c = self.conns[i] orelse continue;
+            if (!quic.idleReapable(c, now_ms)) continue;
+            if (self.fans == null or self.inflight[i] == 0) {
+                self.release(c);
+            } else {
+                self.closing[i] = true;
+            }
+        }
+    }
+
     fn spawn(self: *UdpSlot, identity: *const quic_tls.Identity) ?*quic.QuicConn {
-        const idx = self.freeSlot() orelse return null;
+        const idx = self.freeSlot() orelse blk: {
+            // Full: a sweep may free the slots of clients that left without a CONNECTION_CLOSE.
+            self.sweepIdle(monotonicMs());
+            break :blk self.freeSlot() orelse return null;
+        };
         const conn = blk: {
             if (self.spare_len > 0) {
                 self.spare_len -= 1;
                 break :blk self.spare[self.spare_len].?;
             }
-            break :blk quic.create(self.gpa) catch return null;
+            break :blk quic.create(self.gpa) catch {
+                self.returnSlot(idx);
+                return null;
+            };
         };
-        var cid: [8]u8 = undefined;
-        var seed: [32]u8 = undefined;
-        var rnd: [32]u8 = undefined;
-        quic.randomBytes(&cid);
-        quic.randomBytes(&seed);
+        // One draw covers the connection id, the key-share seed, and the ServerHello random.
+        var rnd: [72]u8 = undefined;
         quic.randomBytes(&rnd);
-        quic.startServer(conn, identity, cid, seed, rnd) catch {
+        quic.startServer(conn, identity, rnd[0..8].*, rnd[8..40].*, rnd[40..72].*) catch {
             quic.destroy(self.gpa, conn);
+            self.returnSlot(idx);
             return null;
         };
+        conn.slot = idx;
         self.conns[idx] = conn;
-        _ = self.remember(conn, &cid);
+        _ = self.remember(conn, rnd[0..8]);
         return conn;
     }
 
     fn freeSlot(self: *UdpSlot) ?u16 {
-        var i: usize = 0;
-        while (i < self.conn_count) : (i += 1) {
-            if (self.conns[i] == null) return @intCast(i);
+        if (self.free_len > 0) {
+            self.free_len -= 1;
+            return self.free_stack[self.free_len];
         }
         if (self.conn_count >= self.conns.len) return null;
         const idx: u16 = self.conn_count;
@@ -993,24 +1190,24 @@ pub const UdpSlot = struct {
         return idx;
     }
 
+    fn returnSlot(self: *UdpSlot, idx: u16) void {
+        self.free_stack[self.free_len] = idx;
+        self.free_len += 1;
+    }
+
     fn release(self: *UdpSlot, conn: *quic.QuicConn) void {
         const idx = self.indexOf(conn) orelse return;
-        var i: usize = 0;
-        while (i < self.map_used) {
-            if (self.map_idx[i] != idx) {
-                i += 1;
-                continue;
-            }
-            self.map_used -= 1;
-            const last = self.map_used;
-            self.map_idx[i] = self.map_idx[last];
-            self.map_cid_len[i] = self.map_cid_len[last];
-            self.map_cid[i] = self.map_cid[last];
-            self.map_cid_len[last] = 0;
+        var k: usize = 0;
+        while (k < self.slot_key_count[idx]) : (k += 1) {
+            const key = &self.slot_keys[idx][k];
+            self.removeCid(key.cid[0..key.len]);
         }
+        self.slot_key_count[idx] = 0;
         self.conns[idx] = null;
         self.inflight[idx] = 0;
         self.closing[idx] = false;
+        conn.slot = quic.no_slot;
+        self.returnSlot(idx);
         if (self.spare_len < self.spare.len) {
             conn.wipe();
             self.spare[self.spare_len] = conn;
@@ -1019,34 +1216,64 @@ pub const UdpSlot = struct {
     }
 
     fn find(self: *UdpSlot, cid: []const u8) ?*quic.QuicConn {
-        var i: usize = 0;
-        while (i < self.map_used) : (i += 1) {
-            if (self.map_cid_len[i] != cid.len) continue;
-            if (!std.mem.eql(u8, self.map_cid[i][0..cid.len], cid)) continue;
-            return self.conns[self.map_idx[i]];
+        const at = self.probe(cid, hashCid(cid)) orelse return null;
+        return self.conns[self.cids[at].idx];
+    }
+
+    /// Table position holding `cid`, or null.
+    fn probe(self: *const UdpSlot, cid: []const u8, hash: u32) ?usize {
+        var i: usize = hash & cid_table_mask;
+        while (true) : (i = (i + 1) & cid_table_mask) {
+            const e = &self.cids[i];
+            if (e.len == 0) return null;
+            if (e.hash == hash and e.len == cid.len and std.mem.eql(u8, e.cid[0..cid.len], cid)) return i;
         }
-        return null;
     }
 
     fn remember(self: *UdpSlot, conn: *quic.QuicConn, cid: []const u8) bool {
         if (cid.len == 0 or cid.len > 20) return false;
-        if (self.find(cid) != null) return true;
-        if (self.map_used >= self.map_idx.len) return false;
+        const hash = hashCid(cid);
+        if (self.probe(cid, hash) != null) return true;
+        if (self.cid_count >= cid_table_cap / 2) return false;
         const idx = self.indexOf(conn) orelse return false;
-        const i = self.map_used;
-        self.map_cid_len[i] = @intCast(cid.len);
-        @memcpy(self.map_cid[i][0..cid.len], cid);
-        self.map_idx[i] = idx;
-        self.map_used += 1;
+        if (self.slot_key_count[idx] >= cids_per_conn) return false;
+        var i: usize = hash & cid_table_mask;
+        while (self.cids[i].len != 0) i = (i + 1) & cid_table_mask;
+        self.cids[i].len = @intCast(cid.len);
+        @memcpy(self.cids[i].cid[0..cid.len], cid);
+        self.cids[i].idx = idx;
+        self.cids[i].hash = hash;
+        self.cid_count += 1;
+        const key = &self.slot_keys[idx][self.slot_key_count[idx]];
+        key.len = @intCast(cid.len);
+        @memcpy(key.cid[0..cid.len], cid);
+        self.slot_key_count[idx] += 1;
         return true;
     }
 
-    fn indexOf(self: *UdpSlot, conn: *quic.QuicConn) ?u16 {
-        var i: usize = 0;
-        while (i < self.conn_count) : (i += 1) {
-            if (self.conns[i] == conn) return @intCast(i);
+    /// Delete `cid` and close the gap so every later entry in its run stays reachable.
+    fn removeCid(self: *UdpSlot, cid: []const u8) void {
+        var hole = self.probe(cid, hashCid(cid)) orelse return;
+        var j = hole;
+        while (true) {
+            j = (j + 1) & cid_table_mask;
+            const e = &self.cids[j];
+            if (e.len == 0) break;
+            const from_ideal = (j -% (e.hash & cid_table_mask)) & cid_table_mask;
+            const from_hole = (j -% hole) & cid_table_mask;
+            if (from_ideal >= from_hole) {
+                self.cids[hole] = e.*;
+                hole = j;
+            }
         }
-        return null;
+        self.cids[hole].len = 0;
+        self.cid_count -= 1;
+    }
+
+    fn indexOf(self: *UdpSlot, conn: *quic.QuicConn) ?u16 {
+        const i = conn.slot;
+        if (i >= self.conn_count or self.conns[i] != conn) return null;
+        return i;
     }
 };
 

@@ -60,6 +60,7 @@ pub const StreamSlot = struct {
 };
 
 pub const max_streams = 132;
+pub const no_slot: u16 = 0xffff;
 
 /// One QUIC connection. Heap-allocated from the worker freelist. Not embedded in `ConnMeta`.
 pub const QuicConn = struct {
@@ -87,6 +88,8 @@ pub const QuicConn = struct {
     discard: bool = false,
     /// A request was answered or refused. Idle no longer treats the slot as unfinished.
     request_done: bool = false,
+    /// Index in the owning worker's connection table, or `no_slot`. The worker sets it and `wipe` leaves it alone.
+    slot: u16 = no_slot,
     hs: quic_tls.Handshake = .{},
 
     pub fn wipe(self: *QuicConn) void {
@@ -248,6 +251,13 @@ fn idleExpired(conn: *const QuicConn) bool {
     if (conn.idle_deadline_ms == 0) return false;
     if (monotonicMs() < conn.idle_deadline_ms) return false;
     return !conn.handshake_done or !conn.request_done;
+}
+
+/// True once the idle timer has run out, whatever state the connection is in. `recvDatagram`
+/// spares a connection that answered its request, so a client that simply disappears is only
+/// freed by a sweep that asks this.
+pub fn idleReapable(conn: *const QuicConn, now_ms: i64) bool {
+    return conn.used and conn.idle_deadline_ms != 0 and now_ms >= conn.idle_deadline_ms;
 }
 
 fn noteProgress(conn: *QuicConn, source: Source) void {
@@ -614,15 +624,25 @@ fn writeLongPacketSeal(hdr: []const u8, pn_off: usize, plain: []const u8, out: [
     return quic_tls.sealLong(hdr, pn_off, plain, out, keys, pn) catch |e| return mapTls(e);
 }
 
+/// Largest packet number that still goes out in two bytes. A peer decodes a truncated number
+/// against the largest one it has received, so two bytes stay unambiguous while fewer than
+/// 2^15 packets are in flight. Past this the number is sent in four bytes, which lifts the
+/// per-connection limit from 65,536 packets to 2^31.
+const short_pn_two_byte_max: u64 = 0x7fff;
+const short_pn_max: u64 = 0x7fff_ffff;
+
 pub fn writeShortPacket(out: []u8, dcid: []const u8, plain: []const u8, keys: quic_tls.DirectionalKeys, pn: u64) Error!usize {
-    if (dcid.len > 20 or pn > 65535) return error.Packet;
-    var hdr: [24]u8 = undefined;
-    hdr[0] = 0x41;
+    if (dcid.len > 20 or pn > short_pn_max) return error.Packet;
+    var hdr: [32]u8 = undefined;
+    const pn_len: usize = if (pn <= short_pn_two_byte_max) 2 else 4;
+    hdr[0] = 0x40 | @as(u8, @intCast(pn_len - 1));
     @memcpy(hdr[1..][0..dcid.len], dcid);
     const pn_off = 1 + dcid.len;
-    hdr[pn_off] = @intCast((pn >> 8) & 0xff);
-    hdr[pn_off + 1] = @intCast(pn & 0xff);
-    const header_len = pn_off + 2;
+    var i: usize = 0;
+    while (i < pn_len) : (i += 1) {
+        hdr[pn_off + i] = @intCast((pn >> @intCast(8 * (pn_len - 1 - i))) & 0xff);
+    }
+    const header_len = pn_off + pn_len;
     return quic_tls.sealShort(hdr[0..header_len], pn_off, plain, out, keys, pn) catch |e| return mapTls(e);
 }
 
@@ -913,6 +933,32 @@ test "protected initial packet roundtrip" {
     const hdr = try peekLong(packet[0..n]);
     try std.testing.expectEqual(Header.Kind.initial, hdr.kind);
     try std.testing.expectEqualSlices(u8, &dcid, hdr.dcid);
+}
+
+test "one-rtt packets keep decrypting past 65,536 packet numbers" {
+    const dcid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const keys = quic_tls.initialLevel(&dcid).server;
+    const payload = "stream-frames";
+    // 0x7fff is the last two-byte number, 0x8000 the first four-byte one, and 70,000 is past
+    // the old 65,535 limit.
+    const cases = [_]struct { pn: u64, pn_len: usize }{
+        .{ .pn = 0, .pn_len = 2 },
+        .{ .pn = 0x7fff, .pn_len = 2 },
+        .{ .pn = 0x8000, .pn_len = 4 },
+        .{ .pn = 70_000, .pn_len = 4 },
+        .{ .pn = 0x7fff_ffff, .pn_len = 4 },
+    };
+    for (cases) |c| {
+        var packet: [128]u8 = undefined;
+        const n = try writeShortPacket(&packet, &dcid, payload, keys, c.pn);
+        try std.testing.expectEqual(1 + dcid.len + c.pn_len + payload.len + 16, n);
+        var plain: [128]u8 = undefined;
+        const opened = try openShortPayload(packet[0..n], dcid.len, keys, &plain);
+        try std.testing.expectEqual(c.pn, opened.packet_number);
+        try std.testing.expectEqualStrings(payload, plain[0..opened.payload_len]);
+    }
+    var packet: [128]u8 = undefined;
+    try std.testing.expectError(error.Packet, writeShortPacket(&packet, &dcid, payload, keys, 0x8000_0000));
 }
 
 test "varint roundtrip" {
