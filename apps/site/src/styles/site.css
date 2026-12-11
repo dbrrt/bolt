@@ -461,8 +461,8 @@ html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
   margin: 0;
   border: 1px solid color-mix(in srgb, var(--line-strong) 80%, transparent);
   border-radius: 18px;
-  --proof-glass: color-mix(in srgb, #ffffff 82%, transparent);
-  --proof-glass-end: color-mix(in srgb, #f5f6f7 68%, transparent);
+  --proof-glass: color-mix(in srgb, #ffffff 78%, transparent);
+  --proof-glass-end: color-mix(in srgb, #f5f6f7 62%, transparent);
   background: linear-gradient(180deg, var(--proof-glass), var(--proof-glass-end));
   -webkit-backdrop-filter: blur(18px) saturate(1.4);
   backdrop-filter: blur(18px) saturate(1.4);
@@ -485,7 +485,7 @@ html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
   margin: 0;
   padding: 0.55rem 0.4rem;
   border-right: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface-2) 42%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 22%, transparent);
 }
 .proof-file {
   position: relative;
@@ -535,7 +535,7 @@ html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
 .pane.night {
   display: flex;
   flex-direction: column;
-  background: color-mix(in srgb, var(--night) 58%, transparent);
+  background: color-mix(in srgb, var(--night) 32%, transparent);
   border-left: 1px solid var(--line);
 }
 .proof .block { display: flex; flex-direction: column; }
@@ -800,7 +800,7 @@ html:not([data-protocol]) .proto.proto-ready .proto-opt { background: transparen
   align-items: end;
   margin: 0;
   padding: 0.55rem 0.7rem 0;
-  background: color-mix(in srgb, var(--surface-2) 46%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 26%, transparent);
   border-bottom: 1px solid var(--line-strong);
   position: relative;
   z-index: 1;
@@ -852,8 +852,8 @@ html:not([data-protocol]) .proto.proto-ready .proto-opt { background: transparen
   background: var(--proof-glass, var(--panel));
 }
 html[data-theme="dark"] .proof {
-  --proof-glass: color-mix(in srgb, #181a2e 74%, transparent);
-  --proof-glass-end: color-mix(in srgb, #10121c 58%, transparent);
+  --proof-glass: color-mix(in srgb, #181a2e 66%, transparent);
+  --proof-glass-end: color-mix(in srgb, #10121c 48%, transparent);
   border-color: color-mix(in srgb, #fff 14%, transparent);
 }
 @media (prefers-reduced-transparency: reduce) {
@@ -995,6 +995,13 @@ html[data-theme="dark"] .matrix {
 .prose > h1.sr-only + h2 { margin-top: 0; }
 .prose h3 { margin: 1.6rem 0 0.4rem; font-size: 1.1rem; font-weight: 650; letter-spacing: -0.02em; scroll-margin-top: 4.6rem; }
 .prose p { max-width: 40rem; }
+.prose :not(pre) > code {
+  font-size: 0.86em;
+  padding: 0.08em 0.34em;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
 .prose .block { margin: 0.7rem 0; }
 .prose table { margin: 0.2rem 0 0.4rem; }
 .prose td, .prose th { white-space: normal; }

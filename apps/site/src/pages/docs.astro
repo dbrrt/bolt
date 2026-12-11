@@ -23,6 +23,7 @@ import {
   limitsSample,
   pathDep,
   appSample,
+  cacheSample,
   routerSample,
 } from "../lib/samples";
 
@@ -74,6 +75,10 @@ curl -sS http://127.0.0.1:8080/document`;
       <span class="mono">resp.html</span> sets the page. <span class="mono">resp.json</span> writes the value into the scratch buffer and sets <span class="mono">content-type</span>. A value that does not fit returns <span class="mono">error.NoSpaceLeft</span> and the body stays empty.
     </p>
     <CodeBlock label="app.zig" copy={appSample} code={highlight(appSample, "zig")} />
+
+    <h2 id="caching">Caching</h2>
+    <p><code>cache</code> sets <code>cache-control</code>. <code>notModified</code> answers 304 when the tag matches.</p>
+    <CodeBlock label="handler.zig" copy={cacheSample} code={highlight(cacheSample, "zig")} />
 
     <h2 id="authentication">Authentication</h2>
     <p>Read <span class="mono">authorization</span> on the request. No header, a value that does not start with <span class="mono">Bearer </span>, or an empty token is 401.</p>
@@ -174,27 +179,5 @@ curl -sS http://127.0.0.1:8080/document`;
       })();
     </script>
 
-    <h2 id="build">Build</h2>
-    <p>Zig 0.16.0 is the <span class="mono">minimum_zig_version</span> in <span class="mono">build.zig.zon</span>. Run the tasks with moon 2.6.8.</p>
-    <table>
-      <thead>
-        <tr><th>Task</th><th>Description</th></tr>
-      </thead>
-      <tbody>
-        <tr><td><span class="mono">moon run bolt:build</span></td><td>Debug build. Installs under zig-out/debug</td></tr>
-        <tr><td><span class="mono">moon run bolt:build-release</span></td><td>ReleaseFast build. Installs bolt and bolt-bench under zig-out/release</td></tr>
-        <tr><td><span class="mono">moon run bolt:dev -- [address] [port]</span></td><td>Example server. Defaults to 127.0.0.1:8080</td></tr>
-        <tr><td><span class="mono">moon run bolt:dev-fastify -- [address] [port]</span></td><td>fastify 5.12.8. Defaults to 127.0.0.1:8081</td></tr>
-        <tr><td><span class="mono">moon run bolt:dev-rust -- [address] [port]</span></td><td>axum 0.8.9. Defaults to 127.0.0.1:8082</td></tr>
-        <tr><td><span class="mono">moon run bolt:dev-c -- [address] [port]</span></td><td>C server. Defaults to 127.0.0.1:8083</td></tr>
-        <tr><td><span class="mono">moon run bolt:dev-cpp -- [address] [port]</span></td><td>C++ server. Defaults to 127.0.0.1:8084</td></tr>
-        <tr><td><span class="mono">moon run bolt:bench -- [connections] [warmup] [duration]</span></td><td>HTTP/1.1 sample. Defaults to 64, 1, 3</td></tr>
-        <tr><td><span class="mono">moon run bolt:bench-h2 -- [connections] [warmup] [duration]</span></td><td>HTTP/2 sample. Defaults to 64, 1, 3</td></tr>
-        <tr><td><span class="mono">moon run bolt:bench-h3 -- [connections] [warmup] [duration]</span></td><td>HTTP/3 sample. Defaults to 64, 1, 3</td></tr>
-        <tr><td><span class="mono">moon run bolt:bench-grpc -- [connections] [warmup] [duration]</span></td><td>gRPC sample. Defaults to 64, 1, 3</td></tr>
-        <tr><td><span class="mono">moon run bolt:test</span></td><td>Tests</td></tr>
-        <tr><td><span class="mono">moon run bolt:rank</span></td><td>Linux ranking report</td></tr>
-      </tbody>
-    </table>
   </article>
 </Base>

@@ -49,6 +49,22 @@ pub const Response = struct {
         self.body = markup;
     }
 
+    /// Sets `cache-control`. `value` must stay valid until the response is copied.
+    pub fn cache(self: *Response, value: []const u8) error{TooManyHeaders}!void {
+        try self.setHeader("cache-control", value);
+    }
+
+    /// Sets `etag`. When `if_none_match` is `*` or lists that tag, the status
+    /// becomes 304 and the body is empty. A weak tag matches the same opaque tag.
+    pub fn notModified(self: *Response, if_none_match: ?[]const u8, tag: []const u8) error{TooManyHeaders}!bool {
+        try self.setHeader("etag", tag);
+        const presented = if_none_match orelse return false;
+        if (!etagListed(presented, tag)) return false;
+        self.status = 304;
+        self.body = "";
+        return true;
+    }
+
     /// Writes `value` as JSON into `scratch` and sets `content-type`.
     /// A value that does not fit returns `error.NoSpaceLeft` and leaves the body empty.
     pub fn json(self: *Response, value: anytype) error{ NoSpaceLeft, TooManyHeaders }!void {
@@ -410,6 +426,39 @@ pub fn formatImfFixdate(epoch_secs: u64, out: *[29]u8) []const u8 {
     return out;
 }
 
+fn tagOpaque(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t");
+    if (s.len >= 2 and (s[0] == 'W' or s[0] == 'w') and s[1] == '/') {
+        s = std.mem.trim(u8, s[2..], " \t");
+    }
+    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') return s[1 .. s.len - 1];
+    return s;
+}
+
+fn splitEtag(header: []const u8) struct { item: []const u8, rest: []const u8 } {
+    var quoted = false;
+    for (header, 0..) |byte, i| {
+        if (byte == '"') quoted = !quoted;
+        if (byte == ',' and !quoted) return .{ .item = header[0..i], .rest = header[i + 1 ..] };
+    }
+    return .{ .item = header, .rest = header[header.len..] };
+}
+
+fn etagListed(header: []const u8, tag: []const u8) bool {
+    const wanted = tagOpaque(tag);
+    if (wanted.len == 0) return false;
+    var rest = header;
+    while (rest.len > 0) {
+        const split = splitEtag(rest);
+        const item = std.mem.trim(u8, split.item, " \t");
+        if (std.mem.eql(u8, item, "*")) return true;
+        if (std.mem.eql(u8, tagOpaque(split.item), wanted)) return true;
+        if (split.rest.len == 0) break;
+        rest = split.rest;
+    }
+    return false;
+}
+
 inline fn write2Digits(dst: *[2]u8, val: u8) void {
     dst[0] = '0' + (val / 10);
     dst[1] = '0' + (val % 10);
@@ -432,5 +481,38 @@ test "html and json set the body and content type" {
     var short: Response = .{ .scratch = &tiny };
     try std.testing.expectError(error.NoSpaceLeft, short.json(Note{ .id = 3, .name = "bolt" }));
     try std.testing.expectEqualStrings("", short.body);
+}
+
+test "cache and notModified answer 304 when the tag matches" {
+    var scratch: [64]u8 = undefined;
+    var page: Response = .{ .scratch = &scratch };
+    try page.cache("public, max-age=60");
+    page.body = "Hello, World!";
+    try std.testing.expectEqualStrings("cache-control", page.headers_buf[0].name);
+    try std.testing.expectEqualStrings("public, max-age=60", page.headers_buf[0].value);
+    try std.testing.expect(!try page.notModified(null, "\"v1\""));
+    try std.testing.expectEqual(@as(u16, 200), page.status);
+    try std.testing.expectEqualStrings("Hello, World!", page.body);
+
+    var fresh: Response = .{ .scratch = &scratch, .body = "Hello, World!" };
+    try std.testing.expect(try fresh.notModified("W/\"v1\", \"other\"", "\"v1\""));
+    try std.testing.expectEqual(@as(u16, 304), fresh.status);
+    try std.testing.expectEqualStrings("", fresh.body);
+    try std.testing.expectEqualStrings("\"v1\"", fresh.headers_buf[0].value);
+
+    var star: Response = .{ .scratch = &scratch, .body = "kept" };
+    try std.testing.expect(try star.notModified("*", "\"v1\""));
+    try std.testing.expectEqual(@as(u16, 304), star.status);
+
+    var miss: Response = .{ .scratch = &scratch, .body = "kept" };
+    try std.testing.expect(!try miss.notModified("\"a,b\", \"c\"", "\"a\""));
+    try std.testing.expect(try miss.notModified("\"a,b\"", "\"a,b\""));
+
+    var wire: [128]u8 = undefined;
+    const n = serializeResponse(&wire, &fresh, false, true).?;
+    const bytes = wire[0..n];
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "HTTP/1.1 304 Not Modified\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "content-length: 0\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "Hello, World!") == null);
 }
 

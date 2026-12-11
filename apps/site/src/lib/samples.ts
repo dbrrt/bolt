@@ -8,6 +8,12 @@ exe.root_module.addImport("bolt", bolt_dep.module("bolt"));`;
 
 export const pathDep = `.bolt = .{ .path = "../bolt" },`;
 
+export const cacheSample = `fn handler(req: *const bolt.Request, resp: *bolt.Response) void {
+    resp.cache("public, max-age=60") catch return;
+    if (resp.notModified(req.header("if-none-match"), "\\"v1\\"") catch return) return;
+    resp.body = "Hello, World!";
+}`;
+
 export const handler = `const std = @import("std");
 const bolt = @import("bolt");
 

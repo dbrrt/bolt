@@ -68,6 +68,7 @@ A checkout can use `.bolt = .{ .path = "../bolt" }` instead of a fetch.
 - A unary gRPC call answers when you turn it on.
 - A route takes a parameter or a trailing wildcard.
 - App runs middleware, then the route. `resp.html` is a page. `resp.json` is an API body.
+- `cache` sets `Cache-Control`. `notModified` answers 304 when the tag matches.
 
 ## Docs
 
@@ -91,23 +92,7 @@ curl -sS http://127.0.0.1:8080/plaintext
 
 ## Build from source
 
-Clone the repo. Tasks use Zig 0.16.0 and moon 2.6.8.
-
-| Task | Description |
-| --- | --- |
-| `moon run bolt:build` | Debug build. Installs under `zig-out/debug` |
-| `moon run bolt:build-release` | ReleaseFast build. Installs bolt and bolt-bench under `zig-out/release` |
-| `moon run bolt:dev -- [address] [port]` | Example server. Defaults to `127.0.0.1:8080` |
-| `moon run bolt:dev-fastify -- [address] [port]` | fastify 5.12.8. Defaults to `127.0.0.1:8081` |
-| `moon run bolt:dev-rust -- [address] [port]` | axum 0.8.9. Defaults to `127.0.0.1:8082` |
-| `moon run bolt:dev-c -- [address] [port]` | C server. Defaults to `127.0.0.1:8083` |
-| `moon run bolt:dev-cpp -- [address] [port]` | C++ server. Defaults to `127.0.0.1:8084` |
-| `moon run bolt:bench -- [connections] [warmup] [duration]` | HTTP/1.1 sample. Defaults to 64, 1, 3 |
-| `moon run bolt:bench-h2 -- [connections] [warmup] [duration]` | HTTP/2 sample. Defaults to 64, 1, 3 |
-| `moon run bolt:bench-h3 -- [connections] [warmup] [duration]` | HTTP/3 sample. Defaults to 64, 1, 3 |
-| `moon run bolt:bench-grpc -- [connections] [warmup] [duration]` | gRPC sample. Defaults to 64, 1, 3 |
-| `moon run bolt:test` | Tests |
-| `moon run bolt:rank` | Linux ranking report |
+Zig 0.16.0. Tasks use moon 2.6.8. With proto, `.prototools` selects both.
 
 ## Benchmarks
 

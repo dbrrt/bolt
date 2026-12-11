@@ -9,7 +9,7 @@ import { protoDefine } from "../lib/samples";
 
 <Base
   title="Reference — bolt"
-  description="Server, Request, Response, Router, App, Limits, and protobuf messages."
+  description="Server, Request, Response, caching, Router, App, Limits, and protobuf messages."
   mainClass="wrap guide"
 >
   <DocsNav page="reference" />
@@ -18,18 +18,18 @@ import { protoDefine } from "../lib/samples";
     <h1 class="sr-only">Reference</h1>
 
     <h2 id="server">Server</h2>
-    <p>Bind an IPv4 address, run one worker per CPU, and stop from another thread.</p>
-    <p><span class="mono">Server.init</span> takes the address, the port, the handler, and limits. <span class="mono">run</span> listens until you stop it. A bad address, or a port already in use, keeps the server from starting. <span class="mono">stop</span>, from another thread, makes <span class="mono">run</span> return.</p>
-    <p>The handler signature is <span class="mono">fn handle(req: *const bolt.Request, resp: *bolt.Response) void</span>.</p>
+    <p><code>Server.init</code> takes the address, the port, and the handler. <code>run</code> listens until <code>stop</code>. A bad address, or a port in use, keeps the server from starting.</p>
+    <p>The handler is <code>fn handle(req: *const bolt.Request, resp: *bolt.Response) void</code>.</p>
 
     <h2 id="request">Request</h2>
-    <p>Method, target, version, headers, and the decoded body.</p>
-    <p><span class="mono">req.header(name)</span> is case-insensitive. <span class="mono">req.path()</span> drops the query. <span class="mono">req.query()</span> is the raw query when present. Request slices die when the handler returns.</p>
-    <p>With default limits the handler sees <span class="mono">GET</span>, <span class="mono">HEAD</span>, and <span class="mono">POST</span>.</p>
+    <p><code>req.header(name)</code> is case-insensitive. <code>req.path()</code> drops the query. <code>req.query()</code> is the raw query.</p>
+    <p>Slices die when the handler returns. Default methods are <code>GET</code>, <code>HEAD</code>, and <code>POST</code>.</p>
 
     <h2 id="response">Response</h2>
-    <p>Status, up to 32 headers, body, and an optional close.</p>
-    <p>bolt writes the status line, headers, <span class="mono">Content-Length</span> or <span class="mono">Transfer-Encoding: chunked</span>, and <span class="mono">Connection</span>. Header values and <span class="mono">resp.body</span> must still be valid for that copy. <span class="mono">formatBody</span> uses a 512-byte scratch buffer. <span class="mono">resp.html</span> sets the page. <span class="mono">resp.json</span> writes into that scratch buffer. A value that does not fit returns <span class="mono">error.NoSpaceLeft</span> and the body stays empty. The 33rd <span class="mono">setHeader</span> returns <span class="mono">error.TooManyHeaders</span> and the connection closes.</p>
+    <p><code>resp.html</code> sets the page. <code>resp.json</code> writes the value. A value that does not fit is <code>error.NoSpaceLeft</code> and the body stays empty.</p>
+
+    <h2 id="caching">Caching</h2>
+    <p><code>cache</code> sets <code>cache-control</code>. <code>notModified</code> answers 304 when the tag matches.</p>
 
     <h2 id="router">Router</h2>
     <p>Comptime routes with <span class="mono">:param</span> and <span class="mono">*wildcard</span> segments.</p>
@@ -77,25 +77,25 @@ import { protoDefine } from "../lib/samples";
     <p>A gRPC call that is missing <span class="mono">te: trailers</span> on HTTP/2 is 400 and does not run the handler. A gRPC framing failure keeps transport status 200 and sets the trailer <span class="mono">grpc-status</span> to 8 or 13.</p>
 
     <h2 id="protobuf">Protobuf</h2>
-    <p>Describe your message as a struct and list each field in <span class="mono">proto</span>. bolt writes <span class="mono">decode</span> and <span class="mono">encode</span> for you.</p>
+    <p>List each field in <code>proto</code>. <code>decode</code> fills the struct. <code>encode</code> writes your buffer.</p>
     <CodeBlock label="Message" copy={protoDefine} code={highlight(protoDefine, "zig")} />
-    <p><span class="mono">decode</span> reads the bytes into the struct. Text and byte fields point at the buffer you passed in, so keep that buffer alive. Fields you left off the list are ignored. <span class="mono">encode</span> writes the struct into your own buffer and leaves out zeros and empty text. If the buffer is too small, you get <span class="mono">error.NoSpace</span>.</p>
+    <p><code>string</code> and <code>bytes</code> alias that input. Unknown fields are skipped. Zeros and empty text stay out. A short buffer is <code>error.NoSpace</code>.</p>
     <table>
       <thead>
         <tr><th>Helper</th><th>Zig type</th></tr>
       </thead>
       <tbody>
-        <tr><td><span class="mono">string</span>, <span class="mono">bytes</span></td><td><span class="mono">[]const u8</span></td></tr>
-        <tr><td><span class="mono">boolean</span></td><td><span class="mono">bool</span></td></tr>
-        <tr><td><span class="mono">int32</span>, <span class="mono">sint32</span>, <span class="mono">sfixed32</span></td><td><span class="mono">i32</span></td></tr>
-        <tr><td><span class="mono">int64</span>, <span class="mono">sint64</span>, <span class="mono">sfixed64</span></td><td><span class="mono">i64</span></td></tr>
-        <tr><td><span class="mono">uint32</span>, <span class="mono">fixed32</span></td><td><span class="mono">u32</span></td></tr>
-        <tr><td><span class="mono">uint64</span>, <span class="mono">fixed64</span></td><td><span class="mono">u64</span></td></tr>
-        <tr><td><span class="mono">float</span></td><td><span class="mono">f32</span></td></tr>
-        <tr><td><span class="mono">double</span></td><td><span class="mono">f64</span></td></tr>
-        <tr><td><span class="mono">message</span></td><td>struct with <span class="mono">proto</span></td></tr>
+        <tr><td><code>string</code>, <code>bytes</code></td><td><code>[]const u8</code></td></tr>
+        <tr><td><code>boolean</code></td><td><code>bool</code></td></tr>
+        <tr><td><code>int32</code>, <code>sint32</code>, <code>sfixed32</code></td><td><code>i32</code></td></tr>
+        <tr><td><code>int64</code>, <code>sint64</code>, <code>sfixed64</code></td><td><code>i64</code></td></tr>
+        <tr><td><code>uint32</code>, <code>fixed32</code></td><td><code>u32</code></td></tr>
+        <tr><td><code>uint64</code>, <code>fixed64</code></td><td><code>u64</code></td></tr>
+        <tr><td><code>float</code></td><td><code>f32</code></td></tr>
+        <tr><td><code>double</code></td><td><code>f64</code></td></tr>
+        <tr><td><code>message</code></td><td><code>struct</code> with <code>proto</code></td></tr>
       </tbody>
     </table>
-    <p>Give each field a name and a number, starting at 1. A nested message is another struct with its own <span class="mono">proto</span>. Lists are read by hand: call <span class="mono">Reader.next</span>, then read the packed values with <span class="mono">VarintList</span>, <span class="mono">Fixed32List</span>, or <span class="mono">Fixed64List</span>.</p>
+    <p>Numbers start at 1. A nested message has its own <code>proto</code>. A packed list is <code>Reader.next</code>, then <code>VarintList</code>, <code>Fixed32List</code>, or <code>Fixed64List</code>.</p>
   </article>
 </Base>
