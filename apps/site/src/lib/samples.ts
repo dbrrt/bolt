@@ -237,39 +237,7 @@ pub fn main() !void {
     try server.run();
 }`;
 
-export const authdogUser = `const authdog = @import("authdog");
-
-fn authdogUser(resp: *bolt.Response, token: []const u8) void {
-    var client = authdog.AuthdogClient.init(std.heap.page_allocator, .{
-        .base_url = "https://api.authdog.com",
-        .io = io_state.io(),
-    }) catch {
-        resp.status = 502;
-        return;
-    };
-    defer client.deinit();
-
-    const info = client.getUserInfo(token) catch |err| {
-        const rejected = authdog.isAuthenticationError(err);
-        resp.status = if (rejected) 401 else 502;
-        return;
-    };
-    defer info.deinit();
-
-    if (!info.user.active) {
-        resp.status = 403;
-        return;
-    }
-
-    const email = if (info.user.emails.len == 0) "" else info.user.emails[0].value;
-    resp.body = resp.formatBody("{s} {s} {s}", .{
-        info.user.id,
-        info.user.display_name,
-        email,
-    });
-}`;
-
-const idpUser = (name: string, url: string) => `fn ${name}(resp: *bolt.Response, token: []const u8) void {
+export const userInfo = `fn userInfo(resp: *bolt.Response, token: []const u8) void {
     const Profile = struct {
         sub: []const u8,
         name: ?[]const u8 = null,
@@ -282,7 +250,11 @@ const idpUser = (name: string, url: string) => `fn ${name}(resp: *bolt.Response,
     };
     defer client.deinit();
 
-    const authorization = std.fmt.allocPrint(allocator, "Bearer {s}", .{token}) catch {
+    const authorization = std.fmt.allocPrint(
+        allocator,
+        "Bearer {s}",
+        .{token},
+    ) catch {
         resp.status = 500;
         return;
     };
@@ -292,7 +264,9 @@ const idpUser = (name: string, url: string) => `fn ${name}(resp: *bolt.Response,
     defer body.deinit();
 
     const result = client.fetch(.{
-        .location = .{ .url = "${url}" },
+        .location = .{
+            .url = "https://idp.example/userinfo",
+        },
         .headers = .{
             .authorization = .{ .override = authorization },
         },
@@ -302,32 +276,30 @@ const idpUser = (name: string, url: string) => `fn ${name}(resp: *bolt.Response,
         return;
     };
     if (result.status != .ok) {
-        resp.status = if (result.status == .unauthorized) 401 else 502;
+        const rejected = result.status == .unauthorized;
+        resp.status = if (rejected) 401 else 502;
         return;
     }
 
-    const profile = std.json.parseFromSlice(Profile, allocator, body.written(), .{
-        .ignore_unknown_fields = true,
-    }) catch {
+    const profile = std.json.parseFromSlice(
+        Profile,
+        allocator,
+        body.written(),
+        .{ .ignore_unknown_fields = true },
+    ) catch {
         resp.status = 502;
         return;
     };
     defer profile.deinit();
 
-    const name = profile.value.name orelse "";
+    const who = profile.value.name orelse "";
     const email = profile.value.email orelse "";
     resp.body = resp.formatBody("{s} {s} {s}", .{
         profile.value.sub,
-        name,
+        who,
         email,
     });
 }`;
-
-export const auth0User = idpUser("auth0User", "https://{domain}/userinfo");
-
-export const oktaUser = idpUser("oktaUser", "https://{domain}/oauth2/{server}/v1/userinfo");
-
-export const entraUser = idpUser("entraUser", "https://graph.microsoft.com/oidc/userinfo");
 
 export const authHandler = `fn handler(
     req: *const bolt.Request,

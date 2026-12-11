@@ -6,12 +6,9 @@ import { highlight } from "../lib/highlight";
 import {
   buildZig,
   fetchCommand,
-  auth0User,
-  authdogUser,
   authHandler,
   authRuntime,
-  entraUser,
-  oktaUser,
+  userInfo,
   grpcHandler,
   grpcRun,
   heroHello,
@@ -30,8 +27,6 @@ import {
 } from "../lib/samples";
 
 const dev = "moon run bolt:dev";
-const oktaOrgUrl = "GET https://{domain}/oauth2/v1/userinfo";
-const atSlash = (value: string) => value.replace(/(?<!:)\//g, "/<wbr>");
 const curls = `curl -sS http://127.0.0.1:8080/plaintext
 curl -sS http://127.0.0.1:8080/document`;
 ---
@@ -81,26 +76,12 @@ curl -sS http://127.0.0.1:8080/document`;
     <CodeBlock label="app.zig" copy={appSample} code={highlight(appSample, "zig")} />
 
     <h2 id="authentication">Authentication</h2>
-    <p>Read <span class="mono">authorization</span> on the request. No header, or a value that does not start with <span class="mono">Bearer </span>, is 401. Send that token to your IdP. The reply is the user.</p>
+    <p>Read <span class="mono">authorization</span> on the request. No header, a value that does not start with <span class="mono">Bearer </span>, or an empty token is 401.</p>
     <CodeBlock label="Handler" copy={authHandler} code={highlight(authHandler, "zig")} />
-    <p>Start one runtime before the server. Each IdP call uses it.</p>
+    <p>Start one runtime before the server. The identity provider call uses it.</p>
     <CodeBlock label="main.zig" copy={authRuntime} code={highlight(authRuntime, "zig")} />
-
-    <h3 id="authdog">Authdog</h3>
-    <p>A rejected token is 401, any other failure is 502, and an inactive user is 403. An address is the value on <span class="mono">emails</span>.</p>
-    <CodeBlock label="authdog.zig" copy={authdogUser} code={highlight(authdogUser, "zig")} />
-
-    <h3 id="auth0">Auth0</h3>
-    <p>The reply is <span class="mono">sub</span>, and <span class="mono">name</span> and <span class="mono">email</span> when the token has those scopes. Without the openid scope the reply is empty. A missing or invalid token is 401.</p>
-    <CodeBlock label="auth0.zig" copy={auth0User} code={highlight(auth0User, "zig")} />
-
-    <h3 id="okta">Okta</h3>
-    <p>The org authorization server is <span class="mono" set:html={atSlash(oktaOrgUrl)} />. The reply is <span class="mono">sub</span>, and <span class="mono">name</span> and <span class="mono">email</span> when the token has those scopes.</p>
-    <CodeBlock label="okta.zig" copy={oktaUser} code={highlight(oktaUser, "zig")} />
-
-    <h3 id="entra">Microsoft Entra</h3>
-    <p>The token needs the openid scope. <span class="mono">name</span> needs profile, and <span class="mono">email</span> needs email. A missing or invalid token is 401.</p>
-    <CodeBlock label="entra.zig" copy={entraUser} code={highlight(entraUser, "zig")} />
+    <p>Send the token to your identity provider. A rejected token is 401. Any other failure is 502. The reply is <span class="mono">sub</span>, and <span class="mono">name</span> and <span class="mono">email</span> when the provider sends them.</p>
+    <CodeBlock label="user.zig" copy={userInfo} code={highlight(userInfo, "zig")} />
 
     <h2 id="limits">Limits</h2>
     <p>With default limits the handler sees <span class="mono">GET</span>, <span class="mono">HEAD</span>, and <span class="mono">POST</span>. <span class="mono">allow_extended_methods</span> also admits <span class="mono">PUT</span>, <span class="mono">DELETE</span>, <span class="mono">OPTIONS</span>, and <span class="mono">PATCH</span>.</p>
