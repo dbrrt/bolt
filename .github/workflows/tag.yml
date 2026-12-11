@@ -1,0 +1,39 @@
+name: Tag
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - build.zig.zon
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Create tag from build.zig.zon version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^ *\.version = "\(.*\)",.*/\1/p' build.zig.zon)
+          if [ -z "$version" ]; then
+            echo "Could not read version from build.zig.zon" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "Tag ${tag} already exists, nothing to do"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "$tag"
+          git push origin "$tag"
+          # Tags pushed with GITHUB_TOKEN don't trigger other workflows, so start the release explicitly.
+          gh workflow run release.yml --ref "$tag"
