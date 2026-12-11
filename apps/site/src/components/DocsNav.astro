@@ -39,22 +39,18 @@ const guide: Item[] = [
     icon: ["M4 4h16v16H4z", "M8 9h8M8 12h8M8 15h5"],
   },
   {
-    id: "router",
-    label: "Router",
+    id: "examples",
+    label: "Examples",
     page: "guide",
-    icon: ["M4 7h16", "M4 12h10", "M4 17h16"],
-  },
-  {
-    id: "app",
-    label: "App",
-    page: "guide",
-    icon: ["M12 3 4 7v10l8 4 8-4V7z", "M4 7l8 4 8-4", "M12 11v10"],
-  },
-  {
-    id: "caching",
-    label: "Caching",
-    page: "guide",
-    icon: ["M3 3h18v5H3z", "M5 8v11.25a1.75 1.75 0 0 0 1.75 1.75h10.5A1.75 1.75 0 0 0 19 19.25V8", "M9.5 14.2h5"],
+    icon: ["M4 5h7v6H4z", "M13 5h7v6h-7z", "M4 13h7v6H4z", "M13 13h7v6h-7z"],
+    children: [
+      { id: "web", label: "Web applications" },
+      { id: "apis", label: "APIs" },
+      { id: "performance", label: "Performance" },
+      { id: "middleware", label: "Middleware" },
+      { id: "caching", label: "Request caching" },
+      { id: "router", label: "Custom router" },
+    ],
   },
   {
     id: "authentication",
