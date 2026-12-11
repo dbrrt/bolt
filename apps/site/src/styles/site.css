@@ -133,8 +133,10 @@ a:hover { color: var(--hover-ink); }
   position: sticky;
   top: 0;
   z-index: 10;
-  background: var(--paper);
-  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--paper) 55%, transparent);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  backdrop-filter: blur(14px) saturate(1.4);
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
 }
 .top-inner {
   display: flex;
@@ -169,6 +171,8 @@ a:hover { color: var(--hover-ink); }
 .nav a:hover { color: var(--hover-ink); }
 .nav .button, .nav .button:hover { color: var(--on-accent); }
 .nav a[aria-current="page"] { color: var(--ink); }
+.nav-sep { width: 1px; height: 1.1em; background: var(--line); }
+.nav-version { font-variant-numeric: tabular-nums; }
 
 .theme-toggle, .burger {
   display: inline-grid;
@@ -1040,6 +1044,7 @@ html[data-theme="dark"] .fact-icon {
     font-size: 1.05rem;
   }
   html[data-nav-open] .nav { display: flex; }
+  .nav-sep { display: none; }
   .nav > a:not(.button) { padding: 0.85rem 0.25rem; border-bottom: 1px solid var(--line); }
   .nav .button { margin-top: 1rem; min-height: 2.8rem; border-radius: 12px; }
   html[data-nav-open] .nav-backdrop {

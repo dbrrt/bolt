@@ -4,6 +4,20 @@ import { isCurrent, url } from "../lib/url";
 const home = isCurrent(Astro.url.pathname);
 const docs = isCurrent(Astro.url.pathname, "guide/") || isCurrent(Astro.url.pathname, "reference/");
 const install = home ? "#install" : url("#install");
+
+// Latest GitHub release, resolved at build time; falls back to the releases page.
+const releasesUrl = "https://github.com/dbrrt/bolt/releases";
+let release: { tag: string; href: string } | undefined;
+try {
+  const res = await fetch("https://api.github.com/repos/dbrrt/bolt/releases/latest", {
+    headers: { Accept: "application/vnd.github+json" },
+    signal: AbortSignal.timeout(4000),
+  });
+  if (res.ok) {
+    const data = await res.json();
+    if (data.tag_name) release = { tag: data.tag_name, href: data.html_url ?? releasesUrl };
+  }
+} catch {}
 ---
 
 <header class="top">
@@ -16,8 +30,10 @@ const install = home ? "#install" : url("#install");
     </a>
     <div class="top-right">
       <nav class="nav" id="site-nav" aria-label="Primary">
-        <a href={install}>Install</a>
         <a href={url("guide/")} aria-current={docs ? "page" : undefined}>Docs</a>
+        <a href={install}>Install</a>
+        <span class="nav-sep" aria-hidden="true"></span>
+        <a class="nav-version" href={release?.href ?? releasesUrl}>{release ? `Latest ${release.tag}` : "Releases"}</a>
         <a class="button button-small" href="https://github.com/dbrrt/bolt">GitHub</a>
       </nav>
       <button class="theme-toggle" type="button" aria-label="Toggle dark theme" data-theme-toggle>

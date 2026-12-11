@@ -127,9 +127,9 @@ const rise = `margin-top:${((y / width) * 100).toFixed(3)}%`;
   let lastY = window.scrollY;
   let queued = false;
 
-  // Scrolling up winds a band's strokes back in step with the scroll, from the moment its top
-  // passes 30% of the viewport until it is back on the line it was painted at (88%, as `seen`).
-  // Scrolling down lets them finish painting.
+  // Scrolling up un-paints: a band's strokes wind back in step with the scroll while the band
+  // crosses the line it was painted at (88% of the viewport, as `seen`), so the paint ends about
+  // there. Scrolling down lets them finish painting.
   function unwind() {
     queued = false;
     const view = window.innerHeight;
@@ -137,18 +137,20 @@ const rise = `margin-top:${((y / width) * 100).toFixed(3)}%`;
     const moved = y - lastY;
     lastY = y;
     if (!moved) return;
-    const from = view * 0.3;
     const to = view * 0.88;
-    const within = (top: number) => Math.min(Math.max(top, from), to);
     for (const { drawing, strokes } of bands) {
       const draws = strokes.flatMap((stroke) => stroke.getAnimations());
-      const home = drawing.getBoundingClientRect().top + window.scrollY;
+      const box = drawing.getBoundingClientRect();
+      const home = box.top + window.scrollY;
       if (!draws.length || home < to) continue;
       const top = home - y;
       if (moved > 0) {
-        if (top < to) draws.forEach((draw) => draw.playState === "paused" && Number(draw.currentTime) < endOf(draw) && draw.play());
+        for (const draw of draws) {
+          if (top < to && draw.playState === "paused" && Number(draw.currentTime) < endOf(draw)) draw.play();
+        }
         continue;
       }
+      const within = (edge: number) => Math.min(Math.max(edge, to - box.height), to);
       const before = within(top + moved);
       const after = within(top);
       if (after === before) continue;
