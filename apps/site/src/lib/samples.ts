@@ -236,7 +236,6 @@ pub fn main() !void {
     var server = bolt.Server.init("127.0.0.1", 8080, &handler, .{});
     try server.run();
 }`;
-
 export const userInfo = `fn userInfo(resp: *bolt.Response, token: []const u8) void {
     const Profile = struct {
         sub: []const u8,

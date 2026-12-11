@@ -64,7 +64,7 @@ html[data-theme="dark"] {
   --band: rgba(84, 104, 255, 0.08);
   --glow-1: rgba(84, 104, 255, 0.18);
   --glow-2: rgba(84, 104, 255, 0.12);
-  --shadow-proof: inset 1px 1px 0 0 #2c2e40, 0 3px 8px 0 #000309;
+  --shadow-proof: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 18px 44px -26px rgba(0, 0, 0, 0.55);
   --ours: rgba(84, 104, 255, 0.16);
   --label: #9aa6ff;
   --syn-kw: #8b97ff;
@@ -459,9 +459,13 @@ html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(16.5rem, 0.9fr);
   margin: 0;
-  border: 1px solid var(--line-strong);
+  border: 1px solid color-mix(in srgb, var(--line-strong) 80%, transparent);
   border-radius: 18px;
-  background: var(--card-strong);
+  --proof-glass: color-mix(in srgb, #ffffff 82%, transparent);
+  --proof-glass-end: color-mix(in srgb, #f5f6f7 68%, transparent);
+  background: linear-gradient(180deg, var(--proof-glass), var(--proof-glass-end));
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  backdrop-filter: blur(18px) saturate(1.4);
   box-shadow: var(--shadow-proof);
   overflow: hidden;
   text-align: left;
@@ -481,7 +485,7 @@ html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
   margin: 0;
   padding: 0.55rem 0.4rem;
   border-right: 1px solid var(--line);
-  background: var(--surface-2);
+  background: color-mix(in srgb, var(--surface-2) 42%, transparent);
 }
 .proof-file {
   position: relative;
@@ -515,7 +519,7 @@ html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
   box-shadow: inset 0 0 0 1px var(--line-strong);
 }
 .proof-file:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px; }
-.proof-code { min-width: 0; background: var(--panel); }
+.proof-code { min-width: 0; background: transparent; }
 .file-pane { display: none; min-width: 0; flex-direction: column; }
 .proof .block,
 .proof .pane,
@@ -531,7 +535,7 @@ html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
 .pane.night {
   display: flex;
   flex-direction: column;
-  background: var(--night);
+  background: color-mix(in srgb, var(--night) 58%, transparent);
   border-left: 1px solid var(--line);
 }
 .proof .block { display: flex; flex-direction: column; }
@@ -796,7 +800,7 @@ html:not([data-protocol]) .proto.proto-ready .proto-opt { background: transparen
   align-items: end;
   margin: 0;
   padding: 0.55rem 0.7rem 0;
-  background: var(--surface-2);
+  background: color-mix(in srgb, var(--surface-2) 46%, transparent);
   border-bottom: 1px solid var(--line-strong);
   position: relative;
   z-index: 1;
@@ -832,7 +836,7 @@ html:not([data-protocol]) .proto.proto-ready .proto-opt { background: transparen
 .proto-tab[aria-selected="true"] {
   z-index: 1;
   color: var(--ink);
-  background: var(--panel);
+  background: var(--proof-glass, var(--panel));
   border-color: var(--line-strong);
   border-bottom-color: transparent;
 }
@@ -845,7 +849,25 @@ html:not([data-protocol]) .proto.proto-ready .proto-opt { background: transparen
   right: 0;
   bottom: -2px;
   height: 2px;
-  background: var(--panel);
+  background: var(--proof-glass, var(--panel));
+}
+html[data-theme="dark"] .proof {
+  --proof-glass: color-mix(in srgb, #181a2e 74%, transparent);
+  --proof-glass-end: color-mix(in srgb, #10121c 58%, transparent);
+  border-color: color-mix(in srgb, #fff 14%, transparent);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .proof {
+    --proof-glass: var(--panel);
+    --proof-glass-end: var(--panel);
+    background: var(--card-strong);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .proto-tabs,
+  .proof-files { background: var(--surface-2); }
+  .proof-code { background: var(--panel); }
+  .pane.night { background: var(--night); }
 }
 .proto-tab:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 
