@@ -264,6 +264,8 @@ pub const Identity = struct {
     cert_len: u16 = 0,
     secret: [32]u8 = [_]u8{0} ** 32,
     public_sec1: [65]u8 = [_]u8{0} ** 65,
+    /// Derived once in `loadIdentity`. Deriving it per handshake costs one P-256 base multiplication.
+    key_pair: Ecdsa.KeyPair = undefined,
 
     pub fn cert(self: *const Identity) []const u8 {
         return self.cert_der[0..self.cert_len];
@@ -284,6 +286,7 @@ pub fn loadIdentity(cert_pem: []const u8, key_pem: []const u8) Error!Identity {
     const sk = Ecdsa.SecretKey.fromBytes(id.secret) catch return error.Crypto;
     const kp = Ecdsa.KeyPair.fromSecretKey(sk) catch return error.Crypto;
     id.public_sec1 = kp.public_key.toUncompressedSec1();
+    id.key_pair = kp;
 
     const parsed = (std.crypto.Certificate{ .buffer = id.cert(), .index = 0 }).parse() catch return error.Crypto;
     if (parsed.signature_algorithm != .ecdsa_with_SHA256) return error.Crypto;
@@ -673,9 +676,7 @@ pub const Handshake = struct {
         const th = self.transcriptHash();
         var signed_buf: [160]u8 = undefined;
         const signed = certVerifyMessage(&signed_buf, th);
-        const sk = Ecdsa.SecretKey.fromBytes(id.secret) catch return error.Crypto;
-        const kp = Ecdsa.KeyPair.fromSecretKey(sk) catch return error.Crypto;
-        const sig = kp.sign(signed, null) catch return error.Crypto;
+        const sig = id.key_pair.sign(signed, null) catch return error.Crypto;
         var der_buf: [Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
         const der = sig.toDer(&der_buf);
         {

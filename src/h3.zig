@@ -224,7 +224,8 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
 
         if (isGrpcCall(limits, view.method, view.target, headers[0..view.header_count])) {
             var scratch: [2048]u8 = undefined;
-            var resp = conn.Response{ .scratch = &scratch };
+            var resp: conn.Response = undefined;
+            resp.reset(&scratch);
             const decoded_msg = grpc.decode(view.body, limits.max_body_len, view.overflow);
             var grpc_body: ?[]const u8 = null;
             var status_text: []const u8 = "13";
@@ -275,7 +276,8 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
         }
 
         var scratch: [2048]u8 = undefined;
-        var resp = conn.Response{ .scratch = &scratch };
+        var resp: conn.Response = undefined;
+            resp.reset(&scratch);
         http.state = .in_handler;
         if (view.method) |method| {
             const request = conn.Request{

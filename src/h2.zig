@@ -119,6 +119,10 @@ pub const Conn = struct {
     body_owner: ?usize = null,
     scratch: [512]u8 = undefined,
     peer_max_frame: usize = 16384,
+    /// One past the highest stream slot handed out since the table was last empty.
+    hi: usize = 0,
+    /// DATA bytes consumed and not yet returned to the peer with a connection WINDOW_UPDATE.
+    conn_credit: u32 = 0,
 
     pub fn init(limits: conn_mod.Limits, handler: conn_mod.Handler, body_buf: []u8) Conn {
         return .{
@@ -445,14 +449,13 @@ pub const Conn = struct {
         const bytes = self.block[0..self.block_len];
         self.block_len = 0;
         var tmp: [64]hpack.Header = undefined;
-        var trial = self.table;
         const arena_at = self.arena_used;
         if (arena_at > self.arena.len) return self.streamError(tx, idx, .enhance_your_calm);
-        const decoded = hpack.decode(&trial, bytes, &tmp, self.arena[arena_at..]) catch |err| switch (err) {
+        const decoded = hpack.decode(&self.table, bytes, &tmp, self.arena[arena_at..]) catch |err| switch (err) {
             error.Compression => return self.connectionError(tx, .compression),
-            error.NoSpace => return self.streamError(tx, idx, .enhance_your_calm),
+            // The table may hold part of this block, so the connection cannot continue.
+            error.NoSpace => return self.connectionError(tx, .enhance_your_calm),
         };
-        self.table = trial;
         self.arena_used = arena_at + decoded.arena_used;
         if (trailer) {
             if (self.streams[idx].end_stream) try self.markReady(tx, idx);
@@ -563,6 +566,11 @@ pub const Conn = struct {
         s.recv_window -= @intCast(payload.len);
         self.conn_recv -= @intCast(payload.len);
         s.flowed += payload.len;
+        if (hdr.flags & end_stream_flag == 0 and self.body_owner != null and self.body_owner.? == idx and
+            s.recv_window < @divTrunc(default_window, 2))
+        {
+            try self.raiseWindow(tx, idx);
+        }
         const cap = self.bodyCap(idx);
         if (s.body_len + data.len > cap) {
             if (s.grpc_mode != .call) return self.streamError(tx, idx, .protocol);
@@ -671,9 +679,13 @@ pub const Conn = struct {
     }
 
     fn grantBody(self: *Conn, tx: anytype, idx: usize) !void {
+        _ = tx;
         if (self.body_owner != null and self.body_owner.? != idx) return;
         self.body_owner = idx;
         self.streams[idx].owns_body = true;
+    }
+
+    fn raiseWindow(self: *Conn, tx: anytype, idx: usize) !void {
         const want: i32 = @intCast(@min(@as(usize, @intCast(max_window)), self.limits.requestBodyCap()));
         const have = self.streams[idx].recv_window;
         if (want <= have) return;
@@ -685,7 +697,7 @@ pub const Conn = struct {
     }
 
     fn dispatchReady(self: *Conn, tx: anytype) !void {
-        for (&self.streams, 0..) |*s, idx| {
+        for (self.streams[0..self.hi], 0..) |*s, idx| {
             if (!s.ready or s.handler_done or s.reset or s.failed) continue;
             if (s.send_405) {
                 try self.write405(tx, s.id);
@@ -696,16 +708,23 @@ pub const Conn = struct {
             s.ready = false;
             s.state = .closed;
             s.active = false;
-            if (s.flowed > 0 and self.conn_recv <= max_window - @as(i32, @intCast(@min(s.flowed, std.math.maxInt(i32))))) {
-                const inc: u32 = @intCast(@min(s.flowed, std.math.maxInt(u31)));
-                self.conn_recv += @intCast(inc);
-                var win: [4]u8 = undefined;
-                std.mem.writeInt(u32, &win, inc, .big);
-                try self.writeFrame(tx, .window_update, 0, 0, &win);
-            }
+            self.conn_credit +|= @intCast(@min(s.flowed, std.math.maxInt(u31)));
             if (self.body_owner == idx) self.body_owner = null;
         }
-        if (self.openCount() == 0) self.arena_used = 0;
+        if (self.conn_credit >= @as(u32, @intCast(@divTrunc(default_window, 2))) and
+            self.conn_recv <= max_window - @as(i32, @intCast(@min(self.conn_credit, std.math.maxInt(i32)))))
+        {
+            const inc: u32 = @min(self.conn_credit, std.math.maxInt(u31));
+            self.conn_credit = 0;
+            self.conn_recv += @intCast(inc);
+            var win: [4]u8 = undefined;
+            std.mem.writeInt(u32, &win, inc, .big);
+            try self.writeFrame(tx, .window_update, 0, 0, &win);
+        }
+        if (self.openCount() == 0) {
+            self.arena_used = 0;
+            self.hi = 0;
+        }
     }
 
     fn runHandler(self: *Conn, tx: anytype, idx: usize) !void {
@@ -734,7 +753,8 @@ pub const Conn = struct {
                         .body = payload,
                         .keep_alive = self.peer_goaway == null and !self.want_close,
                     };
-                    var resp = response_mod.Response{ .scratch = &self.scratch };
+                    var resp: response_mod.Response = undefined;
+                    resp.reset(&self.scratch);
                     self.handler(&req, &resp);
                     self.handler_calls += 1;
                     if (resp.overflowed_headers) return self.connectionError(tx, .internal);
@@ -753,7 +773,8 @@ pub const Conn = struct {
             .body = raw,
             .keep_alive = self.peer_goaway == null and !self.want_close,
         };
-        var resp = response_mod.Response{ .scratch = &self.scratch };
+        var resp: response_mod.Response = undefined;
+                    resp.reset(&self.scratch);
         self.handler(&req, &resp);
         self.handler_calls += 1;
         if (resp.overflowed_headers) return self.connectionError(tx, .internal);
@@ -801,8 +822,21 @@ pub const Conn = struct {
         try self.writeGrpcHead(tx, s.id, resp);
         var prefix: [5]u8 = undefined;
         grpc.writePrefix(&prefix, body.len);
-        try self.writeRawData(tx, s, &prefix, false);
-        if (body.len > 0) try self.writeRawData(tx, s, body, false);
+        const whole = body.len + 5;
+        const win = @min(self.conn_send, s.send_window);
+        if (whole <= self.peer_max_frame and win > 0 and whole <= @as(usize, @intCast(win))) {
+            var hdr_bytes: [9]u8 = undefined;
+            const fh = transport.FrameHeader{ .length = @intCast(whole), .frame_type = .data, .flags = 0, .stream_id = s.id };
+            fh.encode(&hdr_bytes);
+            try tx.write(&hdr_bytes);
+            try tx.write(&prefix);
+            if (body.len > 0) try tx.write(body);
+            self.conn_send -= @intCast(whole);
+            s.send_window -= @intCast(whole);
+        } else {
+            try self.writeRawData(tx, s, &prefix, false);
+            if (body.len > 0) try self.writeRawData(tx, s, body, false);
+        }
         const status_text = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0";
         const message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
         try self.writeGrpcTrailers(tx, s.id, status_text, message);
@@ -971,7 +1005,7 @@ pub const Conn = struct {
 
     fn openCount(self: *const Conn) usize {
         var n: usize = 0;
-        for (&self.streams) |*s| if (s.active) {
+        for (self.streams[0..self.hi]) |*s| if (s.active) {
             n += 1;
         };
         return n;
@@ -981,6 +1015,7 @@ pub const Conn = struct {
         for (&self.streams, 0..) |*s, i| {
             if (!s.active) {
                 s.* = .{ .id = id, .active = true, .state = .open };
+                if (i + 1 > self.hi) self.hi = i + 1;
                 return i;
             }
         }
@@ -993,7 +1028,7 @@ pub const Conn = struct {
     }
 
     fn indexOf(self: *const Conn, id: u31) ?usize {
-        for (&self.streams, 0..) |*s, i| if (s.active and s.id == id) return i;
+        for (self.streams[0..self.hi], 0..) |*s, i| if (s.active and s.id == id) return i;
         return null;
     }
 };

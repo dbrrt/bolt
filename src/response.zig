@@ -13,6 +13,17 @@ pub const Response = struct {
     overflowed_headers: bool = false,
     scratch: []u8,
 
+    /// Sets every field except `headers_buf`, which stays uninitialised until `setHeader`.
+    pub inline fn reset(self: *Response, scratch: []u8) void {
+        self.status = 200;
+        self.headers_len = 0;
+        self.body = "";
+        self.close = false;
+        self.chunked = false;
+        self.overflowed_headers = false;
+        self.scratch = scratch;
+    }
+
     pub fn setHeader(self: *Response, name: []const u8, value: []const u8) error{TooManyHeaders}!void {
         if (self.headers_len >= max_extra_headers) {
             self.overflowed_headers = true;

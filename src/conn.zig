@@ -352,9 +352,8 @@ pub fn processBuffer(
                     .keep_alive = head.keep_alive,
                 };
 
-                var resp: Response = .{
-                    .scratch = &scratch_resp_body,
-                };
+                var resp: Response = undefined;
+                resp.reset(&scratch_resp_body);
                 handler(&req, &resp);
 
                 if (resp.overflowed_headers) {
@@ -476,7 +475,8 @@ inline fn matchSimpleHostHeader(rest: []const u8) ?usize {
 
 fn invokeHandler(req: *const Request, wbuf: []u8, wlen: *usize, handler: Handler) bool {
     var scratch_resp_body: [512]u8 = undefined;
-    var resp: Response = .{ .scratch = &scratch_resp_body };
+    var resp: Response = undefined;
+    resp.reset(&scratch_resp_body);
     handler(req, &resp);
     if (resp.overflowed_headers) return false;
     const n = response_mod.serializeResponse(

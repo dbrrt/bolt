@@ -780,6 +780,9 @@ pub const UdpSlot = struct {
     closing: [udp_conn_cap]bool = [_]bool{false} ** udp_conn_cap,
     rr: u8 = 0,
     fans: ?*FanState = null,
+    /// Wiped connection objects kept for the next handshake so each one is not a fresh mapping.
+    spare: [32]?*quic.QuicConn = [_]?*quic.QuicConn{null} ** 32,
+    spare_len: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, fd: posix.fd_t) !UdpSlot {
         const scratch = try gpa.alloc(u8, udp_scratch_len);
@@ -820,6 +823,10 @@ pub const UdpSlot = struct {
         while (i < self.conn_count) : (i += 1) {
             if (self.conns[i]) |conn| quic.destroy(self.gpa, conn);
             self.conns[i] = null;
+        }
+        while (self.spare_len > 0) {
+            self.spare_len -= 1;
+            quic.destroy(self.gpa, self.spare[self.spare_len].?);
         }
         self.gpa.free(self.scratch);
         self.gpa.free(self.reply);
@@ -953,7 +960,13 @@ pub const UdpSlot = struct {
 
     fn spawn(self: *UdpSlot, identity: *const quic_tls.Identity) ?*quic.QuicConn {
         const idx = self.freeSlot() orelse return null;
-        const conn = quic.create(self.gpa) catch return null;
+        const conn = blk: {
+            if (self.spare_len > 0) {
+                self.spare_len -= 1;
+                break :blk self.spare[self.spare_len].?;
+            }
+            break :blk quic.create(self.gpa) catch return null;
+        };
         var cid: [8]u8 = undefined;
         var seed: [32]u8 = undefined;
         var rnd: [32]u8 = undefined;
@@ -998,7 +1011,11 @@ pub const UdpSlot = struct {
         self.conns[idx] = null;
         self.inflight[idx] = 0;
         self.closing[idx] = false;
-        quic.destroy(self.gpa, conn);
+        if (self.spare_len < self.spare.len) {
+            conn.wipe();
+            self.spare[self.spare_len] = conn;
+            self.spare_len += 1;
+        } else quic.destroy(self.gpa, conn);
     }
 
     fn find(self: *UdpSlot, cid: []const u8) ?*quic.QuicConn {
