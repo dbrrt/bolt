@@ -117,11 +117,11 @@ A cell is requests per second from one local run of a 200 `Hello, World!`, and t
 
 | Target | plain keep | doc keep | plain pipe | doc pipe |
 | --- | ---: | ---: | ---: | ---: |
-| **bolt** | **182,075** | **180,168** | **1,416,389** | **1,411,648** |
-| axum 0.8.9 | 166,377 | 168,363 | 772,381 | 768,787 |
-| actix-web 4.22.0 | 157,580 | 158,827 | 1,221,680 | 1,224,307 |
-| fasthttp 1.82.0 | 146,618 | 144,577 | 1,172,576 | 1,169,053 |
-| fastify 5.12.8 | 103,740 | 100,737 | 157,691 | 156,384 |
+| **bolt** | **176,241** | **179,933** | **1,417,304** | **1,397,117** |
+| axum 0.8.9 | 167,086 | 167,194 | 762,573 | 768,819 |
+| actix-web 4.22.0 | 155,268 | 154,933 | 1,203,752 | 1,213,744 |
+| fasthttp 1.82.0 | 148,989 | 148,533 | 1,189,925 | 1,210,368 |
+| fastify 5.12.8 | 107,554 | 103,726 | 166,531 | 161,107 |
 
 </details>
 <details name="proto">
@@ -129,11 +129,11 @@ A cell is requests per second from one local run of a 200 `Hello, World!`, and t
 
 | Target | keep | 8 streams |
 | --- | ---: | ---: |
-| **bolt** | **184,463** | **1,353,733** |
-| axum 0.8.9 | 152,914 | 690,165 |
-| actix-web 4.22.0 | 145,153 | 1,142,413 |
-| x/net/http2 0.64.0 | 92,473 | 158,901 |
-| fastify 5.12.8 | 47,782 | 97,024 |
+| **bolt** | **177,586** | **1,408,565** |
+| actix-web 4.22.0 | 158,215 | 1,303,275 |
+| axum 0.8.9 | 149,052 | 703,472 |
+| x/net/http2 0.64.0 | 102,431 | 186,461 |
+| fastify 5.12.8 | 53,632 | 102,571 |
 
 </details>
 <details name="proto">
@@ -141,10 +141,10 @@ A cell is requests per second from one local run of a 200 `Hello, World!`, and t
 
 | Target | handshake |
 | --- | ---: |
-| **bolt** | **5,590** |
-| quic-go 0.59.1 | 4,248 |
-| quinn 0.11.12 | 1,522 |
-| aioquic 1.9.3 | 340 |
+| **bolt** | **3,080** |
+| quic-go 0.59.1 | 1,032 |
+| quinn 0.11.12 | 683 |
+| aioquic 1.9.3 | 318 |
 
 </details>
 <details name="proto">
@@ -152,13 +152,13 @@ A cell is requests per second from one local run of a 200 `Hello, World!`, and t
 
 | Target | keep | 8 calls |
 | --- | ---: | ---: |
-| **bolt** | **182,377** | **1,426,659** |
-| tonic 0.14.9 | 148,772 | 344,576 |
-| grpc-go 1.85.0 | 132,501 | 377,256 |
-| grpc-java 1.81.0 | 68,478 | 69,453 |
-| kotlinx-rpc 0.11.0-grpc-190 | 49,711 | 54,029 |
-| @grpc/grpc-js 1.14.7 | 41,310 | 73,813 |
-| grpcio 1.86.0 | 11,810 | 10,195 |
+| **bolt** | **182,223** | **1,480,733** |
+| tonic 0.14.9 | 160,698 | 369,213 |
+| grpc-go 1.85.0 | 139,181 | 432,483 |
+| grpc-java 1.81.0 | 90,835 | 92,232 |
+| kotlinx-rpc 0.11.0-grpc-190 | 53,282 | 52,144 |
+| @grpc/grpc-js 1.14.7 | 40,616 | 76,288 |
+| grpcio 1.86.0 | 12,552 | 13,595 |
 
 </details>
 
