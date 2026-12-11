@@ -123,6 +123,9 @@ pub const Conn = struct {
     hi: usize = 0,
     /// DATA bytes consumed and not yet returned to the peer with a connection WINDOW_UPDATE.
     conn_credit: u32 = 0,
+    /// A stream claimed the body buffer while this batch was being read. The window grant that goes
+    /// with it is sent when the batch ends, and skipped if the stream already finished inside it.
+    grant_due: bool = false,
 
     pub fn init(limits: conn_mod.Limits, handler: conn_mod.Handler, body_buf: []u8) Conn {
         return .{
@@ -212,6 +215,15 @@ pub const Conn = struct {
             try self.drain(tx);
         }
         if (!self.closed) try self.dispatchReady(tx);
+        if (self.grant_due) {
+            self.grant_due = false;
+            if (!self.closed) {
+                if (self.body_owner) |owner| {
+                    const owned = &self.streams[owner];
+                    if (owned.active and !owned.end_stream and !owned.reset and !owned.failed) try self.raiseWindow(tx, owner);
+                }
+            }
+        }
         if (self.want_close and !self.goaway_sent) try self.connectionError(tx, .no_error);
     }
 
@@ -248,13 +260,14 @@ pub const Conn = struct {
                 self.in_pos += 9;
             }
             if (self.in_len - self.in_pos < self.frame_hdr.length) return;
-            var copy: [16384]u8 = undefined;
+            // The frame is read where it sits. Only `push` and `compact` write `in_buf`, and neither runs
+            // while a frame is being handled.
             const plen: usize = self.frame_hdr.length;
-            @memcpy(copy[0..plen], self.in_buf[self.in_pos..][0..plen]);
+            const payload = self.in_buf[self.in_pos..][0..plen];
             self.in_pos += plen;
             const hdr = self.frame_hdr;
             self.have_hdr = false;
-            try self.onFrame(tx, hdr, copy[0..plen]);
+            try self.onFrame(tx, hdr, payload);
         }
     }
 
@@ -464,6 +477,23 @@ pub const Conn = struct {
         try self.applyHeaders(tx, idx, tmp[0..decoded.headers]);
     }
 
+    const Regular = enum { other, connection_specific, te, content_length, content_type, host };
+
+    /// The request fields this module treats specially, found by name length first so a header that
+    /// is none of them costs one switch and no string compares.
+    fn classifyRegular(name: []const u8) Regular {
+        const eql = std.mem.eql;
+        return switch (name.len) {
+            2 => if (eql(u8, name, "te")) .te else .other,
+            4 => if (eql(u8, name, "host")) .host else .other,
+            10 => if (eql(u8, name, "connection") or eql(u8, name, "keep-alive")) .connection_specific else .other,
+            12 => if (eql(u8, name, "content-type")) .content_type else .other,
+            14 => if (eql(u8, name, "content-length")) .content_length else .other,
+            17 => if (eql(u8, name, "transfer-encoding")) .connection_specific else .other,
+            else => .other,
+        };
+    }
+
     fn applyHeaders(self: *Conn, tx: anytype, idx: usize, headers: []hpack.Header) !void {
         const s = &self.streams[idx];
         var saw_method = false;
@@ -514,25 +544,26 @@ pub const Conn = struct {
                 } else return self.streamError(tx, idx, .protocol);
             } else {
                 saw_regular = true;
-                if (std.mem.eql(u8, h.name, "connection") or std.mem.eql(u8, h.name, "transfer-encoding") or std.mem.eql(u8, h.name, "keep-alive")) {
-                    return self.streamError(tx, idx, .protocol);
+                switch (classifyRegular(h.name)) {
+                    .other => {},
+                    .connection_specific => return self.streamError(tx, idx, .protocol),
+                    .te => {
+                        if (!std.mem.eql(u8, h.value, "trailers")) return self.streamError(tx, idx, .protocol);
+                        if (self.limits.grpc and grpc.requestsTrailers(h.value)) te_trailers = true;
+                    },
+                    .content_length => {
+                        if (s.saw_content_length) return self.streamError(tx, idx, .protocol);
+                        s.saw_content_length = true;
+                        s.content_length = std.fmt.parseInt(usize, h.value, 10) catch return self.streamError(tx, idx, .protocol);
+                    },
+                    .content_type => {
+                        if (self.limits.grpc and !saw_content_type) {
+                            saw_content_type = true;
+                            grpc_type = grpc.isContentType(h.value);
+                        }
+                    },
+                    .host => host = h.value,
                 }
-                if (std.mem.eql(u8, h.name, "te") and !std.mem.eql(u8, h.value, "trailers")) {
-                    return self.streamError(tx, idx, .protocol);
-                }
-                if (std.mem.eql(u8, h.name, "content-length")) {
-                    if (s.saw_content_length) return self.streamError(tx, idx, .protocol);
-                    s.saw_content_length = true;
-                    s.content_length = std.fmt.parseInt(usize, h.value, 10) catch return self.streamError(tx, idx, .protocol);
-                }
-                if (self.limits.grpc) {
-                    if (std.mem.eql(u8, h.name, "content-type") and !saw_content_type) {
-                        saw_content_type = true;
-                        grpc_type = grpc.isContentType(h.value);
-                    }
-                    if (std.mem.eql(u8, h.name, "te") and grpc.requestsTrailers(h.value)) te_trailers = true;
-                }
-                if (std.mem.eql(u8, h.name, "host")) host = h.value;
                 try self.pack(h.name, h.value);
                 s.header_count += 1;
             }
@@ -683,6 +714,7 @@ pub const Conn = struct {
         if (self.body_owner != null and self.body_owner.? != idx) return;
         self.body_owner = idx;
         self.streams[idx].owns_body = true;
+        self.grant_due = true;
     }
 
     fn raiseWindow(self: *Conn, tx: anytype, idx: usize) !void {

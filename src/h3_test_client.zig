@@ -191,6 +191,12 @@ fn takeBodies(payload: []const u8, have: *[3]bool) !void {
 
 /// One GET against an HTTP/3 server already listening on `127.0.0.1:port`.
 pub fn fetch(port: u16, path: []const u8, authority: []const u8, body_buf: []u8) !Fetch {
+    return fetchWith(port, path, authority, body_buf, true);
+}
+
+/// `fetch`, with the choice of checking the certificate's own signature. Load generators turn it off
+/// so the measurement is the server's handshake and not a second P-256 verification in the client.
+fn fetchWith(port: u16, path: []const u8, authority: []const u8, body_buf: []u8, verify_cert: bool) !Fetch {
     const fd = try udpSocket();
     defer _ = posix.system.close(fd);
 
@@ -203,6 +209,7 @@ pub fn fetch(port: u16, path: []const u8, authority: []const u8, body_buf: []u8)
     quic.randomBytes(&local);
     quic.randomBytes(&original);
     var client = try quic_tls.Handshake.initClient(seed, random_bytes, local, original);
+    client.verify_cert_signature = verify_cert;
     try client.writeClientHello();
 
     var frame: [1200]u8 = undefined;
@@ -360,7 +367,7 @@ fn loadWorker(w: *LoadWorker) void {
     var body: [64]u8 = undefined;
     while (monoNs() < w.end_ns) {
         const t0 = monoNs();
-        const got = fetch(w.port, "/plaintext", "localhost", &body) catch |err| {
+        const got = fetchWith(w.port, "/plaintext", "localhost", &body, false) catch |err| {
             if (monoNs() >= w.warmup_ns) {
                 if (w.errors == 0) std.log.err("h3 fetch: {s}", .{@errorName(err)});
                 w.errors += 1;
@@ -510,6 +517,7 @@ fn openSession(port: u16) !Session {
     quic.randomBytes(&local);
     quic.randomBytes(&original);
     var client = try quic_tls.Handshake.initClient(seed, random_bytes, local, original);
+    client.verify_cert_signature = false;
     try client.writeClientHello();
 
     var frame: [1200]u8 = undefined;
@@ -559,7 +567,7 @@ fn closeSession(session: *Session) void {
 
 fn exchange(session: *Session, depth: usize, body: []u8) !usize {
     const nstream = @min(@max(depth, 1), 8);
-    if (session.pn > 65535) return error.Packet;
+    if (session.pn > quic.short_pn_max) return error.Packet;
     var paths: [8][]const u8 = .{
         "/plaintext", "/plaintext", "/plaintext", "/plaintext",
         "/plaintext", "/plaintext", "/plaintext", "/plaintext",

@@ -37,6 +37,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
     const h2s = gpa.alloc(?*h2_mod.Conn, server.max_dynamic_conns) catch return;
     defer {
         for (h2s, 0..) |_, i| server.destroyH2(gpa, &h2s[i]);
+        server.drainH2Spare(gpa);
         gpa.free(h2s);
     }
     @memset(h2s, null);

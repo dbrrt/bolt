@@ -215,18 +215,46 @@ fn staticEntry(index: usize) ?Static {
     return static_table[index];
 }
 
-fn staticBoth(name: []const u8, value: []const u8) ?usize {
+/// Every static index that carries `name`, in table order. Built at compile time so a lookup is one
+/// hash probe plus a comparison against the few entries that share the name, not a scan of 99.
+const name_indices = blk: {
+    @setEvalBranchQuota(100_000);
+    const Pair = struct { []const u8, []const u8 };
+    var pairs: [static_table.len]Pair = undefined;
+    var n: usize = 0;
     for (static_table, 0..) |hv, i| {
-        if (std.mem.eql(u8, hv.name, name) and std.mem.eql(u8, hv.value, value)) return i;
+        var seen = false;
+        for (pairs[0..n]) |p| {
+            if (std.mem.eql(u8, p[0], hv.name)) seen = true;
+        }
+        if (seen) continue;
+        var list: [static_table.len]u8 = undefined;
+        var count: usize = 0;
+        for (static_table, 0..) |other, j| {
+            if (std.mem.eql(u8, other.name, hv.name)) {
+                list[count] = @intCast(j);
+                count += 1;
+            }
+        }
+        const frozen: [count]u8 = list[0..count].*;
+        pairs[n] = .{ hv.name, &frozen };
+        _ = i;
+        n += 1;
+    }
+    break :blk std.StaticStringMap([]const u8).initComptime(pairs[0..n].*);
+};
+
+fn staticBoth(name: []const u8, value: []const u8) ?usize {
+    const indices = name_indices.get(name) orelse return null;
+    for (indices) |i| {
+        if (std.mem.eql(u8, static_table[i].value, value)) return i;
     }
     return null;
 }
 
 fn staticNameIndex(name: []const u8) ?usize {
-    for (static_table, 0..) |hv, i| {
-        if (std.mem.eql(u8, hv.name, name)) return i;
-    }
-    return null;
+    const indices = name_indices.get(name) orelse return null;
+    return indices[0];
 }
 
 fn emitLimited(out: []Header, count: *usize, arena: []u8, used: *usize, raw: *usize, name: []const u8, value: []const u8) Error!void {
@@ -477,4 +505,33 @@ test "field section of max_head_len is accepted and one byte over is refused" {
     const over_fields = [_]Header{.{ .name = "n", .value = over }};
     const over_n = try encodeSection(&over_fields, wire);
     try std.testing.expectError(error.Compression, decodeSection(wire[0..over_n], &headers, arena));
+}
+
+test "indexed static lookup agrees with a scan of the whole table" {
+    const scanBoth = struct {
+        fn f(name: []const u8, value: []const u8) ?usize {
+            for (static_table, 0..) |hv, i| {
+                if (std.mem.eql(u8, hv.name, name) and std.mem.eql(u8, hv.value, value)) return i;
+            }
+            return null;
+        }
+    }.f;
+    const scanName = struct {
+        fn f(name: []const u8) ?usize {
+            for (static_table, 0..) |hv, i| {
+                if (std.mem.eql(u8, hv.name, name)) return i;
+            }
+            return null;
+        }
+    }.f;
+    for (static_table) |hv| {
+        try std.testing.expectEqual(scanBoth(hv.name, hv.value), staticBoth(hv.name, hv.value));
+        try std.testing.expectEqual(scanName(hv.name), staticNameIndex(hv.name));
+        // A known name with a value that is not in the table has a name index but no full match.
+        try std.testing.expectEqual(scanBoth(hv.name, "no-such-value"), staticBoth(hv.name, "no-such-value"));
+    }
+    try std.testing.expectEqual(@as(?usize, null), staticNameIndex("x-not-a-static-field"));
+    try std.testing.expectEqual(@as(?usize, null), staticBoth("x-not-a-static-field", ""));
+    try std.testing.expectEqual(@as(?usize, 25), staticBoth(":status", "200"));
+    try std.testing.expectEqual(@as(?usize, 24), staticNameIndex(":status"));
 }

@@ -417,17 +417,23 @@ const Ent = struct {
     size: u16,
 };
 
+const table_entries = 128;
+
 pub const DynamicTable = struct {
     buf: [max_table_capacity]u8 = undefined,
+    /// Live bytes start at the oldest entry's offset and end here. Bytes before that belong to evicted
+    /// entries and are reclaimed by `compact` once an insert needs the room.
     buf_len: usize = 0,
-    ents: [128]Ent = undefined,
-    /// `ents[0]` is the oldest. `ents[count - 1]` is the newest (index 62).
+    /// A ring. The oldest entry sits at `head` and the newest (index 62) at `head + count - 1`.
+    ents: [table_entries]Ent = undefined,
+    head: usize = 0,
     count: usize = 0,
     used: usize = 0,
     capacity: usize = max_table_capacity,
 
     pub fn reset(self: *DynamicTable) void {
         self.buf_len = 0;
+        self.head = 0;
         self.count = 0;
         self.used = 0;
         self.capacity = max_table_capacity;
@@ -445,7 +451,7 @@ pub const DynamicTable = struct {
         }
         const dyn = index - static_name.len;
         if (dyn >= self.count) return null;
-        const ent = self.ents[self.count - 1 - dyn];
+        const ent = self.ents[(self.head + self.count - 1 - dyn) % table_entries];
         const name = self.buf[ent.name_off..][0..ent.name_len];
         const value = self.buf[ent.name_off + ent.name_len ..][0..ent.value_len];
         return .{ .name = name, .value = value };
@@ -454,17 +460,19 @@ pub const DynamicTable = struct {
     pub fn insert(self: *DynamicTable, name: []const u8, value: []const u8) void {
         const size = name.len + value.len + 32;
         if (size > self.capacity) {
+            self.head = 0;
             self.count = 0;
             self.buf_len = 0;
             self.used = 0;
             return;
         }
-        while (self.used + size > self.capacity or self.count == self.ents.len) self.evictOldest();
+        while (self.used + size > self.capacity or self.count == table_entries) self.evictOldest();
+        if (self.buf_len + name.len + value.len > self.buf.len) self.compact();
         const off = self.buf_len;
         @memcpy(self.buf[off..][0..name.len], name);
         @memcpy(self.buf[off + name.len ..][0..value.len], value);
         self.buf_len += name.len + value.len;
-        self.ents[self.count] = .{
+        self.ents[(self.head + self.count) % table_entries] = .{
             .name_off = @intCast(off),
             .name_len = @intCast(name.len),
             .value_len = @intCast(value.len),
@@ -474,21 +482,34 @@ pub const DynamicTable = struct {
         self.used += size;
     }
 
+    /// Drop the oldest entry. Its bytes stay in `buf` until the next compaction.
     fn evictOldest(self: *DynamicTable) void {
         if (self.count == 0) return;
-        const ent = self.ents[0];
-        const n: usize = @as(usize, ent.name_len) + ent.value_len;
-        const off: usize = ent.name_off;
-        std.mem.copyForwards(u8, self.buf[off .. self.buf_len - n], self.buf[off + n .. self.buf_len]);
-        self.buf_len -= n;
-        self.used -= ent.size;
-        var i: usize = 1;
-        while (i < self.count) : (i += 1) {
-            var ent_i = self.ents[i];
-            if (ent_i.name_off >= off + n) ent_i.name_off -= @intCast(n);
-            self.ents[i - 1] = ent_i;
-        }
+        self.used -= self.ents[self.head].size;
+        self.head = (self.head + 1) % table_entries;
         self.count -= 1;
+        if (self.count == 0) {
+            self.head = 0;
+            self.buf_len = 0;
+        }
+    }
+
+    /// Slide the live bytes to the start of `buf`. Entries sit in insertion order, so everything
+    /// before the oldest entry's offset is dead.
+    fn compact(self: *DynamicTable) void {
+        if (self.count == 0) {
+            self.buf_len = 0;
+            return;
+        }
+        const start: usize = self.ents[self.head].name_off;
+        if (start == 0) return;
+        std.mem.copyForwards(u8, self.buf[0 .. self.buf_len - start], self.buf[start..self.buf_len]);
+        self.buf_len -= start;
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            const e = &self.ents[(self.head + i) % table_entries];
+            e.name_off -= @intCast(start);
+        }
     }
 };
 
@@ -596,6 +617,8 @@ fn readInt(src: []const u8, pos: *usize, prefix_bits: u3) Error!usize {
 }
 
 pub fn encodeHuffman(src: []const u8, dst: []u8) ?usize {
+    // Codes are at most 30 bits, so 32 pending bits plus one code never overflow the accumulator.
+    // Output goes four bytes at a time instead of one byte per loop turn.
     var acc: u64 = 0;
     var bits: usize = 0;
     var pos: usize = 0;
@@ -603,14 +626,21 @@ pub fn encodeHuffman(src: []const u8, dst: []u8) ?usize {
         const e = huff[sym];
         acc = (acc << @as(u6, @intCast(e.bits))) | e.code;
         bits += e.bits;
-        while (bits >= 8) {
-            bits -= 8;
-            if (pos >= dst.len) return null;
-            dst[pos] = @intCast((acc >> @as(u6, @intCast(bits))) & 0xff);
-            pos += 1;
+        if (bits >= 32) {
+            if (pos + 4 > dst.len) return null;
+            bits -= 32;
+            std.mem.writeInt(u32, dst[pos..][0..4], @truncate(acc >> @as(u6, @intCast(bits))), .big);
+            pos += 4;
             acc &= (@as(u64, 1) << @as(u6, @intCast(bits))) - 1;
         }
     }
+    while (bits >= 8) {
+        bits -= 8;
+        if (pos >= dst.len) return null;
+        dst[pos] = @intCast((acc >> @as(u6, @intCast(bits))) & 0xff);
+        pos += 1;
+    }
+    acc &= (@as(u64, 1) << @as(u6, @intCast(bits))) - 1;
     if (bits > 0) {
         if (pos >= dst.len) return null;
         const shift: u6 = @intCast(8 - bits);
@@ -909,5 +939,99 @@ test "table Huffman decoder agrees with the bit-at-a-time decoder" {
         const jb = decodeHuffmanBitwise(junk[0..jn], &b);
         try std.testing.expectEqual(jb == null, ja == null);
         if (ja) |len_a| try std.testing.expectEqualSlices(u8, b[0..jb.?], a[0..len_a]);
+    }
+}
+
+test "Huffman encoder fits an exactly sized buffer and refuses one byte less" {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const r = prng.random();
+    var round: usize = 0;
+    while (round < 5000) : (round += 1) {
+        var plain: [64]u8 = undefined;
+        const n = r.uintLessThan(usize, plain.len + 1);
+        for (plain[0..n]) |*c| c.* = r.int(u8);
+        var big: [512]u8 = undefined;
+        const need = encodeHuffman(plain[0..n], &big).?;
+        var exact: [512]u8 = undefined;
+        try std.testing.expectEqual(@as(?usize, need), encodeHuffman(plain[0..n], exact[0..need]));
+        try std.testing.expectEqualSlices(u8, big[0..need], exact[0..need]);
+        if (need > 0) try std.testing.expectEqual(@as(?usize, null), encodeHuffman(plain[0..n], exact[0 .. need - 1]));
+    }
+}
+
+test "dynamic table matches a plain model through random inserts, lookups and capacity changes" {
+    const Model = struct {
+        const Item = struct { name: [40]u8, nlen: usize, value: [80]u8, vlen: usize };
+        items: [128]Item = undefined,
+        count: usize = 0,
+        capacity: usize = max_table_capacity,
+
+        fn used(self: *const @This()) usize {
+            var u: usize = 0;
+            for (self.items[0..self.count]) |it| u += it.nlen + it.vlen + 32;
+            return u;
+        }
+        fn evict(self: *@This()) void {
+            std.mem.copyForwards(Item, self.items[0 .. self.count - 1], self.items[1..self.count]);
+            self.count -= 1;
+        }
+        fn setCapacity(self: *@This(), cap: usize) void {
+            self.capacity = cap;
+            while (self.count > 0 and self.used() > cap) self.evict();
+        }
+        fn insert(self: *@This(), name: []const u8, value: []const u8) void {
+            const size = name.len + value.len + 32;
+            if (size > self.capacity) {
+                self.count = 0;
+                return;
+            }
+            while (self.count > 0 and (self.used() + size > self.capacity or self.count == 128)) self.evict();
+            var it: Item = undefined;
+            it.nlen = name.len;
+            it.vlen = value.len;
+            @memcpy(it.name[0..name.len], name);
+            @memcpy(it.value[0..value.len], value);
+            self.items[self.count] = it;
+            self.count += 1;
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0xd7a);
+    const r = prng.random();
+    var table: DynamicTable = .{};
+    var model: Model = .{};
+    var step: usize = 0;
+    while (step < 200_000) : (step += 1) {
+        switch (r.uintLessThan(u8, 20)) {
+            0 => {
+                const cap = r.uintLessThan(usize, max_table_capacity + 1);
+                table.setCapacity(cap);
+                model.setCapacity(cap);
+            },
+            1 => {
+                table.setCapacity(max_table_capacity);
+                model.setCapacity(max_table_capacity);
+            },
+            else => {
+                var name: [40]u8 = undefined;
+                var value: [80]u8 = undefined;
+                const nl = 1 + r.uintLessThan(usize, name.len);
+                const vl = r.uintLessThan(usize, if (r.boolean()) 12 else value.len + 1);
+                for (name[0..nl]) |*c| c.* = 'a' + r.uintLessThan(u8, 26);
+                for (value[0..vl]) |*c| c.* = r.int(u8);
+                table.insert(name[0..nl], value[0..vl]);
+                model.insert(name[0..nl], value[0..vl]);
+            },
+        }
+        try std.testing.expectEqual(model.count, table.count);
+        try std.testing.expectEqual(model.used(), table.used);
+        try std.testing.expect(table.buf_len <= table.buf.len);
+        var i: usize = 0;
+        while (i < model.count) : (i += 1) {
+            const want = model.items[model.count - 1 - i];
+            const got = table.get(static_name.len + i).?;
+            try std.testing.expectEqualSlices(u8, want.name[0..want.nlen], got.name);
+            try std.testing.expectEqualSlices(u8, want.value[0..want.vlen], got.value);
+        }
+        try std.testing.expectEqual(@as(?usize, null), if (table.get(static_name.len + model.count)) |_| @as(?usize, 0) else null);
     }
 }

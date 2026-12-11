@@ -42,6 +42,10 @@ pub const ConnMeta = struct {
     incomplete_since_ms: i64 = 0,
     extra_stream_buf: ?[]u8 = null,
     has_ext_body: bool = false,
+    /// io_uring: recv and send operations submitted whose completion has not been read yet.
+    pending: u8 = 0,
+    /// io_uring: the connection is over but `pending` operations still hold the socket.
+    closing: bool = false,
 
     pub inline fn hasPendingWrite(self: *const ConnMeta) bool {
         return self.woff < self.wlen or self.has_ext_body;
@@ -523,11 +527,38 @@ const BufTx = struct {
     }
 };
 
+/// Spare HTTP/2 connection objects, per worker thread. One is about 114 KiB, so allocating each
+/// from the page allocator maps and unmaps memory for every connection. A spare keeps its pages.
+/// Every user fully re-initializes the object with `h2.Conn.init`, and its buffers are only read
+/// up to lengths that init resets.
+threadlocal var h2_spare: [16]?*h2.Conn = [_]?*h2.Conn{null} ** 16;
+threadlocal var h2_spare_len: usize = 0;
+
+pub fn createH2(gpa: std.mem.Allocator) ?*h2.Conn {
+    if (h2_spare_len > 0) {
+        h2_spare_len -= 1;
+        return h2_spare[h2_spare_len];
+    }
+    return gpa.create(h2.Conn) catch null;
+}
+
 pub fn destroyH2(gpa: std.mem.Allocator, slot: *?*h2.Conn) void {
     if (slot.*) |conn| {
         if (conn.body_owned) gpa.free(conn.body_buf);
-        gpa.destroy(conn);
         slot.* = null;
+        if (h2_spare_len < h2_spare.len) {
+            h2_spare[h2_spare_len] = conn;
+            h2_spare_len += 1;
+        } else gpa.destroy(conn);
+    }
+}
+
+/// Free this thread's spares. A worker calls it once, when it exits.
+pub fn drainH2Spare(gpa: std.mem.Allocator) void {
+    while (h2_spare_len > 0) {
+        h2_spare_len -= 1;
+        if (h2_spare[h2_spare_len]) |conn| gpa.destroy(conn);
+        h2_spare[h2_spare_len] = null;
     }
 }
 
@@ -560,7 +591,7 @@ pub fn classifyAndMaybeH2(
                 return .http1;
             },
             .http2 => {
-                const conn = gpa.create(h2.Conn) catch return .close;
+                const conn = createH2(gpa) orelse return .close;
                 conn.* = h2.Conn.init(limits, handler, &.{});
                 conn.gpa = gpa;
                 h2_slot.* = conn;
@@ -763,11 +794,6 @@ const cid_table_mask = cid_table_cap - 1;
 /// Ids one connection can own: its own, the client's first destination id, and one spare.
 const cids_per_conn = 3;
 const sweep_interval_ms = 1000;
-/// Datagrams taken from the socket in one `recvmmsg`, and replies sent in one `sendmmsg`.
-const mmsg_in = 32;
-const mmsg_out = 16;
-/// A datagram longer than this is dropped on the batched path. The 4 KiB copy buffer rejects it later anyway.
-const mmsg_dgram_cap = 4096;
 const reply_cap = 8192;
 
 const CidEntry = struct {
@@ -781,8 +807,6 @@ const CidKey = struct {
     cid: [20]u8 = undefined,
     len: u8 = 0,
 };
-
-const is_linux = builtin.os.tag == .linux;
 
 fn hashCid(cid: []const u8) u32 {
     return @truncate(std.hash.Wyhash.hash(0, cid));
@@ -817,20 +841,6 @@ pub const UdpSlot = struct {
     /// Wiped connection objects kept for the next handshake so each one is not a fresh mapping.
     spare: [32]?*quic.QuicConn = [_]?*quic.QuicConn{null} ** 32,
     spare_len: usize = 0,
-    /// Linux batching. `in_*` hold datagrams taken by one `recvmmsg`, `out_*` the replies waiting for `sendmmsg`.
-    in_bufs: []u8 = &.{},
-    in_msgs: []mmsghdr = &.{},
-    in_iov: []posix.iovec = &.{},
-    in_addr: []posix.sockaddr.in = &.{},
-    out_bufs: []u8 = &.{},
-    out_msgs: []mmsghdr = &.{},
-    out_iov: []posix.iovec = &.{},
-    out_addr: []posix.sockaddr.in = &.{},
-    out_n: usize = 0,
-    batching: bool = false,
-
-    const mmsghdr = if (is_linux) std.os.linux.mmsghdr else extern struct { len: u32 };
-
     pub fn init(gpa: std.mem.Allocator, fd: posix.fd_t) !UdpSlot {
         const scratch = try gpa.alloc(u8, udp_scratch_len);
         errdefer gpa.free(scratch);
@@ -848,7 +858,7 @@ pub const UdpSlot = struct {
         for (cids) |*e| e.len = 0;
         const slot_keys = try gpa.alloc([cids_per_conn]CidKey, udp_conn_cap);
         errdefer gpa.free(slot_keys);
-        var self: UdpSlot = .{
+        return .{
             .fd = fd,
             .gpa = gpa,
             .scratch = scratch,
@@ -859,27 +869,6 @@ pub const UdpSlot = struct {
             .cids = cids,
             .slot_keys = slot_keys,
         };
-        if (is_linux) try self.initBatch();
-        return self;
-    }
-
-    fn initBatch(self: *UdpSlot) !void {
-        const gpa = self.gpa;
-        self.in_bufs = try gpa.alloc(u8, mmsg_in * mmsg_dgram_cap);
-        errdefer gpa.free(self.in_bufs);
-        self.in_msgs = try gpa.alloc(mmsghdr, mmsg_in);
-        errdefer gpa.free(self.in_msgs);
-        self.in_iov = try gpa.alloc(posix.iovec, mmsg_in);
-        errdefer gpa.free(self.in_iov);
-        self.in_addr = try gpa.alloc(posix.sockaddr.in, mmsg_in);
-        errdefer gpa.free(self.in_addr);
-        self.out_bufs = try gpa.alloc(u8, mmsg_out * reply_cap);
-        errdefer gpa.free(self.out_bufs);
-        self.out_msgs = try gpa.alloc(mmsghdr, mmsg_out);
-        errdefer gpa.free(self.out_msgs);
-        self.out_iov = try gpa.alloc(posix.iovec, mmsg_out);
-        errdefer gpa.free(self.out_iov);
-        self.out_addr = try gpa.alloc(posix.sockaddr.in, mmsg_out);
     }
 
     pub fn deinit(self: *UdpSlot) void {
@@ -901,17 +890,6 @@ pub const UdpSlot = struct {
         self.gpa.free(self.conns);
         self.gpa.free(self.cids);
         self.gpa.free(self.slot_keys);
-        if (self.in_bufs.len != 0) {
-            self.gpa.free(self.in_bufs);
-            self.gpa.free(self.in_msgs);
-            self.gpa.free(self.in_iov);
-            self.gpa.free(self.in_addr);
-            self.gpa.free(self.out_bufs);
-            self.gpa.free(self.out_msgs);
-            self.gpa.free(self.out_iov);
-            self.gpa.free(self.out_addr);
-            self.in_bufs = &.{};
-        }
         self.scratch = &.{};
         self.conn_count = 0;
         self.cid_count = 0;
@@ -931,7 +909,6 @@ pub const UdpSlot = struct {
         if (self.fd < 0 or self.scratch.len == 0 or !srv.limits.http3) return;
         ensureFans(self, srv);
         self.maybeSweep(monotonicMs());
-        if (is_linux and self.fans == null and self.in_bufs.len != 0) return self.pumpBatched(srv);
         while (true) {
             var src: posix.sockaddr.in = undefined;
             var slen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
@@ -948,92 +925,6 @@ pub const UdpSlot = struct {
         }
     }
 
-    /// `recvmmsg` up to `mmsg_in` datagrams, handle each, then send every reply with one `sendmmsg`.
-    /// A short read means the queue was empty, so the extra `recvfrom` that ends the plain loop is skipped.
-    fn pumpBatched(self: *UdpSlot, srv: *Server) void {
-        if (!is_linux) return;
-        const linux = std.os.linux;
-        self.batching = true;
-        defer self.batching = false;
-        while (true) {
-            for (self.in_msgs, 0..) |*m, k| {
-                self.in_iov[k] = .{ .base = self.in_bufs[k * mmsg_dgram_cap ..].ptr, .len = mmsg_dgram_cap };
-                m.* = .{
-                    .hdr = .{
-                        .name = @ptrCast(&self.in_addr[k]),
-                        .namelen = @sizeOf(posix.sockaddr.in),
-                        .iov = @ptrCast(&self.in_iov[k]),
-                        .iovlen = 1,
-                        .control = null,
-                        .controllen = 0,
-                        .flags = 0,
-                    },
-                    .len = 0,
-                };
-            }
-            const rc = linux.recvmmsg(self.fd, self.in_msgs.ptr, mmsg_in, linux.MSG.DONTWAIT, null);
-            switch (linux.errno(rc)) {
-                .SUCCESS => {},
-                .INTR => continue,
-                else => return,
-            }
-            const got: usize = rc;
-            for (self.in_msgs[0..got], 0..) |m, k| {
-                const n: usize = m.len;
-                if (n == 0 or (m.hdr.flags & linux.MSG.TRUNC) != 0) continue;
-                if (m.hdr.namelen < @sizeOf(posix.sockaddr.in) or self.in_addr[k].family != posix.AF.INET) continue;
-                const dgram = self.in_bufs[k * mmsg_dgram_cap ..][0..n];
-                const slot = self.out_bufs[self.out_n * reply_cap ..][0..reply_cap];
-                self.handleDatagram(srv, dgram, self.in_addr[k], m.hdr.namelen, slot, self.copy, self.plain);
-            }
-            self.flushOut();
-            if (got < mmsg_in) return;
-        }
-    }
-
-    /// Queue one reply of `n` bytes held in `reply`, or send it now when not batching. At most one
-    /// reply is queued per datagram, and the datagram's `reply` slice is the slot at `out_n`.
-    fn emit(self: *UdpSlot, reply: []u8, n: usize, src: posix.sockaddr.in, slen: posix.socklen_t) void {
-        if (!(is_linux and self.batching)) {
-            _ = posix.system.sendto(self.fd, reply.ptr, n, 0, @ptrCast(&src), slen);
-            return;
-        }
-        const i = self.out_n;
-        self.out_addr[i] = src;
-        self.out_iov[i] = .{ .base = reply.ptr, .len = n };
-        self.out_msgs[i] = .{
-            .hdr = .{
-                .name = @ptrCast(&self.out_addr[i]),
-                .namelen = @sizeOf(posix.sockaddr.in),
-                .iov = @ptrCast(&self.out_iov[i]),
-                .iovlen = 1,
-                .control = null,
-                .controllen = 0,
-                .flags = 0,
-            },
-            .len = 0,
-        };
-        self.out_n += 1;
-        if (self.out_n == mmsg_out) self.flushOut();
-    }
-
-    fn flushOut(self: *UdpSlot) void {
-        if (!is_linux) return;
-        const linux = std.os.linux;
-        var sent: usize = 0;
-        var attempts: usize = 0;
-        while (sent < self.out_n and attempts < 2 * mmsg_out) : (attempts += 1) {
-            const rc = linux.sendmmsg(self.fd, self.out_msgs[sent..].ptr, @intCast(self.out_n - sent), linux.MSG.NOSIGNAL);
-            switch (linux.errno(rc)) {
-                .SUCCESS => sent += rc,
-                .INTR => {},
-                // A full send buffer or an ICMP error for the first reply drops it, as a failed `sendto` did.
-                else => sent += 1,
-            }
-        }
-        self.out_n = 0;
-    }
-
     fn handleDatagram(
         self: *UdpSlot,
         srv: *Server,
@@ -1048,7 +939,7 @@ pub const UdpSlot = struct {
         var conn = self.find(dcid);
         if (conn == null) {
             if (quic.negotiateVersion(dgram, reply)) |vn| {
-                if (vn != 0) self.emit(reply, vn, src, slen);
+                if (vn != 0) _ = posix.system.sendto(self.fd, reply.ptr, vn, 0, @ptrCast(&src), slen);
                 return;
             }
             if (!isNewInitial(dgram)) return;
@@ -1075,7 +966,7 @@ pub const UdpSlot = struct {
             .idle_timeout_ms = srv.limits.idle_timeout_ms,
         }, dgram, reply) catch 0;
         if (c.discard) {
-            if (flight != 0) self.emit(reply, flight, src, slen);
+            if (flight != 0) _ = posix.system.sendto(self.fd, reply.ptr, flight, 0, @ptrCast(&src), slen);
             self.lock();
             if (self.fans == null) {
                 self.release(c);
@@ -1105,7 +996,7 @@ pub const UdpSlot = struct {
             if (self.closing[i] and self.inflight[i] == 0) self.release(c);
         }
         self.unlock();
-        if (total != 0) self.emit(reply, total, src, slen);
+        if (total != 0) _ = posix.system.sendto(self.fd, reply.ptr, total, 0, @ptrCast(&src), slen);
     }
 
     fn replyApplication(c: *quic.QuicConn, dgram: []const u8, srv: *Server, at: usize, reply: []u8, copy: []u8, plain: []u8) usize {

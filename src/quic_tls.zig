@@ -2,6 +2,8 @@ const std = @import("std");
 
 const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
 const Aes128Gcm = std.crypto.aead.aes_gcm.Aes128Gcm;
+const Aes128 = std.crypto.core.aes.Aes128;
+const Aes128Ctx = @TypeOf(Aes128.initEnc([_]u8{0} ** 16));
 
 pub const initial_salt = [_]u8{
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
@@ -19,6 +21,9 @@ pub const DirectionalKeys = struct {
     iv: [12]u8 = [_]u8{0} ** 12,
     hp: [32]u8 = [_]u8{0} ** 32,
     suite: Suite = .aes_128_gcm,
+    /// The header-protection key schedule for `.aes_128_gcm`, expanded once in `quicKeys`.
+    /// Expanding it per packet costs about 58 ns against 2 ns for the block encrypt itself.
+    hp_aes: Aes128Ctx = std.mem.zeroes(Aes128Ctx),
 };
 
 pub const LevelKeys = struct {
@@ -48,6 +53,7 @@ pub fn quicKeys(secret: [32]u8, suite: Suite) DirectionalKeys {
         .aes_128_gcm => {
             keys.key[0..16].* = expandLabel(secret, "quic key", 16);
             keys.hp[0..16].* = expandLabel(secret, "quic hp", 16);
+            keys.hp_aes = Aes128.initEnc(keys.hp[0..16].*);
         },
         .chacha20_poly1305 => {
             keys.key = expandLabel(secret, "quic key", 32);
@@ -64,6 +70,18 @@ pub fn initialLevel(dcid: []const u8) LevelKeys {
         .server = quicKeys(expandLabel(secret, "server in", 32), .aes_128_gcm),
         .installed = true,
     };
+}
+
+/// The mask for one packet. Uses the expanded schedule in `keys` when the suite is AES.
+pub fn headerMask(keys: *const DirectionalKeys, sample: *const [16]u8) [16]u8 {
+    switch (keys.suite) {
+        .aes_128_gcm => {
+            var out: [16]u8 = undefined;
+            keys.hp_aes.encrypt(&out, sample);
+            return out;
+        },
+        .chacha20_poly1305 => return headerProtectionMask(keys.hp[0..32], sample, .chacha20_poly1305),
+    }
 }
 
 pub fn headerProtectionMask(hp_key: []const u8, sample: *const [16]u8, suite: Suite) [16]u8 {
@@ -132,10 +150,9 @@ pub fn openLong(packet: []u8, keys: DirectionalKeys, out: []u8) Error!Opened {
     const pn_offset = pos;
     if (pn_offset + 4 + 16 > packet.len) return error.Packet;
 
-    const hp_len: usize = if (keys.suite == .aes_128_gcm) 16 else 32;
     var sample: [16]u8 = undefined;
     @memcpy(&sample, packet[pn_offset + 4 ..][0..16]);
-    const mask = headerProtectionMask(keys.hp[0..hp_len], &sample, keys.suite);
+    const mask = headerMask(&keys, &sample);
     packet[0] ^= mask[0] & 0x0f;
     const pn_len: usize = @as(usize, packet[0] & 0x03) + 1;
     if (pn_offset + pn_len > packet.len) return error.Packet;
@@ -164,8 +181,7 @@ pub fn sealLong(clear_header: []const u8, pn_offset: usize, payload: []const u8,
     @memcpy(out[clear_header.len + payload.len ..][0..16], &tag);
     var sample: [16]u8 = undefined;
     @memcpy(&sample, out[pn_offset + 4 ..][0..16]);
-    const hp_len: usize = if (keys.suite == .aes_128_gcm) 16 else 32;
-    const mask = headerProtectionMask(keys.hp[0..hp_len], &sample, keys.suite);
+    const mask = headerMask(&keys, &sample);
     out[0] ^= mask[0] & 0x0f;
     var i: usize = 0;
     while (i < pn_len) : (i += 1) out[pn_offset + i] ^= mask[1 + i];
@@ -182,8 +198,7 @@ pub fn sealShort(clear_header: []const u8, pn_offset: usize, payload: []const u8
     @memcpy(out[clear_header.len + payload.len ..][0..16], &tag);
     var sample: [16]u8 = undefined;
     @memcpy(&sample, out[pn_offset + 4 ..][0..16]);
-    const hp_len: usize = if (keys.suite == .aes_128_gcm) 16 else 32;
-    const mask = headerProtectionMask(keys.hp[0..hp_len], &sample, keys.suite);
+    const mask = headerMask(&keys, &sample);
     out[0] ^= mask[0] & 0x1f;
     var i: usize = 0;
     while (i < pn_len) : (i += 1) out[pn_offset + i] ^= mask[1 + i];
@@ -194,10 +209,9 @@ pub fn openShort(packet: []u8, dcid_len: usize, keys: DirectionalKeys, out: []u8
     if (dcid_len > 20 or packet.len < 1 + dcid_len + 20 or packet[0] & 0xc0 != 0x40) return error.Packet;
     const pn_offset = 1 + dcid_len;
     if (pn_offset + 4 + 16 > packet.len) return error.Packet;
-    const hp_len: usize = if (keys.suite == .aes_128_gcm) 16 else 32;
     var sample: [16]u8 = undefined;
     @memcpy(&sample, packet[pn_offset + 4 ..][0..16]);
-    const mask = headerProtectionMask(keys.hp[0..hp_len], &sample, keys.suite);
+    const mask = headerMask(&keys, &sample);
     packet[0] ^= mask[0] & 0x1f;
     const pn_len: usize = @as(usize, packet[0] & 0x03) + 1;
     if (pn_offset + pn_len + 16 > packet.len) return error.Packet;
@@ -433,8 +447,9 @@ pub const Handshake = struct {
     peer_cid: [8]u8 = [_]u8{0} ** 8,
     original_dcid: [8]u8 = [_]u8{0} ** 8,
     random: [32]u8 = [_]u8{0} ** 32,
-    transcript: [3072]u8 = undefined,
-    transcript_len: usize = 0,
+    /// Running hash of every handshake message so far. `transcriptHash` finishes a copy, so each
+    /// use costs one block, not a pass over the whole transcript.
+    transcript: Sha256 = Sha256.init(.{}),
     initial_send: [1024]u8 = undefined,
     initial_send_len: usize = 0,
     handshake_send: [2048]u8 = undefined,
@@ -457,6 +472,10 @@ pub const Handshake = struct {
     cert_pub: [65]u8 = [_]u8{0} ** 65,
     /// Offered cipher suites. AES-128-GCM is preferred when both are present.
     client_suites: [2]u16 = .{ 0x1301, 0x1303 },
+    /// Client only. Check the server certificate's own signature. This client has no trust anchor, so
+    /// the check only confirms the certificate is well formed; CertificateVerify still proves the server
+    /// holds the key. It costs one P-256 verification (about 0.7 ms), which a load generator can skip.
+    verify_cert_signature: bool = true,
 
     pub fn initClient(seed: [32]u8, random_bytes: [32]u8, local_cid: [8]u8, original_dcid: [8]u8) Error!Handshake {
         const kp = std.crypto.dh.X25519.KeyPair.generateDeterministic(seed) catch return error.Crypto;
@@ -764,6 +783,7 @@ pub const Handshake = struct {
         const pk = parsed.pubKey();
         if (pk.len != 65) return error.Crypto;
         @memcpy(&self.cert_pub, pk);
+        if (!self.verify_cert_signature) return;
         const sig = Ecdsa.Signature.fromDer(parsed.signature()) catch return error.Crypto;
         const public_key = Ecdsa.PublicKey.fromSec1(pk) catch return error.Crypto;
         sig.verify(parsed.message(), public_key) catch return error.Crypto;
@@ -829,14 +849,14 @@ pub const Handshake = struct {
     }
 
     fn transcriptHash(self: *const Handshake) [32]u8 {
+        var running = self.transcript;
         var out: [32]u8 = undefined;
-        Sha256.hash(self.transcript[0..self.transcript_len], &out, .{});
+        running.final(&out);
         return out;
     }
 
     fn append(self: *Handshake, msg: []const u8) void {
-        @memcpy(self.transcript[self.transcript_len..][0..msg.len], msg);
-        self.transcript_len += msg.len;
+        self.transcript.update(msg);
     }
 
     fn takeX25519Share(self: *Handshake, data: []const u8, list: bool) Error!void {

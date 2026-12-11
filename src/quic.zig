@@ -629,7 +629,7 @@ fn writeLongPacketSeal(hdr: []const u8, pn_off: usize, plain: []const u8, out: [
 /// 2^15 packets are in flight. Past this the number is sent in four bytes, which lifts the
 /// per-connection limit from 65,536 packets to 2^31.
 const short_pn_two_byte_max: u64 = 0x7fff;
-const short_pn_max: u64 = 0x7fff_ffff;
+pub const short_pn_max: u64 = 0x7fff_ffff;
 
 pub fn writeShortPacket(out: []u8, dcid: []const u8, plain: []const u8, keys: quic_tls.DirectionalKeys, pn: u64) Error!usize {
     if (dcid.len > 20 or pn > short_pn_max) return error.Packet;
