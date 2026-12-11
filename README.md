@@ -67,6 +67,7 @@ A checkout can use `.bolt = .{ .path = "../bolt" }` instead of a fetch.
 - HTTP/3 answers when you bring a certificate.
 - A unary gRPC call answers when you turn it on.
 - A route takes a parameter or a trailing wildcard.
+- App runs middleware, then the route. `resp.html` is a page. `resp.json` is an API body.
 
 ## Docs
 

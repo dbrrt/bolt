@@ -11,6 +11,7 @@ pub const loadgen = @import("loadgen.zig");
 pub const h2load = @import("h2load.zig");
 pub const grpcload = @import("grpcload.zig");
 pub const router = @import("router.zig");
+pub const app = @import("app.zig");
 pub const transport = @import("transport.zig");
 pub const hpack = @import("hpack.zig");
 pub const h2 = @import("h2.zig");
@@ -33,6 +34,9 @@ pub const Header = conn.Header;
 pub const Router = router.Router;
 pub const Route = router.Route;
 pub const Params = router.Params;
+pub const App = app.App;
+pub const Middleware = app.Middleware;
+pub const Next = app.Next;
 
 const h3_test_client = @import("h3_test_client.zig");
 
@@ -76,6 +80,7 @@ test {
     _ = io_linux;
     _ = loadgen;
     _ = router;
+    _ = app;
     _ = transport;
     _ = hpack;
     _ = h2;

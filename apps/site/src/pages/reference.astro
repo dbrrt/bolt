@@ -9,7 +9,7 @@ import { protoDefine } from "../lib/samples";
 
 <Base
   title="Reference — bolt"
-  description="Server, Request, Response, Router, Limits, and protobuf messages."
+  description="Server, Request, Response, Router, App, Limits, and protobuf messages."
   mainClass="wrap guide"
 >
   <DocsNav page="reference" />
@@ -29,11 +29,15 @@ import { protoDefine } from "../lib/samples";
 
     <h2 id="response">Response</h2>
     <p>Status, up to 32 headers, body, and an optional close.</p>
-    <p>bolt writes the status line, headers, <span class="mono">Content-Length</span> or <span class="mono">Transfer-Encoding: chunked</span>, and <span class="mono">Connection</span>. Header values and <span class="mono">resp.body</span> must still be valid for that copy. <span class="mono">formatBody</span> uses a 512-byte scratch buffer. The 33rd <span class="mono">setHeader</span> returns <span class="mono">error.TooManyHeaders</span> and the connection closes.</p>
+    <p>bolt writes the status line, headers, <span class="mono">Content-Length</span> or <span class="mono">Transfer-Encoding: chunked</span>, and <span class="mono">Connection</span>. Header values and <span class="mono">resp.body</span> must still be valid for that copy. <span class="mono">formatBody</span> uses a 512-byte scratch buffer. <span class="mono">resp.html</span> sets the page. <span class="mono">resp.json</span> writes into that scratch buffer. A value that does not fit returns <span class="mono">error.NoSpaceLeft</span> and the body stays empty. The 33rd <span class="mono">setHeader</span> returns <span class="mono">error.TooManyHeaders</span> and the connection closes.</p>
 
     <h2 id="router">Router</h2>
     <p>Comptime routes with <span class="mono">:param</span> and <span class="mono">*wildcard</span> segments.</p>
     <p>Match order is a static segment, then <span class="mono">:param</span>, then a trailing <span class="mono">*wildcard</span>. <span class="mono">HEAD</span> on a <span class="mono">GET</span> route runs the <span class="mono">GET</span> handler. An unknown path is 404. A known path with the wrong method is 405.</p>
+
+    <h2 id="app">App</h2>
+    <p>Middleware, then the routes, as one handler.</p>
+    <p>The first middleware runs first. Call <span class="mono">next</span> to continue. Return without it to answer now. After the last middleware, the router runs. The benchmark handler does not use this path.</p>
 
     <h2 id="limits">Limits</h2>
     <table>

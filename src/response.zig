@@ -43,6 +43,22 @@ pub const Response = struct {
         return out;
     }
 
+    /// Writes a page. `markup` must stay valid until the response is copied.
+    pub fn html(self: *Response, markup: []const u8) error{TooManyHeaders}!void {
+        try self.setHeader("content-type", "text/html; charset=utf-8");
+        self.body = markup;
+    }
+
+    /// Writes `value` as JSON into `scratch` and sets `content-type`.
+    /// A value that does not fit returns `error.NoSpaceLeft` and leaves the body empty.
+    pub fn json(self: *Response, value: anytype) error{ NoSpaceLeft, TooManyHeaders }!void {
+        var writer = std.Io.Writer.fixed(self.scratch);
+        std.json.Stringify.value(value, .{}, &writer) catch return error.NoSpaceLeft;
+        const encoded = writer.buffered();
+        try self.setHeader("content-type", "application/json");
+        self.body = encoded;
+    }
+
     /// Encodes a slice of chunks using RFC 9112 §7.1 `Transfer-Encoding: chunked`
     /// into `self.scratch` and marks the response as `chunked = true` so
     /// `serializeResponse` emits `transfer-encoding: chunked` instead of `content-length`.
@@ -397,5 +413,24 @@ pub fn formatImfFixdate(epoch_secs: u64, out: *[29]u8) []const u8 {
 inline fn write2Digits(dst: *[2]u8, val: u8) void {
     dst[0] = '0' + (val / 10);
     dst[1] = '0' + (val % 10);
+}
+
+test "html and json set the body and content type" {
+    var scratch: [64]u8 = undefined;
+    var page: Response = .{ .scratch = &scratch };
+    try page.html("<p>Hi</p>");
+    try std.testing.expectEqualStrings("<p>Hi</p>", page.body);
+    try std.testing.expectEqualStrings("text/html; charset=utf-8", page.headers_buf[0].value);
+
+    var api: Response = .{ .scratch = &scratch };
+    const Note = struct { id: u32, name: []const u8 };
+    try api.json(Note{ .id = 3, .name = "bolt" });
+    try std.testing.expectEqualStrings("{\"id\":3,\"name\":\"bolt\"}", api.body);
+    try std.testing.expectEqualStrings("application/json", api.headers_buf[0].value);
+
+    var tiny: [4]u8 = undefined;
+    var short: Response = .{ .scratch = &tiny };
+    try std.testing.expectError(error.NoSpaceLeft, short.json(Note{ .id = 3, .name = "bolt" }));
+    try std.testing.expectEqualStrings("", short.body);
 }
 

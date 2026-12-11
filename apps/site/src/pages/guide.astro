@@ -24,6 +24,7 @@ import {
   handler,
   limitsSample,
   pathDep,
+  appSample,
   routerSample,
 } from "../lib/samples";
 
@@ -71,6 +72,15 @@ curl -sS http://127.0.0.1:8080/document`;
       <span class="mono">Router</span> matches a static segment, then <span class="mono">:param</span>, then a trailing <span class="mono">*wildcard</span>. <span class="mono">HEAD</span> on a <span class="mono">GET</span> route runs the <span class="mono">GET</span> handler. An unknown path is 404. A known path with the wrong method is 405.
     </p>
     <CodeBlock label="Routes" copy={routerSample} code={highlight(routerSample, "zig")} />
+
+    <h2 id="app">App</h2>
+    <p>
+      <span class="mono">App</span> is the handler. Middleware runs in the order you list it. Call <span class="mono">next</span> to reach the route. Return without calling it to answer now.
+    </p>
+    <p>
+      <span class="mono">resp.html</span> sets the page. <span class="mono">resp.json</span> writes the value into the scratch buffer and sets <span class="mono">content-type</span>. A value that does not fit returns <span class="mono">error.NoSpaceLeft</span> and the body stays empty.
+    </p>
+    <CodeBlock label="app.zig" copy={appSample} code={highlight(appSample, "zig")} />
 
     <h2 id="authentication">Authentication</h2>
     <p>Read <span class="mono">authorization</span> on the request. No header, or a value that does not start with <span class="mono">Bearer </span>, is 401. Send that token to your IdP. The reply is the user.</p>

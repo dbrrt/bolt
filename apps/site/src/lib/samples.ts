@@ -154,6 +154,34 @@ fn getUser(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt.P
     _ = resp.formatBody("user:{s}", .{id});
 }`;
 
+export const appSample = `fn auth(req: *const bolt.Request, resp: *bolt.Response, next: bolt.Next) void {
+    if (req.header("authorization") == null) {
+        resp.status = 401;
+        return;
+    }
+    next(req, resp);
+}
+
+fn home(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt.Params) void {
+    _ = req;
+    _ = params;
+    resp.html("<p>Hello</p>") catch {};
+}
+
+fn note(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt.Params) void {
+    _ = params;
+    resp.json(.{ .len = req.body.len }) catch {
+        resp.status = 500;
+    };
+}
+
+const Web = bolt.App(&.{auth}, &.{
+    bolt.Route.get("/", home),
+    bolt.Route.post("/notes", note),
+});
+
+var server = bolt.Server.init("127.0.0.1", 8080, &Web.handler, .{});`;
+
 export const limitsSample = `var server = bolt.Server.init("127.0.0.1", 8080, &handler, .{
     .max_body_len = 65_536,
     .allow_extended_methods = true,

@@ -187,7 +187,6 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
       </div>
       <div class="for-proto for-proto-h3">
         <BenchTable rows={h3Rows} columns={["Handshake"]} />
-        <p class="note">Each stack uses its own client. quic-go recorded 1 error.</p>
       </div>
       <div class="for-proto for-proto-grpc">
         <BenchTable rows={grpcRows} columns={["Keep", "8 calls"]} />
@@ -198,23 +197,27 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
   <section class="section" id="contract">
     <BrushArt name="contract" class="band" box={bands.contract.box} layers={bands.contract.layers} lazy />
     <div class="wrap">
-      <h2>One server for the protocols you ship.</h2>
+      <h2>One handler for the app you ship.</h2>
       <ul class="matrix">
         <li>
-          <strong>Protocols supported</strong>
-          <span>HTTP/1.1 and HTTP/2 answer on the port you bind. Add a certificate for HTTP/3. Turn gRPC on for a call.</span>
+          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M8 4v5" /></svg>
+          <strong>Web Applications</strong>
+          <span>A minimal, flexible framework for web and mobile apps.</span>
         </li>
         <li>
-          <strong>Portable</strong>
-          <span>The same server runs on macOS and Linux.</span>
+          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 8c-2.2 0-3.5 1.4-3.5 4s1.3 4 3.5 4M16 8c2.2 0 3.5 1.4 3.5 4s-1.3 4-3.5 4" /></svg>
+          <strong>APIs</strong>
+          <span>HTTP, JSON, and middleware. An API is quick to build.</span>
         </li>
         <li>
-          <strong>Custom router</strong>
-          <span>A path can be fixed, take a parameter, or catch the rest.</span>
+          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 16a7 7 0 0 1 14 0" /><path d="M12 16l4.5-4.5" /><path d="M12 16h.01" /></svg>
+          <strong>Performance</strong>
+          <span>A thin layer that leaves Zig in your hands.</span>
         </li>
         <li>
-          <strong>Authentication</strong>
-          <span>Read the authorization header. No Bearer token is 401. Send the token to your IdP. The reply is the user.</span>
+          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5z" /><path d="m3 12 9 5 9-5" /><path d="m3 16 9 5 9-5" /></svg>
+          <strong>Middleware</strong>
+          <span>A small core, extended through middleware.</span>
         </li>
       </ul>
     </div>
