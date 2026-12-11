@@ -1,0 +1,181 @@
+---
+import { url } from "../lib/url";
+
+interface Layer {
+  id: string;
+  src: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  reveal: string;
+  girth: number;
+  delay: number;
+  time: number;
+}
+
+interface Props {
+  name: string;
+  box: number[];
+  layers: Layer[];
+  lazy?: boolean;
+  class?: string;
+}
+
+const { name, box, layers, lazy = false, class: className } = Astro.props;
+const [x, y, width, height] = box;
+const rise = `margin-top:${((y / width) * 100).toFixed(3)}%`;
+---
+
+<div class:list={["brush", className]} data-art-lazy={lazy ? "" : undefined} aria-hidden="true">
+  <script is:inline>
+    document.currentScript.parentElement.dataset.art = "wait";
+  </script>
+  <svg viewBox={`${x} ${y} ${width} ${height}`} style={rise} focusable="false">
+    <defs>
+      {
+        layers.map((layer) => (
+          <mask id={`art-${name}-${layer.id}`} maskUnits="userSpaceOnUse" x={layer.x} y={layer.y} width={layer.width} height={layer.height}>
+            <path
+              class="art-reveal"
+              d={layer.reveal}
+              pathLength="1"
+              fill="none"
+              stroke="#fff"
+              stroke-linecap="round"
+              stroke-width={layer.girth}
+              style={`--art-delay:${layer.delay}ms;--art-time:${layer.time}ms`}
+            />
+          </mask>
+        ))
+      }
+    </defs>
+    {
+      layers.map((layer) => (
+        <image
+          href={lazy ? undefined : url(`art/${layer.src}`)}
+          data-href={lazy ? url(`art/${layer.src}`) : undefined}
+          x={layer.x}
+          y={layer.y}
+          width={layer.width}
+          height={layer.height}
+          preserveAspectRatio="none"
+          mask={`url(#art-${name}-${layer.id})`}
+        />
+      ))
+    }
+    <slot />
+  </svg>
+</div>
+
+<script>
+  const pause = (ms: number) => new Promise((done) => window.setTimeout(done, ms));
+  const fetched = new WeakMap<Element, Promise<unknown>>();
+
+  function fetchArt(art: Element) {
+    let ready = fetched.get(art);
+    if (!ready) {
+      const loads = [...art.querySelectorAll<SVGImageElement>("image")].map(
+        (image) =>
+          new Promise((done) => {
+            const src = image.dataset.href ?? image.getAttribute("href") ?? "";
+            const probe = new Image();
+            probe.onload = probe.onerror = done;
+            probe.src = src;
+            if (image.dataset.href) image.setAttribute("href", src);
+          }),
+      );
+      ready = Promise.race([Promise.all(loads), pause(4000)]);
+      fetched.set(art, ready);
+    }
+    return ready;
+  }
+
+  const play = (art: HTMLElement) => fetchArt(art).then(() => (art.dataset.art = "play"));
+
+  document.querySelectorAll<HTMLElement>("[data-art]").forEach((art) => {
+    if (!art.hasAttribute("data-art-lazy")) {
+      play(art);
+      return;
+    }
+    const near = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        near.disconnect();
+        fetchArt(art);
+      },
+      { rootMargin: "700px 0px" },
+    );
+    const seen = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        seen.disconnect();
+        play(art);
+      },
+      { rootMargin: "0px 0px -12% 0px" },
+    );
+    const drawing = art.querySelector("svg") ?? art;
+    near.observe(drawing);
+    seen.observe(drawing);
+  });
+
+  const bands = [...document.querySelectorAll<HTMLElement>("[data-art-lazy]")].map((art) => ({
+    drawing: art.querySelector("svg") ?? art,
+    strokes: [...art.querySelectorAll(".art-reveal")],
+  }));
+  const endOf = (draw: Animation) => Number(draw.effect?.getComputedTiming().endTime) || 0;
+  let lastY = window.scrollY;
+  let queued = false;
+
+  // Scrolling up winds a band's strokes back in step with the scroll, from the moment its top
+  // passes 30% of the viewport until it is back on the line it was painted at (88%, as `seen`).
+  // Scrolling down lets them finish painting.
+  function unwind() {
+    queued = false;
+    const view = window.innerHeight;
+    const y = Math.min(Math.max(window.scrollY, 0), document.documentElement.scrollHeight - view);
+    const moved = y - lastY;
+    lastY = y;
+    if (!moved) return;
+    const from = view * 0.3;
+    const to = view * 0.88;
+    const within = (top: number) => Math.min(Math.max(top, from), to);
+    for (const { drawing, strokes } of bands) {
+      const draws = strokes.flatMap((stroke) => stroke.getAnimations());
+      const home = drawing.getBoundingClientRect().top + window.scrollY;
+      if (!draws.length || home < to) continue;
+      const top = home - y;
+      if (moved > 0) {
+        if (top < to) draws.forEach((draw) => draw.playState === "paused" && Number(draw.currentTime) < endOf(draw) && draw.play());
+        continue;
+      }
+      const before = within(top + moved);
+      const after = within(top);
+      if (after === before) continue;
+      const now = Math.max(...draws.map((draw) => Math.min(Number(draw.currentTime), endOf(draw))));
+      draws.forEach((draw) => {
+        draw.pause();
+        draw.currentTime = (now * (to - after)) / (to - before);
+      });
+    }
+  }
+
+  if (bands.length) {
+    window.addEventListener(
+      "scroll",
+      () => {
+        if (queued) return;
+        queued = true;
+        requestAnimationFrame(unwind);
+      },
+      { passive: true },
+    );
+  }
+
+  const runner = document.querySelector<HTMLElement>(".hero-art");
+  if (runner) {
+    new IntersectionObserver((entries) => {
+      runner.toggleAttribute("data-art-rest", !entries[0]?.isIntersecting);
+    }).observe(runner);
+  }
+</script>

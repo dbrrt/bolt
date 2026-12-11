@@ -1,10 +1,11 @@
 ---
 import BenchTable from "../components/BenchTable.astro";
-import HeroArt from "../components/HeroArt.astro";
+import BrushArt from "../components/BrushArt.astro";
 import ProofFiles from "../components/ProofFiles.astro";
 import ProtocolSwitch from "../components/ProtocolSwitch.astro";
 import ProtocolTabs from "../components/ProtocolTabs.astro";
 import Base from "../layouts/Base.astro";
+import art from "../lib/art.json";
 import { highlight } from "../lib/highlight";
 import { logos, type Logo } from "../lib/logos";
 import {
@@ -62,6 +63,8 @@ const file = (name: string, source: string, lang: "zig" | "proto" = "zig") => ({
   copy: source,
   code: highlight(source, lang),
 });
+const { hero, bands } = art;
+const runner = hero.antelope;
 const handlerFile = file("handler.zig", heroHandler);
 const mainFile = file("main.zig", heroH2Server);
 const h3MainFile = file("main.zig", heroH3Limits);
@@ -74,9 +77,26 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
 <Base
   title="bolt — HTTP server for Zig"
   description="Pass an address, a port, and a handler. It runs for one HTTP request and answers 400 otherwise."
+  mainClass="landing"
 >
+  <Fragment slot="head">
+    {[...hero.layers, runner].map((layer) => <link rel="preload" as="image" type="image/webp" href={url(`art/${layer.src}`)} />)}
+  </Fragment>
   <section class="hero">
-    <HeroArt />
+    <BrushArt name="hero" class="hero-art" box={hero.box} layers={hero.layers}>
+      <g class="art-runner" style={`transform-origin:${runner.x + runner.width / 2}px ${runner.y + runner.height / 2}px`}>
+        <svg x={runner.x} y={runner.y} width={runner.width} height={runner.height} viewBox={`0 0 ${runner.width} ${runner.height}`}>
+          <image
+            class="art-stride"
+            href={url(`art/${runner.src}`)}
+            width={runner.width * runner.frames}
+            height={runner.height}
+            preserveAspectRatio="none"
+            style={`--art-frames:${runner.frames};--art-pace:${runner.time}ms`}
+          />
+        </svg>
+      </g>
+    </BrushArt>
     <div class="wrap">
       <h1>Blazing fast HTTP<br class="h1-break" /> and gRPC framework <span class="h1-for">for <span class="zig-name"><svg class="zig-logo" viewBox="0 0 153 140" aria-hidden="true"><g fill="#f7a41d"><polygon points="46,22 28,44 19,30"/><polygon points="46,22 33,33 28,44 22,44 22,95 31,95 20,100 12,117 0,117 0,22"/><polygon points="31,95 12,117 4,106"/><polygon points="56,22 62,36 37,44"/><polygon points="56,22 111,22 111,44 37,44 56,32"/><polygon points="116,95 97,117 90,104"/><polygon points="116,95 100,104 97,117 42,117 42,95"/><polygon points="150,0 52,117 3,140 101,22"/><polygon points="141,22 140,40 122,45"/><polygon points="153,22 153,117 106,117 120,105 125,95 131,95 131,45 122,45 132,36 141,22"/><polygon points="125,95 130,110 106,117"/></g></svg><span class="zig-ig" aria-hidden="true">IG</span><span class="sr-only">Zig</span></span></span></h1>
       <div class="actions">
@@ -142,11 +162,11 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
   </section>
 
   <div class="install-section" id="install">
+    <BrushArt name="install" class="band" box={bands.install.box} layers={bands.install.layers} lazy />
     <div class="wrap">
       <div class="install-block">
         <h2 class="install-title">Install</h2>
         <div class="terminal">
-          <span class="term-label">Shell</span>
           <code set:html={highlight(fetchCommand, "shell")} />
           <button class="copy" type="button" data-copy={fetchCommand}>Copy</button>
         </div>
@@ -155,6 +175,7 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
   </div>
 
   <section class="section" id="benchmarks">
+    <BrushArt name="bench" class="band" box={bands.bench.box} layers={bands.bench.layers} lazy />
     <div class="wrap">
       <p class="label">Benchmarks</p>
       <ProtocolSwitch name="bolt-protocol-bench" />
@@ -170,12 +191,12 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
       </div>
       <div class="for-proto for-proto-grpc">
         <BenchTable rows={grpcRows} columns={["Keep", "8 calls"]} />
-        <p class="note">A gRPC response also has <span class="mono">grpc-status: 0</span>.</p>
       </div>
     </div>
   </section>
 
   <section class="section" id="contract">
+    <BrushArt name="contract" class="band" box={bands.contract.box} layers={bands.contract.layers} lazy />
     <div class="wrap">
       <p class="label">How it works</p>
       <h2>One server for the protocols you ship.</h2>
@@ -212,6 +233,7 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
     </div>
   </section>
 
+  <div class="grain" style={`background-image:url(${url("art/grain.png")})`} aria-hidden="true"></div>
   <svg class="logo-sprite" aria-hidden="true">
     {Object.entries(logos).map(([name, path]) => <symbol id={`logo-${name}`} viewBox="0 0 24 24"><path d={path} fill="currentColor" /></symbol>)}
   </svg>
