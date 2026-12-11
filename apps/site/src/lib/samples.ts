@@ -218,6 +218,15 @@ message UserInfoResponse {
   bool active = 4;
 }`;
 
+export const auth0UserInfo = `curl -sS "https://{domain}/userinfo" \\
+  -H "Authorization: Bearer $TOKEN"`;
+
+export const oktaUserInfo = `curl -sS "https://{domain}/oauth2/{server}/v1/userinfo" \\
+  -H "Authorization: Bearer $TOKEN"`;
+
+export const entraUserInfo = `curl -sS https://graph.microsoft.com/oidc/userinfo \\
+  -H "Authorization: Bearer $TOKEN"`;
+
 export const authHandler = `fn handler(
     req: *const bolt.Request,
     resp: *bolt.Response,

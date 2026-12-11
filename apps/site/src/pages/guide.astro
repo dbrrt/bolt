@@ -6,8 +6,11 @@ import { highlight } from "../lib/highlight";
 import {
   buildZig,
   fetchCommand,
+  auth0UserInfo,
   authHandler,
   authProto,
+  entraUserInfo,
+  oktaUserInfo,
   grpcHandler,
   grpcRun,
   heroHello,
@@ -25,6 +28,11 @@ import {
 } from "../lib/samples";
 
 const dev = "moon run bolt:dev";
+const auth0Url = "GET https://{domain}/userinfo";
+const oktaUrl = "GET https://{domain}/oauth2/{server}/v1/userinfo";
+const oktaOrgUrl = "GET https://{domain}/oauth2/v1/userinfo";
+const entraUrl = "GET https://graph.microsoft.com/oidc/userinfo";
+const atSlash = (value: string) => value.replace(/(?<!:)\//g, "/<wbr>");
 const curls = `curl -sS http://127.0.0.1:8080/plaintext
 curl -sS http://127.0.0.1:8080/document`;
 ---
@@ -71,6 +79,18 @@ curl -sS http://127.0.0.1:8080/document`;
     <h3 id="authdog">Authdog</h3>
     <p>Send the token to <span class="mono">POST /auth.v1.AuthService/UserInfo</span>. The reply is <span class="mono">id</span>, <span class="mono">display_name</span>, <span class="mono">email</span>, and <span class="mono">active</span>.</p>
     <CodeBlock label="auth.proto" copy={authProto} code={highlight(authProto, "proto")} />
+
+    <h3 id="auth0">Auth0</h3>
+    <p>Send the token to <span class="mono" set:html={atSlash(auth0Url)} />. The reply is <span class="mono">sub</span>, and <span class="mono">name</span> and <span class="mono">email</span> when the token has those scopes. Without the openid scope the reply is empty. A missing or invalid token is 401.</p>
+    <CodeBlock label="Shell" copy={auth0UserInfo} code={highlight(auth0UserInfo, "shell")} />
+
+    <h3 id="okta">Okta</h3>
+    <p>Send the token to <span class="mono" set:html={atSlash(oktaUrl)} />. The org authorization server is <span class="mono" set:html={atSlash(oktaOrgUrl)} />. The reply is <span class="mono">sub</span>, and <span class="mono">name</span> and <span class="mono">email</span> when the token has those scopes.</p>
+    <CodeBlock label="Shell" copy={oktaUserInfo} code={highlight(oktaUserInfo, "shell")} />
+
+    <h3 id="entra">Microsoft Entra</h3>
+    <p>Send the token to <span class="mono" set:html={atSlash(entraUrl)} />. The token needs the openid scope. The reply is <span class="mono">sub</span>, <span class="mono">name</span> when the token has profile, and <span class="mono">email</span> when it has email.</p>
+    <CodeBlock label="Shell" copy={entraUserInfo} code={highlight(entraUserInfo, "shell")} />
 
     <h2 id="limits">Limits</h2>
     <p>With default limits the handler sees <span class="mono">GET</span>, <span class="mono">HEAD</span>, and <span class="mono">POST</span>. <span class="mono">allow_extended_methods</span> also admits <span class="mono">PUT</span>, <span class="mono">DELETE</span>, <span class="mono">OPTIONS</span>, and <span class="mono">PATCH</span>.</p>
