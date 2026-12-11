@@ -78,6 +78,23 @@ html[data-theme="dark"] {
   --syn-tg: #fde68a;
   --syn-op: #8896ad;
   --hover-ink: #fff;
+  --docsearch-text-color: #f5f6f7;
+  --docsearch-container-background: rgba(9, 10, 17, 0.8);
+  --docsearch-modal-background: #15172a;
+  --docsearch-modal-shadow: inset 1px 1px 0 0 #2c2e40, 0 3px 8px 0 #000309;
+  --docsearch-searchbox-background: linear-gradient(180deg, #2a2e44, #222636);
+  --docsearch-searchbox-focus-background: linear-gradient(180deg, #32364c, #262a3e);
+  --docsearch-searchbox-shadow: none;
+  --docsearch-hit-color: #bec3c9;
+  --docsearch-hit-shadow: none;
+  --docsearch-hit-background: #090a11;
+  --docsearch-key-gradient: linear-gradient(-26.5deg, #565872, #31355b);
+  --docsearch-key-shadow: inset 0 -2px 0 0 #282d55, inset 0 0 1px 1px #51577d, 0 2px 2px 0 rgba(3, 4, 9, 0.3);
+  --docsearch-key-pressed-shadow: inset 0 -2px 0 0 #282d55, inset 0 0 1px 1px #51577d, 0 1px 1px 0 #0304094d;
+  --docsearch-footer-background: #1e2136;
+  --docsearch-footer-shadow: inset 0 1px 0 0 rgba(73, 76, 106, 0.5), 0 -4px 8px 0 rgba(0, 0, 0, 0.2);
+  --docsearch-logo-color: #fff;
+  --docsearch-muted-color: #7f8497;
   color-scheme: dark;
 }
 
@@ -196,6 +213,50 @@ html[data-theme="dark"] .theme-toggle .moon { display: none; }
 html[data-nav-open] .burger .bars { display: none; }
 html[data-nav-open] .burger .cross { display: inline; }
 .nav-backdrop { display: none; }
+
+html:root {
+  --docsearch-searchbox-focus-background: linear-gradient(180deg, #fbfcfd, #e8edf2);
+  --docsearch-searchbox-shadow: none;
+}
+html[data-theme="dark"]:root {
+  --docsearch-searchbox-background: linear-gradient(180deg, #2a2e44, #222636);
+  --docsearch-searchbox-focus-background: linear-gradient(180deg, #32364c, #262a3e);
+  --docsearch-searchbox-shadow: none;
+}
+.DocSearch-Form,
+.DocSearch-Input,
+.DocSearch-Input:focus,
+.DocSearch-Input:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+#docsearch { display: flex; align-items: center; flex: none; }
+#docsearch .DocSearch-Button {
+  margin: 0;
+  flex: none;
+  height: 2.15rem;
+  padding: 0 0.45rem;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink-soft);
+}
+#docsearch .DocSearch-Button:hover,
+#docsearch .DocSearch-Button:active,
+#docsearch .DocSearch-Button:focus {
+  background: var(--chip);
+  box-shadow: none;
+  color: var(--ink);
+}
+#docsearch .DocSearch-Button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+#docsearch .DocSearch-Button .DocSearch-Search-Icon {
+  width: 1.2rem;
+  height: 1.2rem;
+  color: currentColor;
+}
 
 .landing { position: relative; overflow-x: hidden; overflow-x: clip; }
 .grain {
@@ -1028,7 +1089,16 @@ html[data-theme="dark"] .fact-icon {
   .prose > h1.sr-only + h2 { margin-top: 1.25rem; }
   .top-right { gap: 0.15rem; }
   .burger { display: inline-grid; width: 2.4rem; height: 2.4rem; }
-  .theme-toggle { width: 2.4rem; height: 2.4rem; border-radius: 10px; }
+  .theme-toggle,
+  #docsearch .DocSearch-Button {
+    width: 2.4rem;
+    height: 2.4rem;
+    padding: 0;
+    border-radius: 10px;
+    justify-content: center;
+  }
+  #docsearch .DocSearch-Button-Keys,
+  #docsearch .DocSearch-Button-Placeholder { display: none; }
   .nav {
     display: none;
     position: absolute;

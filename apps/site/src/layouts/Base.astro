@@ -60,6 +60,7 @@ const jsonLd = structuredData({
     <link rel="icon" href={favicon} type="image/svg+xml" />
     <link rel="apple-touch-icon" href={touchIcon} />
     <script type="application/ld+json" set:html={jsonLd} />
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@docsearch/css@3" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -180,6 +181,70 @@ const jsonLd = structuredData({
             button.textContent = previous;
           }, 1600);
         });
+      });
+    </script>
+    <script is:inline src="https://cdn.jsdelivr.net/npm/@docsearch/js@3"></script>
+    <script is:inline>
+      const escapeHtml = (value) =>
+        value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+      const marked = (value, fallback) => (typeof value === "string" && value ? value : escapeHtml(fallback));
+      const toDocSearchHit = (hit) => {
+        const title = typeof hit.title === "string" && hit.title ? hit.title : "Page";
+        const description = typeof hit.description === "string" ? hit.description : "";
+        const section = Array.isArray(hit.headers) && typeof hit.headers[0] === "string" ? hit.headers[0] : "Docs";
+        const url = typeof hit.path === "string" && hit.path.startsWith("/") ? hit.path : hit.url;
+        return {
+          objectID: hit.objectID,
+          type: "lvl1",
+          url,
+          content: description || null,
+          hierarchy: {
+            lvl0: section,
+            lvl1: title,
+            lvl2: null,
+            lvl3: null,
+            lvl4: null,
+            lvl5: null,
+            lvl6: null,
+          },
+          _snippetResult: {
+            hierarchy: { lvl1: { value: marked(hit._highlightResult?.title?.value, title) } },
+            content: { value: marked(hit._snippetResult?.description?.value, description) },
+          },
+        };
+      };
+      docsearch({
+        container: "#docsearch",
+        appId: "F8THDMU7F8",
+        apiKey: "2d42163e01705ecd4f7e613635ea66e3",
+        indexName: "dbrrt_github_io_f8thdmu7f8_pages",
+        transformSearchClient(searchClient) {
+          const search = searchClient.search.bind(searchClient);
+          searchClient.search = (requests) => {
+            const fields = {
+              attributesToRetrieve: ["title", "description", "headers", "url", "path"],
+              attributesToHighlight: ["title"],
+              attributesToSnippet: ["description:18"],
+              highlightPreTag: "<mark>",
+              highlightPostTag: "</mark>",
+            };
+            const next = Array.isArray(requests)
+              ? requests.map((request) => ({ ...request, ...fields }))
+              : requests?.requests
+                ? { ...requests, requests: requests.requests.map((request) => ({ ...request, ...fields })) }
+                : requests;
+            return search(next).then((response) => {
+              if (!response?.results) return response;
+              return {
+                ...response,
+                results: response.results.map((result) =>
+                  Array.isArray(result.hits) ? { ...result, hits: result.hits.map(toDocSearchHit) } : result,
+                ),
+              };
+            });
+          };
+          return searchClient;
+        },
       });
     </script>
   </body>
