@@ -279,9 +279,9 @@ fn grpcStatus0(table: *hpack.DynamicTable, payload: []const u8) bool {
 }
 
 fn statusIs200(payload: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, payload, 0x88) != null) return true;
-    if (std.mem.indexOf(u8, payload, "200") != null) return true;
-    return std.mem.indexOf(u8, payload, &[_]u8{ 0x08, 0x82, 0x10, 0x01 }) != null;
+    if (std.mem.findScalar(u8, payload, 0x88) != null) return true;
+    if (std.mem.find(u8, payload, "200") != null) return true;
+    return std.mem.find(u8, payload, &[_]u8{ 0x08, 0x82, 0x10, 0x01 }) != null;
 }
 
 fn writeAllFd(fd: posix.fd_t, bytes: []const u8) bool {
@@ -314,6 +314,6 @@ test "benchmark SayHello is one unary call" {
     const got = try h2.serveBuffer(std.testing.allocator, req[0..pos], .{ .grpc = true }, conn.benchmarkHandler, &out, &body);
     try std.testing.expect(got.keep_open);
     try std.testing.expectEqual(@as(usize, 1), got.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, got.written, conn.plaintext_body) != null);
-    try std.testing.expect(std.mem.indexOf(u8, got.written, "grpc-status") != null);
+    try std.testing.expect(std.mem.find(u8, got.written, conn.plaintext_body) != null);
+    try std.testing.expect(std.mem.find(u8, got.written, "grpc-status") != null);
 }

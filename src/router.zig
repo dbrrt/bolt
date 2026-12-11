@@ -133,7 +133,7 @@ pub fn matchPattern(comptime pattern: []const u8, path: []const u8, out_params: 
             continue;
         }
 
-        const next_pat_slash = std.mem.indexOfScalarPos(u8, pattern, pat_pos, '/') orelse pattern.len;
+        const next_pat_slash = std.mem.findScalarPos(u8, pattern, pat_pos, '/') orelse pattern.len;
         const pat_seg = pattern[pat_pos..next_pat_slash];
 
         if (pat_seg.len > 0 and pat_seg[0] == '*') {
@@ -147,7 +147,7 @@ pub fn matchPattern(comptime pattern: []const u8, path: []const u8, out_params: 
         }
 
         if (path_pos >= path.len) return false;
-        const next_path_slash = std.mem.indexOfScalarPos(u8, path, path_pos, '/') orelse path.len;
+        const next_path_slash = std.mem.findScalarPos(u8, path, path_pos, '/') orelse path.len;
         const path_seg = path[path_pos..next_path_slash];
         if (path_seg.len == 0) return false;
 

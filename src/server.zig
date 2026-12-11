@@ -312,7 +312,7 @@ fn workerEntry(srv: *Server, worker_id: usize) void {
             .linux => .io_uring,
             else => .poll,
         },
-        else => |b| b,
+        .poll, .kqueue, .io_uring => |b| b,
     };
 
     switch (chosen) {

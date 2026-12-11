@@ -511,8 +511,7 @@ test "cache and notModified answer 304 when the tag matches" {
     var wire: [128]u8 = undefined;
     const n = serializeResponse(&wire, &fresh, false, true).?;
     const bytes = wire[0..n];
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "HTTP/1.1 304 Not Modified\r\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "content-length: 0\r\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "Hello, World!") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "HTTP/1.1 304 Not Modified\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "content-length: 0\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "Hello, World!") == null);
 }
-

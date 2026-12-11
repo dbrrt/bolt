@@ -45,6 +45,19 @@ tasks:
     options:
       cache: false
 
+  lint:
+    command: zig
+    args:
+      - build
+      - lint
+    description: Lint Zig sources. Formatting, unused declarations, and naming.
+    inputs:
+      - build.zig
+      - build.zig.zon
+      - "src/**/*"
+    options:
+      cache: false
+
   rank:
     command: zig
     args:

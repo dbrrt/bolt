@@ -234,10 +234,10 @@ fn noteFrame(fd: posix.fd_t, fr: h2.Parsed, slots: []H2Slot, done: *usize, good:
 }
 
 fn statusIs200(payload: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, payload, 0x88) != null) return true;
-    if (std.mem.indexOf(u8, payload, "200") != null) return true;
+    if (std.mem.findScalar(u8, payload, 0x88) != null) return true;
+    if (std.mem.find(u8, payload, "200") != null) return true;
     // Literal :status with Huffman-coded "200" (HPACK static index 8, not incremental).
-    return std.mem.indexOf(u8, payload, &[_]u8{ 0x08, 0x82, 0x10, 0x01 }) != null;
+    return std.mem.find(u8, payload, &[_]u8{ 0x08, 0x82, 0x10, 0x01 }) != null;
 }
 
 fn writeAllFd(fd: posix.fd_t, bytes: []const u8) bool {

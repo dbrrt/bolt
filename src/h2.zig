@@ -806,7 +806,7 @@ pub const Conn = struct {
             .keep_alive = self.peer_goaway == null and !self.want_close,
         };
         var resp: response_mod.Response = undefined;
-                    resp.reset(&self.scratch);
+        resp.reset(&self.scratch);
         self.handler(&req, &resp);
         self.handler_calls += 1;
         if (resp.overflowed_headers) return self.connectionError(tx, .internal);
@@ -1143,14 +1143,15 @@ pub fn classifyFirstBytes(bytes: []const u8) FirstBytes {
 /// HPACK block produced by `encodeRequest("GET", "/plaintext", "127.0.0.1", "")`.
 const fast_h2_plaintext_req = [_]u8{
     0x82, 0x86, 0x04, 0x0a, '/', 'p', 'l', 'a', 'i', 'n', 't', 'e', 'x', 't',
-    0x01, 0x09, '1', '2', '7', '.', '0', '.', '0', '.', '1',
+    0x01, 0x09, '1',  '2',  '7', '.', '0', '.', '0', '.', '1',
 };
 
 /// `:status 200`, `content-length: 13`, `content-type: text/plain; charset=utf-8`.
 const fast_h2_plaintext_headers = [_]u8{
     0x88, 0x0f, 0x0d, 0x02, '1', '3', 0x0f, 0x10, 0x19,
-    't', 'e', 'x', 't', '/', 'p', 'l', 'a', 'i', 'n', ';', ' ',
-    'c', 'h', 'a', 'r', 's', 'e', 't', '=', 'u', 't', 'f', '-', '8',
+    't',  'e',  'x',  't',  '/', 'p', 'l',  'a',  'i',
+    'n',  ';',  ' ',  'c',  'h', 'a', 'r',  's',  'e',
+    't',  '=',  'u',  't',  'f', '-', '8',
 };
 
 fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) bool {
@@ -1304,7 +1305,7 @@ test "benchmark plaintext GET skips the handler" {
     const got = try serveBuffer(std.testing.allocator, req[0..pos], .{}, conn_mod.benchmarkHandler, &out, &body);
     try std.testing.expect(got.keep_open);
     try std.testing.expectEqual(@as(usize, 0), got.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, got.written, "Hello, World!") != null);
+    try std.testing.expect(std.mem.find(u8, got.written, "Hello, World!") != null);
 }
 
 test "serve one prior-knowledge GET" {
@@ -1322,6 +1323,6 @@ test "serve one prior-knowledge GET" {
     const got = try serveBuffer(std.testing.allocator, req[0..pos], .{}, testHandler, &out, &body);
     try std.testing.expect(got.keep_open);
     try std.testing.expectEqual(@as(usize, 1), got.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, got.written, "Hello, World!") != null);
-    try std.testing.expect(std.mem.indexOf(u8, got.written, "transfer-encoding") == null);
+    try std.testing.expect(std.mem.find(u8, got.written, "Hello, World!") != null);
+    try std.testing.expect(std.mem.find(u8, got.written, "transfer-encoding") == null);
 }

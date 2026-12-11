@@ -189,6 +189,53 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
 
+    // Dependents that import this package never fetch the linter.
+    if (b.pkg_hash.len == 0) {
+        const lint_step = b.step("lint", "Lint Zig sources");
+        if (b.lazyImport(@This(), "zlinter")) |zlinter| {
+            lint_step.dependOn(lint: {
+                var linter = zlinter.builder(b, .{});
+                linter.addPaths(.{
+                    .include = &.{ b.path("src"), b.path("build.zig") },
+                });
+                const err = .{ .severity = .@"error" };
+                const snake = .{ .style = .snake_case, .severity = .@"error" };
+                const unchecked = .{ .style = .off, .severity = .off };
+                const any_len = .{ .len = 0, .severity = .off };
+                linter.addRule(.{ .builtin = .require_fmt }, err);
+                linter.addRule(.{ .builtin = .no_unused }, .{ .container_declaration = .@"error" });
+                linter.addRule(.{ .builtin = .no_deprecated }, err);
+                linter.addRule(.{ .builtin = .no_orelse_unreachable }, err);
+                linter.addRule(.{ .builtin = .switch_case_ordering }, .{ .else_is_last = .@"error" });
+                linter.addRule(.{ .builtin = .require_exhaustive_enum_switch }, err);
+                // Functions are camelCase, like the Zig standard library.
+                // Enum tags mix snake_case and the HTTP method names.
+                linter.addRule(.{ .builtin = .declaration_naming }, .{
+                    .decl_that_is_namespace = unchecked,
+                    .decl_name_min_len = any_len,
+                    .decl_name_max_len = any_len,
+                });
+                linter.addRule(.{ .builtin = .function_naming }, .{});
+                linter.addRule(.{ .builtin = .field_naming }, .{
+                    .enum_field = unchecked,
+                    .struct_field_that_is_fn = snake,
+                    .error_field_min_len = any_len,
+                    .error_field_max_len = any_len,
+                    .enum_field_min_len = any_len,
+                    .enum_field_max_len = any_len,
+                    .struct_field_min_len = any_len,
+                    .struct_field_max_len = any_len,
+                    .union_field_min_len = any_len,
+                    .union_field_max_len = any_len,
+                });
+                linter.addRule(.{ .builtin = .file_naming }, .{
+                    .file_struct = snake,
+                });
+                break :lint linter.build();
+            });
+        }
+    }
+
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
     // The Zig build system is entirely implemented in userland, which means

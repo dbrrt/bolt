@@ -417,7 +417,7 @@ fn ensureExternalTarget(gpa: std.mem.Allocator, io: Io, kind: MemberKind) bool {
             defer gpa.free(check.stderr);
             return check.term == .exited and check.term.exited == 0;
         },
-        else => return true,
+        .bolt_proc, .std_http_inproc => return true,
     }
 }
 
@@ -674,7 +674,7 @@ fn measureExternalProc(
         .cpp_proc => &.{ "./bench/cpp/bolt-bench-cpp", "--port", port_str },
         .rust_proc => &.{ "./bench/rust/target/release/bolt-bench-rust", "--port", port_str },
         .fastify_proc => &.{ "node", "bench/fastify/server.mjs", "--port", port_str },
-        else => unreachable,
+        .std_http_inproc => unreachable,
     };
 
     var child = try std.process.spawn(io, .{
@@ -883,4 +883,3 @@ fn runH3Measurement(
     try out.writeAll(rendered);
     try out.flush();
 }
-

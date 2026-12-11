@@ -18,11 +18,11 @@ pub fn isContentType(value: []const u8) bool {
 
 /// `/Service/Method`: two non-empty segments, no query, no third segment.
 pub fn isCallPath(target: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, target, '?') != null) return false;
+    if (std.mem.findScalar(u8, target, '?') != null) return false;
     if (target.len < 4 or target[0] != '/') return false;
-    const slash = std.mem.indexOfScalarPos(u8, target, 1, '/') orelse return false;
+    const slash = std.mem.findScalarPos(u8, target, 1, '/') orelse return false;
     if (slash == 1 or slash + 1 >= target.len) return false;
-    if (std.mem.indexOfScalarPos(u8, target, slash + 1, '/') != null) return false;
+    if (std.mem.findScalarPos(u8, target, slash + 1, '/') != null) return false;
     return true;
 }
 

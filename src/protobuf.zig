@@ -400,15 +400,15 @@ fn readVarint(src: []const u8, index: *usize) error{ Truncated, Overflow }!u64 {
     unreachable;
 }
 
-fn zigzagEncode(comptime T: type, value: T) std.meta.Int(.unsigned, @bitSizeOf(T)) {
-    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+fn zigzagEncode(comptime T: type, value: T) @Int(.unsigned, @bitSizeOf(T)) {
+    const U = @Int(.unsigned, @bitSizeOf(T));
     const bits: U = @bitCast(value);
     const sign: U = @bitCast(value >> (@bitSizeOf(T) - 1));
     return (bits << 1) ^ sign;
 }
 
-fn zigzagDecode(comptime T: type, value: std.meta.Int(.unsigned, @bitSizeOf(T))) T {
-    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+fn zigzagDecode(comptime T: type, value: @Int(.unsigned, @bitSizeOf(T))) T {
+    const U = @Int(.unsigned, @bitSizeOf(T));
     const shifted: U = value >> 1;
     const sign: U = 0 -% (value & 1);
     return @bitCast(shifted ^ sign);
@@ -493,7 +493,7 @@ fn defSize(comptime T: type, comptime spec: Def, value: *const T) usize {
                 .fixed32 => @field(value, spec.name),
                 .sfixed32 => @bitCast(@as(i32, @field(value, spec.name))),
                 .float => @bitCast(@as(f32, @field(value, spec.name))),
-                else => unreachable,
+                .int32, .int64, .uint32, .uint64, .sint32, .sint64, .bool, .fixed64, .sfixed64, .double, .string, .bytes, .message => unreachable,
             };
             if (raw == 0) return 0;
             return tagLen(spec.number, .fixed32) + 4;
@@ -503,7 +503,7 @@ fn defSize(comptime T: type, comptime spec: Def, value: *const T) usize {
                 .fixed64 => @field(value, spec.name),
                 .sfixed64 => @bitCast(@as(i64, @field(value, spec.name))),
                 .double => @bitCast(@as(f64, @field(value, spec.name))),
-                else => unreachable,
+                .int32, .int64, .uint32, .uint64, .sint32, .sint64, .bool, .fixed32, .sfixed32, .float, .string, .bytes, .message => unreachable,
             };
             if (raw == 0) return 0;
             return tagLen(spec.number, .fixed64) + 8;

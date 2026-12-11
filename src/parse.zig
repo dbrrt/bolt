@@ -171,7 +171,7 @@ pub fn parseHeadEx(
     }
 
     // NUL bytes anywhere in the head are forbidden.
-    if (std.mem.indexOfScalar(u8, head_bytes, 0) != null) {
+    if (std.mem.findScalar(u8, head_bytes, 0) != null) {
         return .{ .reject = .bad_request };
     }
 
@@ -180,13 +180,13 @@ pub fn parseHeadEx(
         return .{ .reject = .bad_request };
     const req_line = head_bytes[0..req_line_end];
 
-    const sp1 = std.mem.indexOfScalar(u8, req_line, ' ') orelse
+    const sp1 = std.mem.findScalar(u8, req_line, ' ') orelse
         return .{ .reject = .bad_request };
     const method_tok = req_line[0..sp1];
     if (method_tok.len == 0) return .{ .reject = .bad_request };
 
     const rest1 = req_line[sp1 + 1 ..];
-    const sp2 = std.mem.indexOfScalar(u8, rest1, ' ') orelse
+    const sp2 = std.mem.findScalar(u8, rest1, ' ') orelse
         return .{ .reject = .bad_request };
     const target = rest1[0..sp2];
     const version_tok = rest1[sp2 + 1 ..];
@@ -198,7 +198,7 @@ pub fn parseHeadEx(
         return .{ .reject = .bad_request };
     }
     if (version_tok.len != 8) {
-        if (std.mem.indexOfScalar(u8, version_tok, ' ') != null) {
+        if (std.mem.findScalar(u8, version_tok, ' ') != null) {
             return .{ .reject = .bad_request };
         }
         return .{ .reject = .bad_request };
@@ -289,7 +289,7 @@ pub fn parseHeadEx(
             return .{ .reject = .bad_request };
         }
 
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse
+        const colon = std.mem.findScalar(u8, line, ':') orelse
             return .{ .reject = .bad_request };
         const name = line[0..colon];
         if (name.len == 0) return .{ .reject = .bad_request };
@@ -465,7 +465,7 @@ pub fn decodeChunked(src: []const u8, dst: []u8, max_body_len: usize) ChunkOutco
         if (size_line.len == 0) return .{ .reject = .bad_request };
 
         // Strip optional chunk extensions (;...)
-        const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
+        const semi = std.mem.findScalar(u8, size_line, ';') orelse size_line.len;
         const hex_part = size_line[0..semi];
         if (hex_part.len == 0) return .{ .reject = .bad_request };
         for (hex_part) |ch| {
@@ -490,7 +490,7 @@ pub fn decodeChunked(src: []const u8, dst: []u8, max_body_len: usize) ChunkOutco
                 const tr_rel = std.mem.indexOfPosLinear(u8, src[pos..], 0, "\r\n") orelse
                     return .incomplete;
                 const tr_line = src[pos .. pos + tr_rel];
-                if (std.mem.indexOfScalar(u8, tr_line, ':') == null) {
+                if (std.mem.findScalar(u8, tr_line, ':') == null) {
                     return .{ .reject = .bad_request };
                 }
                 pos += tr_rel + 2;

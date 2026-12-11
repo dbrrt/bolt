@@ -315,9 +315,9 @@ pub fn loadIdentity(cert_pem: []const u8, key_pem: []const u8) Error!Identity {
 }
 
 fn decodePem(pem: []const u8, dest: []u8) Error!usize {
-    const begin = std.mem.indexOf(u8, pem, "-----BEGIN ") orelse return error.Crypto;
-    const nl = std.mem.indexOfScalarPos(u8, pem, begin, '\n') orelse return error.Crypto;
-    const end = std.mem.indexOfPos(u8, pem, nl, "-----END ") orelse return error.Crypto;
+    const begin = std.mem.find(u8, pem, "-----BEGIN ") orelse return error.Crypto;
+    const nl = std.mem.findScalarPos(u8, pem, begin, '\n') orelse return error.Crypto;
+    const end = std.mem.findPos(u8, pem, nl, "-----END ") orelse return error.Crypto;
     const body = pem[nl + 1 .. end];
     const decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
     return decoder.decode(dest, body) catch return error.Crypto;
@@ -1167,7 +1167,7 @@ test "server rejects a non-h3 ALPN, an unknown suite, and a non-X25519 share" {
     alpn_server.peer_cid = local;
     alpn_server.original_dcid = original;
     try alpn_client.writeClientHello();
-    const alpn_at = std.mem.indexOf(u8, alpn_client.initial_send[0..alpn_client.initial_send_len], "h3") orelse return error.Crypto;
+    const alpn_at = std.mem.find(u8, alpn_client.initial_send[0..alpn_client.initial_send_len], "h3") orelse return error.Crypto;
     alpn_client.initial_send[alpn_at + 1] = '2';
     try std.testing.expectError(error.Crypto, alpn_server.acceptInitial(alpn_client.initial_send[0..alpn_client.initial_send_len]));
 
@@ -1176,7 +1176,7 @@ test "server rejects a non-h3 ALPN, an unknown suite, and a non-X25519 share" {
     suite_server.peer_cid = local;
     suite_server.original_dcid = original;
     try suite_client.writeClientHello();
-    const suites = std.mem.indexOf(u8, suite_client.initial_send[0..suite_client.initial_send_len], &[_]u8{ 0x13, 0x01, 0x13, 0x03 }) orelse return error.Crypto;
+    const suites = std.mem.find(u8, suite_client.initial_send[0..suite_client.initial_send_len], &[_]u8{ 0x13, 0x01, 0x13, 0x03 }) orelse return error.Crypto;
     suite_client.initial_send[suites] = 0x13;
     suite_client.initial_send[suites + 1] = 0x02;
     suite_client.initial_send[suites + 2] = 0x13;
@@ -1188,7 +1188,7 @@ test "server rejects a non-h3 ALPN, an unknown suite, and a non-X25519 share" {
     share_server.peer_cid = local;
     share_server.original_dcid = original;
     try share_client.writeClientHello();
-    const share = std.mem.indexOf(u8, share_client.initial_send[0..share_client.initial_send_len], &[_]u8{ 0x00, 0x1d, 0x00, 0x20 }) orelse return error.Crypto;
+    const share = std.mem.find(u8, share_client.initial_send[0..share_client.initial_send_len], &[_]u8{ 0x00, 0x1d, 0x00, 0x20 }) orelse return error.Crypto;
     share_client.initial_send[share + 1] = 0x17;
     try std.testing.expectError(error.Crypto, share_server.acceptInitial(share_client.initial_send[0..share_client.initial_send_len]));
 }

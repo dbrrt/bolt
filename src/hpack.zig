@@ -826,7 +826,8 @@ test "HPACK static index, literal, and Huffman request example" {
     table.reset();
     const literal = [_]u8{
         0x40, 0x0a, 'c', 'u', 's', 't', 'o', 'm', '-', 'k', 'e', 'y',
-        0x0d, 'c', 'u', 's', 't', 'o', 'm', '-', 'h', 'e', 'a', 'd', 'e', 'r',
+        0x0d, 'c',  'u', 's', 't', 'o', 'm', '-', 'h', 'e', 'a', 'd',
+        'e',  'r',
     };
     const two = try decode(&table, &literal, &headers, &arena);
     try std.testing.expectEqualStrings("custom-key", headers[0].name);
@@ -876,7 +877,7 @@ test "HPACK rejects an index that does not exist" {
     var table = DynamicTable{};
     var headers: [4]Header = undefined;
     var arena: [64]u8 = undefined;
-    const bad = [_]u8{0xff, 0x00};
+    const bad = [_]u8{ 0xff, 0x00 };
     try std.testing.expectError(error.Compression, decode(&table, &bad, &headers, &arena));
 }
 
@@ -913,7 +914,6 @@ fn decodeHuffmanBitwise(src: []const u8, dst: []u8) ?usize {
     }
     return out;
 }
-
 
 test "table Huffman decoder agrees with the bit-at-a-time decoder" {
     var prng = std.Random.DefaultPrng.init(0x1234);

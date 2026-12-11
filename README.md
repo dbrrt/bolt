@@ -94,6 +94,8 @@ curl -sS http://127.0.0.1:8080/plaintext
 
 Zig 0.16.0. Tasks use moon 2.6.8. With proto, `.prototools` selects both.
 
+`moon run lint` checks the Zig sources.
+
 ## Benchmarks
 
 A cell is requests per second from one local run of a 200 `Hello, World!`, and these samples are not a ranking.

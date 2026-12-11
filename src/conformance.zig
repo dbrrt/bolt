@@ -112,14 +112,14 @@ test "US1: single and reused-connection plaintext, HEAD, and Connection: close" 
     const res1 = drive(two_reqs, .{}, &out);
     try std.testing.expect(res1.keep_open);
     try std.testing.expectEqual(@as(usize, 0), res1.remain);
-    try std.testing.expect(std.mem.indexOf(u8, res1.written, "Hello, World!") != null);
-    try std.testing.expect(std.mem.indexOf(u8, res1.written, "{\"message\":\"Hello, World!\"}") != null);
+    try std.testing.expect(std.mem.find(u8, res1.written, "Hello, World!") != null);
+    try std.testing.expect(std.mem.find(u8, res1.written, "{\"message\":\"Hello, World!\"}") != null);
 
     // HEAD omits body bytes but keeps Content-Length: 13
     const head_req = "HEAD /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n";
     const res_head = drive(head_req, .{}, &out);
     try std.testing.expect(res_head.keep_open);
-    try std.testing.expect(std.mem.indexOf(u8, res_head.written, "content-length: 13\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, res_head.written, "content-length: 13\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, res_head.written, "\r\n\r\n"));
 
     // Connection: close closes after answering the first request and ignores trailing bytes
@@ -129,7 +129,7 @@ test "US1: single and reused-connection plaintext, HEAD, and Connection: close" 
     const res_close = drive(close_req, .{}, &out);
     try std.testing.expect(!res_close.keep_open);
     try std.testing.expectEqual(@as(usize, 0), res_close.remain);
-    try std.testing.expect(std.mem.indexOf(u8, res_close.written, "{\"message\"") == null);
+    try std.testing.expect(std.mem.find(u8, res_close.written, "{\"message\"") == null);
 }
 
 test "US2 & SC-007: malformed/smuggled requests are rejected and never parse leftover bytes" {
@@ -143,7 +143,7 @@ test "US2 & SC-007: malformed/smuggled requests are rejected and never parse lef
     try std.testing.expect(!r1.keep_open);
     try std.testing.expectEqual(@as(usize, 0), r1.remain);
     try std.testing.expect(std.mem.startsWith(u8, r1.written, "HTTP/1.1 400"));
-    try std.testing.expect(std.mem.indexOf(u8, r1.written, "Hello, World!") == null);
+    try std.testing.expect(std.mem.find(u8, r1.written, "Hello, World!") == null);
 
     // Content-Length + Transfer-Encoding together followed by smuggled GET
     const smuggled_te =
@@ -153,7 +153,7 @@ test "US2 & SC-007: malformed/smuggled requests are rejected and never parse lef
     try std.testing.expect(!r2.keep_open);
     try std.testing.expectEqual(@as(usize, 0), r2.remain);
     try std.testing.expect(std.mem.startsWith(u8, r2.written, "HTTP/1.1 400"));
-    try std.testing.expect(std.mem.indexOf(u8, r2.written, "Hello, World!") == null);
+    try std.testing.expect(std.mem.find(u8, r2.written, "Hello, World!") == null);
 
     // Invalid chunk framing followed by smuggled GET
     const bad_chunk =
@@ -163,7 +163,7 @@ test "US2 & SC-007: malformed/smuggled requests are rejected and never parse lef
     try std.testing.expect(!r3.keep_open);
     try std.testing.expectEqual(@as(usize, 0), r3.remain);
     try std.testing.expect(std.mem.startsWith(u8, r3.written, "HTTP/1.1 400"));
-    try std.testing.expect(std.mem.indexOf(u8, r3.written, "Hello, World!") == null);
+    try std.testing.expect(std.mem.find(u8, r3.written, "Hello, World!") == null);
 
     // Good request followed by bad request keeps first 200 intact and rejects second
     const good_then_bad =
@@ -171,8 +171,8 @@ test "US2 & SC-007: malformed/smuggled requests are rejected and never parse lef
         "GET /plaintext HTTP/1.1\r\nNoHostHeader: 1\r\n\r\n";
     const r4 = drive(good_then_bad, .{}, &out);
     try std.testing.expect(!r4.keep_open);
-    try std.testing.expect(std.mem.indexOf(u8, r4.written, "HTTP/1.1 200 OK") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r4.written, "HTTP/1.1 400 Bad Request") != null);
+    try std.testing.expect(std.mem.find(u8, r4.written, "HTTP/1.1 200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, r4.written, "HTTP/1.1 400 Bad Request") != null);
 }
 
 test "US3 & Edge cases: exact header/body limits, Expect: 100-continue, HTTP/1.0, 405" {
@@ -221,7 +221,7 @@ test "US3 & Edge cases: exact header/body limits, Expect: 100-continue, HTTP/1.0
     const ok_405 = drive(m405_then_get, .{}, &out);
     try std.testing.expect(ok_405.keep_open);
     try std.testing.expect(std.mem.startsWith(u8, ok_405.written, "HTTP/1.1 405 Method Not Allowed"));
-    try std.testing.expect(std.mem.indexOf(u8, ok_405.written, "Hello, World!") != null);
+    try std.testing.expect(std.mem.find(u8, ok_405.written, "Hello, World!") != null);
 }
 
 fn runTestServer(srv: *server.Server) void {
@@ -384,8 +384,8 @@ test "Wave 8: vectored writev streams 64 KiB response body (>16 KiB write_cap) z
 
     const full = recv_buf[0..total];
     try std.testing.expect(std.mem.startsWith(u8, full, "HTTP/1.1 200 OK\r\n"));
-    try std.testing.expect(std.mem.indexOf(u8, full, "content-length: 65536\r\n") != null);
-    const hdr_end = std.mem.indexOf(u8, full, "\r\n\r\n").? + 4;
+    try std.testing.expect(std.mem.find(u8, full, "content-length: 65536\r\n") != null);
+    const hdr_end = std.mem.find(u8, full, "\r\n\r\n").? + 4;
     try std.testing.expectEqual(@as(usize, 65536), full.len - hdr_end);
 }
 
@@ -422,9 +422,9 @@ test "Wave 9: extended HTTP methods (PUT/DELETE/OPTIONS/PATCH), IMF-fixdate Date
     const chunk_req = "GET /chunked-out HTTP/1.1\r\nHost: a\r\n\r\n";
     const r_chunk = drive(chunk_req, .{}, &out);
     try std.testing.expect(r_chunk.keep_open);
-    try std.testing.expect(std.mem.indexOf(u8, r_chunk.written, "transfer-encoding: chunked\r\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r_chunk.written, "content-length:") == null);
-    try std.testing.expect(std.mem.indexOf(u8, r_chunk.written, "date: ") != null);
+    try std.testing.expect(std.mem.find(u8, r_chunk.written, "transfer-encoding: chunked\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, r_chunk.written, "content-length:") == null);
+    try std.testing.expect(std.mem.find(u8, r_chunk.written, "date: ") != null);
     try std.testing.expect(std.mem.endsWith(u8, r_chunk.written, "\r\n\r\n5\r\nHello\r\n2\r\n, \r\n8\r\nChunked!\r\n0\r\n\r\n"));
 }
 
@@ -460,7 +460,7 @@ test "Wave 10: HTTP/2 connection preface is rejected cleanly without response an
     try std.testing.expect(!r_bad_mf.keep_open);
     try std.testing.expectEqual(@as(usize, 0), r_bad_mf.remain);
     try std.testing.expect(std.mem.startsWith(u8, r_bad_mf.written, "HTTP/1.1 400 Bad Request"));
-    try std.testing.expect(std.mem.indexOf(u8, r_bad_mf.written, "Hello, World!") == null);
+    try std.testing.expect(std.mem.find(u8, r_bad_mf.written, "Hello, World!") == null);
 
     // Three well-formed pipelined requests with distinct targets answered in order
     const three_pipe =
@@ -470,9 +470,9 @@ test "Wave 10: HTTP/2 connection preface is rejected cleanly without response an
     const r_three = drive(three_pipe, .{}, &out);
     try std.testing.expect(r_three.keep_open);
     try std.testing.expectEqual(@as(usize, 0), r_three.remain);
-    const idx1 = std.mem.indexOf(u8, r_three.written, "Hello, World!").?;
-    const idx2 = std.mem.indexOf(u8, r_three.written, "{\"message\":\"Hello, World!\"}").?;
-    const idx3 = std.mem.indexOf(u8, r_three.written, "ping").?;
+    const idx1 = std.mem.find(u8, r_three.written, "Hello, World!").?;
+    const idx2 = std.mem.find(u8, r_three.written, "{\"message\":\"Hello, World!\"}").?;
+    const idx3 = std.mem.find(u8, r_three.written, "ping").?;
     try std.testing.expect(idx1 < idx2 and idx2 < idx3);
 }
 
@@ -517,9 +517,9 @@ test "HTTP/2 US1: one retrieval, header mapping, stripped hop headers, second st
     const one = try h2Serve(built[0..n1], .{}, h2Observe, &out);
     try std.testing.expect(one.keep_open);
     try std.testing.expectEqual(@as(usize, 1), one.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, one.written, "GET /plaintext host=ex.ample ver=http_2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, one.written, "connection") == null);
-    try std.testing.expect(std.mem.indexOf(u8, one.written, "transfer-encoding") == null);
+    try std.testing.expect(std.mem.find(u8, one.written, "GET /plaintext host=ex.ample ver=http_2") != null);
+    try std.testing.expect(std.mem.find(u8, one.written, "connection") == null);
+    try std.testing.expect(std.mem.find(u8, one.written, "transfer-encoding") == null);
 
     var block: [128]u8 = undefined;
     const b1 = h2.encodeRequest(block[0..64], "GET", "/one", "a", &.{});
@@ -533,8 +533,8 @@ test "HTTP/2 US1: one retrieval, header mapping, stripped hop headers, second st
     h2.appendFrame(&req, &pos, .headers, h2_end_headers | h2_end_stream, 3, block[64..][0..b2]);
     const two = try h2Serve(req[0..pos], .{}, h2Observe, &out);
     try std.testing.expectEqual(@as(usize, 2), two.handler_calls);
-    const first = std.mem.indexOf(u8, two.written, "GET /one").?;
-    const second = std.mem.indexOf(u8, two.written, "GET /two").?;
+    const first = std.mem.find(u8, two.written, "GET /one").?;
+    const second = std.mem.find(u8, two.written, "GET /two").?;
     try std.testing.expect(first < second);
 }
 
@@ -575,7 +575,7 @@ test "HTTP/2 US3: illegal framing does not call the handler" {
     h2.appendFrame(&req, &pos, .ping, 0, 0, "01234567");
     const ping = try h2Serve(req[0..pos], .{}, h2Observe, &out);
     try std.testing.expect(ping.keep_open);
-    try std.testing.expect(std.mem.indexOf(u8, ping.written, "01234567") != null);
+    try std.testing.expect(std.mem.find(u8, ping.written, "01234567") != null);
 
     pos = 0;
     @memcpy(req[0..h2.preface.len], h2.preface);
@@ -606,9 +606,9 @@ test "HTTP/2 US4 and US5: multiplex, reset, body, HEAD, and limits" {
     while (round < 100) : (round += 1) {
         const got = try h2Serve(batch[0..batch_len], .{}, h2Observe, &out);
         try std.testing.expectEqual(@as(usize, 3), got.handler_calls);
-        const a = std.mem.indexOf(u8, got.written, "/one").?;
-        const b = std.mem.indexOf(u8, got.written, "/two").?;
-        const c = std.mem.indexOf(u8, got.written, "/three").?;
+        const a = std.mem.find(u8, got.written, "/one").?;
+        const b = std.mem.find(u8, got.written, "/two").?;
+        const c = std.mem.find(u8, got.written, "/three").?;
         try std.testing.expect(a < b and b < c);
     }
 
@@ -626,8 +626,8 @@ test "HTTP/2 US4 and US5: multiplex, reset, body, HEAD, and limits" {
     h2.appendFrame(&req, &pos, .headers, h2_end_headers | h2_end_stream, 3, block[0..ok_n]);
     const cancelled = try h2Serve(req[0..pos], .{}, h2Observe, &out);
     try std.testing.expectEqual(@as(usize, 1), cancelled.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, cancelled.written, "/one") == null);
-    try std.testing.expect(std.mem.indexOf(u8, cancelled.written, "/two") != null);
+    try std.testing.expect(std.mem.find(u8, cancelled.written, "/one") == null);
+    try std.testing.expect(std.mem.find(u8, cancelled.written, "/two") != null);
 
     const limited = try h2Serve(batch[0..batch_len], .{ .max_concurrent_streams = 1 }, h2Observe, &out);
     try std.testing.expect(limited.handler_calls >= 1);
@@ -644,7 +644,7 @@ test "HTTP/2 US4 and US5: multiplex, reset, body, HEAD, and limits" {
     h2.appendFrame(&post, &pos, .data, h2_end_stream, 1, "ping");
     const echoed = try h2Serve(post[0..pos], .{}, testHandler, &out);
     try std.testing.expectEqual(@as(usize, 1), echoed.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, echoed.written, "ping") != null);
+    try std.testing.expect(std.mem.find(u8, echoed.written, "ping") != null);
 
     h2.appendFrame(&post, &pos, .headers, h2_end_headers, 3, block[0..pn]);
     h2.appendFrame(&post, &pos, .data, h2_end_stream, 3, "ping!");
@@ -663,14 +663,14 @@ test "HTTP/2 US4 and US5: multiplex, reset, body, HEAD, and limits" {
     const hn = h2Get(&head_req, "HEAD", "/plaintext", "a", &.{}, 1, true);
     const head = try h2Serve(head_req[0..hn], .{}, testHandler, &out);
     try std.testing.expectEqual(@as(usize, 1), head.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, head.written, "Hello, World!") == null);
+    try std.testing.expect(std.mem.find(u8, head.written, "Hello, World!") == null);
 
     var over: [256]u8 = undefined;
     var op: usize = 0;
     @memcpy(over[0..h2.preface.len], h2.preface);
     op = h2.preface.len;
     h2.appendFrame(&over, &op, .settings, 0, 0, &.{});
-    const cl1 = [_]u8{0x0f, 0x0d, 0x01, '1'};
+    const cl1 = [_]u8{ 0x0f, 0x0d, 0x01, '1' };
     const on = h2.encodeRequest(&block, "POST", "/echo", "a", &cl1);
     h2.appendFrame(&over, &op, .headers, h2_end_headers, 1, block[0..on]);
     h2.appendFrame(&over, &op, .data, h2_end_stream, 1, "ab");
@@ -686,7 +686,7 @@ test "HTTP/2 US4 and US5: multiplex, reset, body, HEAD, and limits" {
     h2.appendFrame(&exact, &ep, .data, h2_end_stream, 1, "a");
     const exact_body = try h2Serve(exact[0..ep], .{ .max_body_len = 1 }, testHandler, &out);
     try std.testing.expectEqual(@as(usize, 1), exact_body.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, exact_body.written, "a") != null);
+    try std.testing.expect(std.mem.find(u8, exact_body.written, "a") != null);
 }
 
 test "HTTP/2 measurement report is not a speed claim" {
@@ -696,15 +696,15 @@ test "HTTP/2 measurement report is not a speed claim" {
         .{ .workload = "h2-plaintext-multiplex", .rps = 20, .p50_ms = 2, .p99_ms = 8 },
     };
     const text = h2.formatH2Measurement(&dst, "test-cpu", "zig build rank -- --protocol h2", &rows);
-    try std.testing.expect(std.mem.indexOf(u8, text, "h2-plaintext-keepalive") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "h2-plaintext-multiplex") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "rps:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "p50_ms:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "p99_ms:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "test-cpu") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "zig build rank -- --protocol h2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "fastest") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "lead") == null);
+    try std.testing.expect(std.mem.find(u8, text, "h2-plaintext-keepalive") != null);
+    try std.testing.expect(std.mem.find(u8, text, "h2-plaintext-multiplex") != null);
+    try std.testing.expect(std.mem.find(u8, text, "rps:") != null);
+    try std.testing.expect(std.mem.find(u8, text, "p50_ms:") != null);
+    try std.testing.expect(std.mem.find(u8, text, "p99_ms:") != null);
+    try std.testing.expect(std.mem.find(u8, text, "test-cpu") != null);
+    try std.testing.expect(std.mem.find(u8, text, "zig build rank -- --protocol h2") != null);
+    try std.testing.expect(std.mem.find(u8, text, "fastest") == null);
+    try std.testing.expect(std.mem.find(u8, text, "lead") == null);
     try std.testing.expectEqual(h2.FirstBytes.http1, h2.classifyFirstBytes("GET / HTTP/1.1\r\n"));
     try std.testing.expectEqual(h2.FirstBytes.need_more, h2.classifyFirstBytes("PRI * "));
     try std.testing.expectEqual(h2.FirstBytes.refuse, h2.classifyFirstBytes("PRI * X"));
@@ -719,16 +719,16 @@ test "HTTP/3 measurement report is not a speed claim" {
         .{ .workload = "h3-plaintext-multiplex", .rps = 20, .p50_ms = 2, .p99_ms = 8 },
     };
     const text = h3.formatH3Measurement(&dst, "test-cpu", "zig build rank -- --protocol h3", &rows);
-    try std.testing.expect(std.mem.indexOf(u8, text, "h3-plaintext-keepalive") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "h3-plaintext-multiplex") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "rps:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "p50_ms:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "p99_ms:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "machine:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "test-cpu") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "zig build rank -- --protocol h3") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "fastest") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "lead") == null);
+    try std.testing.expect(std.mem.find(u8, text, "h3-plaintext-keepalive") != null);
+    try std.testing.expect(std.mem.find(u8, text, "h3-plaintext-multiplex") != null);
+    try std.testing.expect(std.mem.find(u8, text, "rps:") != null);
+    try std.testing.expect(std.mem.find(u8, text, "p50_ms:") != null);
+    try std.testing.expect(std.mem.find(u8, text, "p99_ms:") != null);
+    try std.testing.expect(std.mem.find(u8, text, "machine:") != null);
+    try std.testing.expect(std.mem.find(u8, text, "test-cpu") != null);
+    try std.testing.expect(std.mem.find(u8, text, "zig build rank -- --protocol h3") != null);
+    try std.testing.expect(std.mem.find(u8, text, "fastest") == null);
+    try std.testing.expect(std.mem.find(u8, text, "lead") == null);
 }
 
 fn h2RstOn(written: []const u8, id: u31) ?u32 {
@@ -901,7 +901,7 @@ test "HTTP/2 framing contract: errors, headers, flow control, and responses" {
     const zero_stream = try h2Serve(req[0..pos], .{}, h2Observe, &out);
     try std.testing.expect(zero_stream.keep_open);
     try std.testing.expectEqual(@as(u32, 0x1), h2RstOn(zero_stream.written, 1).?);
-    try std.testing.expect(std.mem.indexOf(u8, zero_stream.written, "/two") != null);
+    try std.testing.expect(std.mem.find(u8, zero_stream.written, "/two") != null);
     try std.testing.expectEqual(@as(usize, 1), zero_stream.handler_calls);
 
     pos = h2Preface(&req);
@@ -928,8 +928,8 @@ test "HTTP/2 framing contract: errors, headers, flow control, and responses" {
     h2.appendFrame(&req, &pos, .headers, h2_end_headers | h2_end_stream, 3, two_block[0..two_bn]);
     const gone = try h2Serve(req[0..pos], .{}, h2Observe, &out);
     try std.testing.expectEqual(@as(usize, 1), gone.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, gone.written, "/one") != null);
-    try std.testing.expect(std.mem.indexOf(u8, gone.written, "/two") == null);
+    try std.testing.expect(std.mem.find(u8, gone.written, "/one") != null);
+    try std.testing.expect(std.mem.find(u8, gone.written, "/two") == null);
     try std.testing.expectEqual(@as(u32, 0x7), h2RstOn(gone.written, 3).?);
 
     pos = 0;
@@ -956,26 +956,26 @@ test "HTTP/2 framing contract: errors, headers, flow control, and responses" {
     const method = try h2Serve(both[0..extra], .{}, h2Observe, &out);
     try std.testing.expect(method.keep_open);
     try std.testing.expectEqual(@as(usize, 1), method.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, method.written, "405") != null);
-    try std.testing.expect(std.mem.indexOf(u8, method.written, "/two") != null);
+    try std.testing.expect(std.mem.find(u8, method.written, "405") != null);
+    try std.testing.expect(std.mem.find(u8, method.written, "/two") != null);
 
     const put_n = h2Get(&req, "PUT", "/rest-item", "a", &.{}, 1, true);
     const put_off = try h2Serve(req[0..put_n], .{}, testHandler, &out);
     try std.testing.expectEqual(@as(usize, 0), put_off.handler_calls);
     const put_on = try h2Serve(req[0..put_n], .{ .allow_extended_methods = true }, testHandler, &out);
     try std.testing.expectEqual(@as(usize, 1), put_on.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, put_on.written, "method=PUT") != null);
+    try std.testing.expect(std.mem.find(u8, put_on.written, "method=PUT") != null);
 
     const close_n = h2Get(&req, "GET", "/close", "a", &.{}, 1, true);
     const closed = try h2Serve(req[0..close_n], .{}, h2CloseHandler, &out);
     try std.testing.expect(!closed.keep_open);
     try std.testing.expectEqual(@as(u32, 0), closed.goaway_code.?);
-    try std.testing.expect(std.mem.indexOf(u8, closed.written, "bye") != null);
+    try std.testing.expect(std.mem.find(u8, closed.written, "bye") != null);
 
     const chunk_n = h2Get(&req, "GET", "/chunked-out", "a", &.{}, 1, true);
     const chunked = try h2Serve(req[0..chunk_n], .{}, testHandler, &out);
-    try std.testing.expect(std.mem.indexOf(u8, chunked.written, "Hello, Chunked!") != null);
-    try std.testing.expect(std.mem.indexOf(u8, chunked.written, "transfer-encoding") == null);
+    try std.testing.expect(std.mem.find(u8, chunked.written, "Hello, Chunked!") != null);
+    try std.testing.expect(std.mem.find(u8, chunked.written, "transfer-encoding") == null);
 
     const many_n = h2Get(&req, "GET", "/plaintext", "a", &.{}, 1, true);
     const many = try h2Serve(req[0..many_n], .{}, h2TooMany, &out);
@@ -987,7 +987,7 @@ test "HTTP/2 framing contract: errors, headers, flow control, and responses" {
     const exp_n = h2Get(&req, "GET", "/plaintext", "a", expect_bytes[0..en], 1, true);
     const expected = try h2Serve(req[0..exp_n], .{}, h2ExpectWatch, &out);
     try std.testing.expectEqual(@as(usize, 1), expected.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, expected.written, "saw-expect") != null);
+    try std.testing.expect(std.mem.find(u8, expected.written, "saw-expect") != null);
     try std.testing.expectEqual(@as(usize, 1), h2CountFrames(expected.written, .headers, 1));
 
     var post: [512]u8 = undefined;
@@ -1004,8 +1004,8 @@ test "HTTP/2 framing contract: errors, headers, flow control, and responses" {
     h2.appendFrame(&post, &pp, .headers, h2_end_headers | h2_end_stream, 1, trailer[0..tn]);
     const trailed = try h2Serve(post[0..pp], .{}, h2TrailerWatch, &out);
     try std.testing.expectEqual(@as(usize, 1), trailed.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, trailed.written, "ping") != null);
-    try std.testing.expect(std.mem.indexOf(u8, trailed.written, "saw-trailer") == null);
+    try std.testing.expect(std.mem.find(u8, trailed.written, "ping") != null);
+    try std.testing.expect(std.mem.find(u8, trailed.written, "saw-trailer") == null);
 
     pos = h2Preface(&req);
     h2.appendFrame(&req, &pos, .headers, h2_end_headers, 1, one_block[0..one_bn]);
@@ -1117,7 +1117,7 @@ fn readFor(fd: posix.fd_t, buf: []u8, needle: []const u8) !usize {
                 const n: usize = @intCast(rrc);
                 if (n == 0) return got;
                 got += n;
-                if (needle.len > 0 and std.mem.indexOf(u8, buf[0..got], needle) != null) return got;
+                if (needle.len > 0 and std.mem.find(u8, buf[0..got], needle) != null) return got;
             },
             .INTR => continue,
             else => return error.Read,
@@ -1147,7 +1147,7 @@ test "HTTP/2 listener: prior knowledge, split preface, HTTP/1.1, TLS, and idle" 
         var buf: [1024]u8 = undefined;
         const n = try readFor(fd, &buf, "Hello, World!");
         try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200"));
-        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "Hello, World!") != null);
+        try std.testing.expect(std.mem.find(u8, buf[0..n], "Hello, World!") != null);
     }
 
     var h2req: [256]u8 = undefined;
@@ -1158,8 +1158,8 @@ test "HTTP/2 listener: prior knowledge, split preface, HTTP/1.1, TLS, and idle" 
         try writeAllFd(fd, h2req[0..h2n]);
         var buf: [2048]u8 = undefined;
         const n = try readFor(fd, &buf, "Hello, World!");
-        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "Hello, World!") != null);
-        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "HTTP/1.1") == null);
+        try std.testing.expect(std.mem.find(u8, buf[0..n], "Hello, World!") != null);
+        try std.testing.expect(std.mem.find(u8, buf[0..n], "HTTP/1.1") == null);
     }
 
     {
@@ -1171,7 +1171,7 @@ test "HTTP/2 listener: prior knowledge, split preface, HTTP/1.1, TLS, and idle" 
         try writeAllFd(fd, h2req[10..h2n]);
         var buf: [2048]u8 = undefined;
         const n = try readFor(fd, &buf, "Hello, World!");
-        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "Hello, World!") != null);
+        try std.testing.expect(std.mem.find(u8, buf[0..n], "Hello, World!") != null);
     }
 
     {
@@ -1236,14 +1236,14 @@ test "HTTP/2 listener: several workers and a second stream on the same connectio
     try writeAllFd(fd, batch[0..pos]);
     var buf: [2048]u8 = undefined;
     const n = try readFor(fd, &buf, "Hello, World!");
-    try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "Hello, World!") != null);
+    try std.testing.expect(std.mem.find(u8, buf[0..n], "Hello, World!") != null);
 
     pos = 0;
     h2.appendFrame(&batch, &pos, .headers, h2_end_headers | h2_end_stream, 3, block[0..bn]);
     try writeAllFd(fd, batch[0..pos]);
     var buf2: [2048]u8 = undefined;
     const n2 = try readFor(fd, &buf2, "Hello, World!");
-    try std.testing.expect(std.mem.indexOf(u8, buf2[0..n2], "Hello, World!") != null);
+    try std.testing.expect(std.mem.find(u8, buf2[0..n2], "Hello, World!") != null);
 }
 
 threadlocal var h3_seen: [96]u8 = undefined;
@@ -1423,7 +1423,7 @@ test "HTTP/3 enabled leaves cleartext HTTP/2 and HTTP/1.1 on TCP" {
     try writeAllFd(h2fd, batch[0..pos]);
     var h2buf: [2048]u8 = undefined;
     const hn = try readFor(h2fd, &h2buf, "Hello, World!");
-    try std.testing.expect(std.mem.indexOf(u8, h2buf[0..hn], "Hello, World!") != null);
+    try std.testing.expect(std.mem.find(u8, h2buf[0..hn], "Hello, World!") != null);
 
     const fd = try tcpConnect(port);
     defer _ = posix.system.close(fd);
@@ -1711,7 +1711,7 @@ test "HTTP/3 refuses a handshake that does not authenticate and an ALPN other th
     defer quic.destroy(std.testing.allocator, alpn_conn);
     var alpn_client = try quic_tls.Handshake.initClient([_]u8{0x11} ** 32, [_]u8{0x21} ** 32, client_cid, original);
     try alpn_client.writeClientHello();
-    const alpn_at = std.mem.indexOf(u8, alpn_client.initial_send[0..alpn_client.initial_send_len], "h3") orelse return error.Crypto;
+    const alpn_at = std.mem.find(u8, alpn_client.initial_send[0..alpn_client.initial_send_len], "h3") orelse return error.Crypto;
     alpn_client.initial_send[alpn_at + 1] = '2';
     var packet: [1500]u8 = undefined;
     const alpn_n = try sealClientInitial(&alpn_client, &original, &client_cid, &packet);
@@ -2121,7 +2121,7 @@ fn h2Parts(bytes: []const u8, stream: u31, data_out: []u8, headers_out: [][]cons
 }
 
 fn trailerValue(block: []const u8, name: []const u8) ?u8 {
-    const at = std.mem.indexOf(u8, block, name) orelse return null;
+    const at = std.mem.find(u8, block, name) orelse return null;
     const i = at + name.len;
     if (i + 1 >= block.len) return null;
     const n = block[i];
@@ -2168,10 +2168,10 @@ test "gRPC unary HTTP/2 call returns the handler bytes and a trailer" {
     try std.testing.expectEqual(@as(usize, 2), parts.headers);
     try std.testing.expectEqualStrings(framed[0..flen], data[0..parts.data_len]);
     try std.testing.expectEqual(@as(u8, 0x88), heads[0][0]);
-    try std.testing.expect(std.mem.indexOf(u8, heads[0], "application/grpc") != null);
-    try std.testing.expect(std.mem.indexOf(u8, heads[0], "x-ok") != null);
-    try std.testing.expect(std.mem.indexOf(u8, heads[0], "connection") == null);
-    try std.testing.expect(std.mem.indexOf(u8, heads[0], "grpc-status") == null);
+    try std.testing.expect(std.mem.find(u8, heads[0], "application/grpc") != null);
+    try std.testing.expect(std.mem.find(u8, heads[0], "x-ok") != null);
+    try std.testing.expect(std.mem.find(u8, heads[0], "connection") == null);
+    try std.testing.expect(std.mem.find(u8, heads[0], "grpc-status") == null);
     try std.testing.expectEqual(@as(u8, '0'), trailerValue(heads[1], "grpc-status").?);
 
     const Status = struct {
@@ -2184,7 +2184,7 @@ test "gRPC unary HTTP/2 call returns the handler bytes and a trailer" {
     const got_status = try h2Serve(wire[0..n], limits, Status.handle, &out);
     const status_parts = h2Parts(got_status.written, 1, &data, &heads);
     try std.testing.expectEqual(@as(u8, '1'), trailerValue(heads[1], "grpc-status").?);
-    try std.testing.expect(std.mem.indexOf(u8, heads[1], "nope") != null);
+    try std.testing.expect(std.mem.find(u8, heads[1], "nope") != null);
     try std.testing.expectEqual(parts.data_len, status_parts.data_len);
 
     const Chunked = struct {
@@ -2218,14 +2218,14 @@ test "gRPC unary HTTP/2 call returns the handler bytes and a trailer" {
     const off = try h2Serve(wire[0..n_off], .{ .max_body_len = 32 }, Echo.handle, &out);
     try std.testing.expectEqual(@as(usize, 1), Echo.calls);
     try std.testing.expectEqual(@as(usize, 9), Echo.len);
-    try std.testing.expect(std.mem.indexOf(u8, off.written, "grpc-status") == null);
+    try std.testing.expect(std.mem.find(u8, off.written, "grpc-status") == null);
 
     var plain: [256]u8 = undefined;
     const pn = h2Get(&plain, "GET", "/plaintext", "a", &.{}, 1, true);
     const get = try h2Serve(plain[0..pn], limits, testHandler, &out);
     try std.testing.expectEqual(@as(usize, 1), get.handler_calls);
-    try std.testing.expect(std.mem.indexOf(u8, get.written, "Hello, World!") != null);
-    try std.testing.expect(std.mem.indexOf(u8, get.written, "grpc-status") == null);
+    try std.testing.expect(std.mem.find(u8, get.written, "Hello, World!") != null);
+    try std.testing.expect(std.mem.find(u8, get.written, "grpc-status") == null);
 }
 
 test "gRPC refusals skip the handler and HTTP/1.1 stays HTTP/1.1" {
@@ -2291,7 +2291,7 @@ test "gRPC refusals skip the handler and HTTP/1.1 stays HTTP/1.1" {
     rn = h2Post(&wire, "/Echo/Once", "application/grpc", false, framed[0..n]);
     got = try h2Serve(wire[0..rn], wide, Count.handle, &out);
     try std.testing.expectEqual(@as(usize, 1), Count.calls);
-    try std.testing.expect(std.mem.indexOf(u8, got.written, "grpc-status") == null);
+    try std.testing.expect(std.mem.find(u8, got.written, "grpc-status") == null);
     parts = h2Parts(got.written, 1, &data, &heads);
     try std.testing.expect(parts.headers >= 1 and heads[0][0] == 0x8c);
 
@@ -2300,7 +2300,7 @@ test "gRPC refusals skip the handler and HTTP/1.1 stays HTTP/1.1" {
     got = try h2Serve(wire[0..rn], wide, Count.handle, &out);
     try std.testing.expectEqual(@as(usize, 2), Count.calls);
     try std.testing.expectEqual(@as(usize, 9), Count.len);
-    try std.testing.expect(std.mem.indexOf(u8, got.written, "grpc-status") == null);
+    try std.testing.expect(std.mem.find(u8, got.written, "grpc-status") == null);
 
     rn = h2Post(&wire, "/Echo/Once", "text/plain", true, "hi");
     got = try h2Serve(wire[0..rn], wide, Count.handle, &out);
@@ -2329,7 +2329,7 @@ test "gRPC refusals skip the handler and HTTP/1.1 stays HTTP/1.1" {
     const plen = frameGrpc(post[head.len..], 0, 4, "ping");
     const echoed = drive(post[0 .. head.len + plen], .{ .grpc = true }, &http);
     try std.testing.expect(std.mem.startsWith(u8, echoed.written, "HTTP/1.1 200 OK"));
-    try std.testing.expect(std.mem.indexOf(u8, echoed.written, "ping") != null);
+    try std.testing.expect(std.mem.find(u8, echoed.written, "ping") != null);
     const defaults: conn.Limits = .{};
     try std.testing.expect(!defaults.grpc);
     try std.testing.expectEqual(defaults.max_body_len, defaults.requestBodyCap());
@@ -2342,8 +2342,3 @@ test "gRPC refusals skip the handler and HTTP/1.1 stays HTTP/1.1" {
     try std.testing.expect(srv.bound_lfd >= 0);
     try std.testing.expect(srv.udp_fd < 0);
 }
-
-
-
-
-

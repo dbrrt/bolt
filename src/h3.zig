@@ -277,7 +277,7 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
 
         var scratch: [2048]u8 = undefined;
         var resp: conn.Response = undefined;
-            resp.reset(&scratch);
+        resp.reset(&scratch);
         http.state = .in_handler;
         if (view.method) |method| {
             const request = conn.Request{

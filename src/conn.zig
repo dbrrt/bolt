@@ -31,12 +31,12 @@ pub const Request = struct {
     }
 
     pub inline fn path(self: *const Request) []const u8 {
-        const q = std.mem.indexOfScalar(u8, self.target, '?') orelse return self.target;
+        const q = std.mem.findScalar(u8, self.target, '?') orelse return self.target;
         return self.target[0..q];
     }
 
     pub inline fn query(self: *const Request) ?[]const u8 {
-        const q = std.mem.indexOfScalar(u8, self.target, '?') orelse return null;
+        const q = std.mem.findScalar(u8, self.target, '?') orelse return null;
         return self.target[q + 1 ..];
     }
 };
@@ -332,7 +332,7 @@ pub fn processBuffer(
                             .reject => |rej| {
                                 const wire = switch (rej) {
                                     .payload_too_large => response_mod.resp_413,
-                                    else => response_mod.resp_400,
+                                    .bad_request, .method_not_allowed, .expectation_failed, .headers_too_large, .close_silent => response_mod.resp_400,
                                 };
                                 appendStatic(wbuf, wlen, wire);
                                 keep_open = false;
