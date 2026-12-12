@@ -1,5 +1,5 @@
 ---
-import { githubMeta } from "../lib/github";
+import { githubMeta, latestReleaseApi, latestReleaseUrl } from "../lib/github";
 import { isCurrent, url } from "../lib/url";
 
 const home = isCurrent(Astro.url.pathname);
@@ -30,7 +30,7 @@ const { repoUrl, release } = await githubMeta();
           <span class="tip" aria-hidden="true">View project</span>
         </a>
         <span class="nav-sep" aria-hidden="true"></span>
-        <a class="nav-version" href={release?.href ?? "https://github.com/dbrrt/bolt/releases"} aria-label={release ? `Latest version published, ${release.tag}` : "Releases"}>{release ? release.tag : "Releases"}<span class="tip" aria-hidden="true">{release ? "Latest version published" : "Releases"}</span></a>
+        <a class="nav-version" href={latestReleaseUrl} data-release-api={latestReleaseApi} aria-label={release ? `Latest version published, ${release.tag}` : "Releases"}><span class="nav-version-tag">{release ? release.tag : "Releases"}</span><span class="tip" aria-hidden="true">{release ? "Latest version published" : "Releases"}</span></a>
       </nav>
       <button class="theme-toggle" type="button" aria-label="Toggle theme" data-theme-toggle>
         <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" /></svg>
@@ -43,3 +43,21 @@ const { repoUrl, release } = await githubMeta();
     </div>
   </div>
 </header>
+<script>
+  const link = document.querySelector<HTMLAnchorElement>("a.nav-version");
+  const tag = link?.querySelector(".nav-version-tag");
+  const endpoint = link?.dataset.releaseApi;
+  if (link && tag && endpoint) {
+    fetch(endpoint, { headers: { Accept: "application/vnd.github+json" } })
+      .then((res) => (res.ok ? res.json() : undefined))
+      .then((data: { tag_name?: string } | undefined) => {
+        const name = data?.tag_name;
+        if (!name) return;
+        tag.textContent = name;
+        link.setAttribute("aria-label", `Latest version published, ${name}`);
+        const tip = link.querySelector(".tip");
+        if (tip) tip.textContent = "Latest version published";
+      })
+      .catch(() => {});
+  }
+</script>

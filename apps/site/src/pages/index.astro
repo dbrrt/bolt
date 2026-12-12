@@ -80,9 +80,9 @@ const cell = (rows: typeof h1Rows, name: string, column: number) =>
   rate(rows.find((row) => row.name.startsWith(name))?.times[column] ?? "0");
 const times = (value: number) => `${value >= 3.25 ? value.toFixed(1) : Math.round(value)}×`;
 const highlights = [
-  { protocol: "h1", figure: `${(cell(h1Rows, "bolt", 2) / 1e6).toFixed(1)} M`, text: "req/s on pipelined HTTP/1.1" },
-  { protocol: "grpc", figure: times(cell(grpcRows, "bolt", 1) / cell(grpcRows, "grpc-go", 1)), text: "grpc-go on multiplexed gRPC" },
-  { protocol: "h3", figure: times(cell(h3Rows, "bolt", 0) / cell(h3Rows, "quic-go", 0)), text: "quic-go on QUIC handshakes" },
+  { protocol: "h1", figure: `${(cell(h1Rows, "bolt", 2) / 1e6).toFixed(1)} M`, word: "req/s", text: "req/s on pipelined HTTP/1.1" },
+  { protocol: "grpc", figure: times(cell(grpcRows, "bolt", 1) / cell(grpcRows, "grpc-go", 1)), word: "gRPC", text: "grpc-go on multiplexed gRPC" },
+  { protocol: "h3", figure: times(cell(h3Rows, "bolt", 0) / cell(h3Rows, "quic-go", 0)), word: "QUIC", text: "quic-go on QUIC handshakes" },
 ];
 ---
 
@@ -181,6 +181,7 @@ const highlights = [
           <li>
             <a href="#benchmarks" data-proto-jump={item.protocol} aria-label={`${item.figure}, ${item.text}`}>
               <strong>{item.figure}</strong>
+              <span>{item.word}</span>
             </a>
           </li>
         ))}

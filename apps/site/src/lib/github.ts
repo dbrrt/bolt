@@ -1,5 +1,7 @@
 const repoUrl = "https://github.com/dbrrt/bolt";
 const releasesUrl = "https://github.com/dbrrt/bolt/releases";
+export const latestReleaseUrl = `${releasesUrl}/latest`;
+export const latestReleaseApi = "https://api.github.com/repos/dbrrt/bolt/releases/latest";
 
 export type GitHubMeta = {
   repoUrl: string;
@@ -27,16 +29,16 @@ export async function githubMeta(): Promise<GitHubMeta> {
   if (token) auth.Authorization = `Bearer ${token}`;
 
   const [latest, shieldRelease] = await Promise.all([
-    getJson("https://api.github.com/repos/dbrrt/bolt/releases/latest", auth),
+    getJson(latestReleaseApi, auth),
     getJson("https://img.shields.io/github/v/release/dbrrt/bolt.json"),
   ]);
 
   let release: GitHubMeta["release"];
   if (latest?.tag_name) {
-    release = { tag: latest.tag_name, href: latest.html_url ?? releasesUrl };
+    release = { tag: latest.tag_name, href: latestReleaseUrl };
   } else if (typeof shieldRelease?.value === "string" && shieldRelease.value) {
     const tag = shieldRelease.value.startsWith("v") ? shieldRelease.value : `v${shieldRelease.value}`;
-    release = { tag, href: `${releasesUrl}/tag/${tag}` };
+    release = { tag, href: latestReleaseUrl };
   }
 
   const meta: GitHubMeta = { repoUrl, release };
