@@ -275,12 +275,12 @@ const missing = [
     </div>
   </section>
 
-  <section class="section" id="status">
+  <section class="section status" id="status">
     <div class="wrap">
       <p class="label">Status</p>
       <h2>What is missing</h2>
       <p class="section-lead">{release ? `${release.tag}. ` : ""}The API will change.</p>
-      <ul class="missing">
+      <ul class="gaps">
         {missing.map((item) => (
           <li><strong>{item.title}</strong><span>{item.text}</span></li>
         ))}
