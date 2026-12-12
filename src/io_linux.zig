@@ -266,55 +266,55 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                     continue;
                 }
                 if (phases[slot] != 6) {
-                const inbound = server.classifyAndMaybeH2(
-                    gpa,
-                    &phases[slot],
-                    &h2s[slot],
-                    c,
-                    &b.wbuf,
-                    active_rbuf,
-                    srv.limits,
-                    srv.handler,
-                    body_buf,
-                );
-                if (inbound == .close) {
-                    if (c.hasPendingWrite() or c.has_ext_body) {
-                        _ = server.flushWrites(c, &b.wbuf, ext);
-                    }
-                    closer.close(slot);
-                    continue;
-                }
-                if (inbound == .http1) {
-                    var ext_body: []const u8 = "";
-                    const step = conn_mod.processBuffer(
-                        active_rbuf,
-                        &c.rlen,
+                    const inbound = server.classifyAndMaybeH2(
+                        gpa,
+                        &phases[slot],
+                        &h2s[slot],
+                        c,
                         &b.wbuf,
-                        &c.wlen,
-                        body_buf,
+                        active_rbuf,
                         srv.limits,
                         srv.handler,
-                        use_fast,
-                        &c.sent_continue,
-                        &ext_body,
+                        body_buf,
                     );
-                    if (!step.keep_open) c.close_after = true;
-                    if (step.websocket) {
-                        if (conn_mod.takeWebSocket()) |path| server.adoptWs(gpa, slot, path);
-                        phases[slot] = 6;
-                        if (c.rlen > 0 and !server.pumpWebSocket(slot, active_rbuf, &c.rlen, &b.wbuf, &c.wlen, srv.handler)) {
-                            c.close_after = true;
+                    if (inbound == .close) {
+                        if (c.hasPendingWrite() or c.has_ext_body) {
+                            _ = server.flushWrites(c, &b.wbuf, ext);
+                        }
+                        closer.close(slot);
+                        continue;
+                    }
+                    if (inbound == .http1) {
+                        var ext_body: []const u8 = "";
+                        const step = conn_mod.processBuffer(
+                            active_rbuf,
+                            &c.rlen,
+                            &b.wbuf,
+                            &c.wlen,
+                            body_buf,
+                            srv.limits,
+                            srv.handler,
+                            use_fast,
+                            &c.sent_continue,
+                            &ext_body,
+                        );
+                        if (!step.keep_open) c.close_after = true;
+                        if (step.websocket) {
+                            if (conn_mod.takeWebSocket()) |path| server.adoptWs(gpa, slot, path);
+                            phases[slot] = 6;
+                            if (c.rlen > 0 and !server.pumpWebSocket(slot, active_rbuf, &c.rlen, &b.wbuf, &c.wlen, srv.handler)) {
+                                c.close_after = true;
+                            }
+                        }
+                        if (ext_body.len > 0) {
+                            ext.slice = ext_body;
+                            ext.off = 0;
+                            c.has_ext_body = true;
+                        }
+                        if (c.rlen == 0 or c.close_after) {
+                            server.cleanupConnStream(gpa, slot, c, &stream_owner);
                         }
                     }
-                    if (ext_body.len > 0) {
-                        ext.slice = ext_body;
-                        ext.off = 0;
-                        c.has_ext_body = true;
-                    }
-                    if (c.rlen == 0 or c.close_after) {
-                        server.cleanupConnStream(gpa, slot, c, &stream_owner);
-                    }
-                }
                 } else if (!server.pumpWebSocket(slot, active_rbuf, &c.rlen, &b.wbuf, &c.wlen, srv.handler)) {
                     closer.close(slot);
                     continue;
