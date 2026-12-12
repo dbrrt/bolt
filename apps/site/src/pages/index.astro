@@ -6,6 +6,7 @@ import ProtocolSwitch from "../components/ProtocolSwitch.astro";
 import ProtocolTabs from "../components/ProtocolTabs.astro";
 import Base from "../layouts/Base.astro";
 import art from "../lib/art.json";
+import { githubMeta } from "../lib/github";
 import { highlight } from "../lib/highlight";
 import { logos, type Logo } from "../lib/logos";
 import {
@@ -22,6 +23,7 @@ import {
   heroHandler,
   plaintextWire,
 } from "../lib/samples";
+import { product } from "../lib/seo";
 import { url } from "../lib/url";
 
 const h1Rows: { name: string; logo: Logo; times: string[] }[] = [
@@ -72,11 +74,31 @@ const grpcProtoFile = file("hello.proto", heroProto, "proto");
 const grpcHelloFile = file("hello.zig", heroHello);
 const grpcHandlerFile = file("handler.zig", heroGrpc);
 const grpcMainFile = file("main.zig", heroGrpcMain);
+
+const { release } = await githubMeta();
+
+// Each highlight is computed from the table rows above, so it cannot drift from them.
+const rate = (value: string) => Number(value.replace(/[^\d]/g, ""));
+const cell = (rows: typeof h1Rows, name: string, column: number) =>
+  rate(rows.find((row) => row.name.startsWith(name))?.times[column] ?? "0");
+const times = (value: number) => `${value >= 3.25 ? value.toFixed(1) : Math.round(value)}×`;
+const highlights = [
+  { protocol: "h1", figure: `${(cell(h1Rows, "bolt", 2) / 1e6).toFixed(1)} M`, text: "req/s on pipelined HTTP/1.1" },
+  { protocol: "grpc", figure: times(cell(grpcRows, "bolt", 1) / cell(grpcRows, "grpc-go", 1)), text: "grpc-go on multiplexed gRPC" },
+  { protocol: "h3", figure: times(cell(h3Rows, "bolt", 0) / cell(h3Rows, "quic-go", 0)), text: "quic-go on QUIC handshakes" },
+];
+
+const missing = [
+  { title: "No TLS on TCP", text: "HTTP/1.1 and HTTP/2 are cleartext. Terminate TLS in front, or use HTTP/3." },
+  { title: "Unary gRPC only", text: "No streaming calls." },
+  { title: "Buffered bodies", text: "No WebSocket, no streamed response." },
+  { title: "Minimal QUIC", text: "No 0-RTT, Retry, or connection migration." },
+];
 ---
 
 <Base
-  title="bolt — HTTP server for Zig"
-  description="Pass an address, a port, and a handler. It runs for one HTTP request and answers 400 otherwise."
+  title="bolt — fast HTTP/1.1, HTTP/2, HTTP/3, and gRPC framework for Zig"
+  description={product}
   mainClass="landing"
 >
   <Fragment slot="head">
@@ -99,6 +121,12 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
     </BrushArt>
     <div class="wrap">
       <h1>Blazing fast HTTP and gRPC<br class="h1-break" /> framework <span class="h1-for">for <span class="zig-name"><img class="zig-logo zig-logo-light" src={url("zig-light.svg")} alt="" width="301" height="140" /><img class="zig-logo zig-logo-dark" src={url("zig-dark.svg")} alt="" width="301" height="140" /><span class="sr-only">Zig</span></span></span></h1>
+      <p class="lede">HTTP/1.1, HTTP/2, HTTP/3, and gRPC from one handler. QUIC and TLS 1.3 written in Zig, with no OpenSSL and no dependencies.</p>
+      <ul class="stats" aria-label="Benchmark highlights">
+        {highlights.map((item) => (
+          <li><a href="#benchmarks" data-proto-jump={item.protocol}><strong>{item.figure}</strong> {item.text}</a></li>
+        ))}
+      </ul>
       <div class="actions">
         <a class="button" href="https://github.com/dbrrt/bolt">View on GitHub</a>
         <a class="button button-quiet" href={url("docs/")}>Read the guide</a>
@@ -170,6 +198,7 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
           <code set:html={highlight(fetchCommand, "shell")} />
           <button class="copy" type="button" data-copy={fetchCommand}>Copy</button>
         </div>
+        <p class="install-note">Zig 0.16.0. One package, with no dependencies to fetch.</p>
       </div>
     </div>
   </div>
@@ -178,38 +207,45 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
     <BrushArt name="bench" class="band" box={bands.bench.box} layers={bands.bench.layers} lazy />
     <div class="wrap">
       <p class="label">Benchmarks</p>
+      <h2>First in every column</h2>
+      <p class="section-lead">Requests per second for a 200 <code>Hello, World!</code> on loopback. 64&nbsp;connections, 1&nbsp;s warm-up, 3&nbsp;s measured.</p>
       <ProtocolSwitch name="bolt-protocol-bench" />
       <div class="for-proto for-proto-h1">
         <BenchTable rows={h1Rows} columns={["Plain keep", "Doc keep", "Plain pipe", "Doc pipe"]} wide />
+        <p class="note">Keep is one request at a time. Pipe is eight pipelined. Plain is text and doc is JSON. <code>moon run bolt:bench</code></p>
       </div>
       <div class="for-proto for-proto-h2">
         <BenchTable rows={h2Rows} columns={["Keep", "8 streams"]} />
+        <p class="note">Cleartext HTTP/2. 8 streams is eight concurrent streams on each connection. <code>moon run bolt:bench-h2</code></p>
       </div>
       <div class="for-proto for-proto-h3">
         <BenchTable rows={h3Rows} columns={["Handshake"]} />
+        <p class="note">Each request is a new QUIC connection and one GET. Each stack runs its own client. quic-go recorded 1 error. <code>moon run bolt:bench-h3</code></p>
       </div>
       <div class="for-proto for-proto-grpc">
         <BenchTable rows={grpcRows} columns={["Keep", "8 calls"]} />
+        <p class="note">Cleartext unary calls. 8 calls is eight concurrent calls on each connection. <code>moon run bolt:bench-grpc</code></p>
       </div>
+      <p class="note">One run on one Mac is a sample, not a ranking. Each command builds the servers and measures them on yours.</p>
     </div>
   </section>
 
   <section class="section" id="contract">
     <BrushArt name="contract" class="band" box={bands.contract.box} layers={bands.contract.layers} lazy />
     <div class="wrap">
-      <h2><span class="h2-line">Modern features</span> <span class="h2-line">for your product</span></h2>
+      <h2>Why bolt</h2>
       <ul class="matrix">
         <li>
-          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M3 9h18M8 3v6" /></svg>
-          <strong>Web Applications</strong>
-          <span>A minimal, flexible framework for web and mobile apps.</span>
-          <a class="matrix-start" href={url("docs/#web")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h4.5l4 6H21" /><path d="M3 18h4.5l4-6" /><path d="M3 12h8.5" /><path d="m17.5 8.5 3.5 3.5-3.5 3.5" /></svg>
+          <strong>One handler, four protocols</strong>
+          <span>HTTP/1.1 and HTTP/2 share the TCP port. HTTP/3 takes the same port over UDP. One flag adds gRPC.</span>
+          <a class="matrix-start" href={url("docs/#protocols")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
         </li>
         <li>
-          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3H8a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5a2 2 0 0 0 2 2h1" /><path d="M15 21h1a2 2 0 0 0 2-2v-5a2 2 0 0 1 2-2 2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1" /></svg>
-          <strong>APIs</strong>
-          <span>HTTP, JSON, and middleware. An API is quick to build.</span>
-          <a class="matrix-start" href={url("docs/#apis")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>
+          <strong>QUIC and TLS 1.3 in Zig</strong>
+          <span>HTTP/3 runs on std.crypto. No OpenSSL, no quiche, nothing to link but libc.</span>
+          <a class="matrix-start" href={url("docs/#http3")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
         </li>
         <li>
           <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 12 16.8 8" /><circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none" /></svg>
@@ -236,6 +272,23 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
           <a class="matrix-start" href={url("docs/#router")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
         </li>
       </ul>
+    </div>
+  </section>
+
+  <section class="section" id="status">
+    <div class="wrap">
+      <p class="label">Status</p>
+      <h2>What is missing</h2>
+      <p class="section-lead">{release ? `${release.tag}. ` : ""}The API will change.</p>
+      <ul class="missing">
+        {missing.map((item) => (
+          <li><strong>{item.title}</strong><span>{item.text}</span></li>
+        ))}
+      </ul>
+      <div class="actions">
+        <a class="button" href="https://github.com/dbrrt/bolt">View on GitHub</a>
+        <a class="button button-quiet" href="https://discord.gg/e3SpygCGJU">Join the Discord</a>
+      </div>
     </div>
   </section>
 

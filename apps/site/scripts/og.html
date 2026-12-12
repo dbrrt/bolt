@@ -1,0 +1,74 @@
+<!doctype html>
+<!--
+  Source of public/og.png, the link preview image. From apps/site:
+  google-chrome --headless --hide-scrollbars --window-size=1200,630 --virtual-time-budget=4000 --screenshot=public/og.png scripts/og.html
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500&family=Inter:wght@500;800&display=block"
+      rel="stylesheet"
+    />
+    <style>
+      html, body { margin: 0; }
+      body {
+        position: relative;
+        box-sizing: border-box;
+        width: 1200px;
+        height: 630px;
+        padding: 64px 76px;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        color: #1c1e21;
+        font-family: Inter, "Segoe UI", sans-serif;
+        background:
+          radial-gradient(900px 420px at 50% -120px, rgba(84, 104, 255, 0.2), transparent 70%),
+          radial-gradient(660px 400px at 92% 40px, rgba(84, 104, 255, 0.14), transparent 70%),
+          linear-gradient(180deg, #ffffff 0%, #f5f6f7 100%);
+      }
+      .mark { width: 190px; height: auto; }
+      .runner {
+        position: absolute;
+        top: 34px;
+        right: 84px;
+        width: 190px;
+        height: 192px;
+        background: url("../public/art/hero-antelope.webp") 0 0 / 1900px 192px no-repeat;
+      }
+      h1 {
+        margin: auto 0 0;
+        font-size: 60px;
+        white-space: nowrap;
+        font-weight: 800;
+        line-height: 1.04;
+        letter-spacing: -0.045em;
+      }
+      h1 em { font-style: normal; color: #f7a41d; }
+      p {
+        margin: 26px 0 0;
+        font-size: 31px;
+        font-weight: 500;
+        letter-spacing: -0.015em;
+        color: #444950;
+      }
+      .repo {
+        margin-top: 34px;
+        font-family: "IBM Plex Mono", ui-monospace, monospace;
+        font-size: 23px;
+        font-weight: 500;
+        color: #5468ff;
+      }
+    </style>
+  </head>
+  <body>
+    <svg class="mark" viewBox="0 0 1850 714" aria-label="bolt">
+      <path fill="#1c1e21" d="M0 598 105 0H237L187 285L272 216H446L537 328L485 620L376 714H94ZM319 602 364 563 398 367 367 328H269L163 418L138 563L169 602ZM589 602 640 312 752 216H1037L1129 328L1078 620L969 714H681ZM914 604 955 569 991 361 962 326H805L764 361L727 569L756 604ZM1303 0H1435L1308 714H1176ZM1497 604 1546 327H1456L1476 216H1568L1596 54H1726L1698 216H1850L1830 328H1678L1635 569L1664 602H1782L1762 714H1589Z" />
+    </svg>
+    <div class="runner"></div>
+    <h1>HTTP/1.1, HTTP/2, HTTP/3, and gRPC<br />from one handler, in <em>Zig</em>.</h1>
+    <p>QUIC and TLS 1.3 included. No OpenSSL, no dependencies.</p>
+    <div class="repo">github.com/dbrrt/bolt</div>
+  </body>
+</html>

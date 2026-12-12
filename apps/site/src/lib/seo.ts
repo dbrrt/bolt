@@ -1,5 +1,5 @@
-const product =
-  "Pass an address, a port, and a handler. It runs for one HTTP request and answers 400 otherwise.";
+export const product =
+  "HTTP/1.1, HTTP/2, HTTP/3, and gRPC from one handler, in Zig. QUIC and TLS 1.3 included, with no OpenSSL and no dependencies.";
 
 /** Absolute public URL for this page, without a query string or hash. */
 export function absolutePage(site: URL, pathname: string): string {
@@ -41,7 +41,6 @@ export function structuredData(input: {
         codeRepository: "https://github.com/dbrrt/bolt",
         programmingLanguage: { "@type": "ComputerLanguage", name: "Zig" },
         license: "https://www.apache.org/licenses/LICENSE-2.0",
-        version: "0.0.1",
       },
       {
         "@type": "WebPage",
