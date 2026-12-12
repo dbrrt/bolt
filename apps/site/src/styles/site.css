@@ -464,34 +464,6 @@ html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
   line-height: 1.45;
   text-wrap: balance;
 }
-.stats {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.45rem;
-  margin: 1.1rem 0 0;
-  padding: 0;
-  list-style: none;
-}
-.stats a {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 0.4rem;
-  padding: 0.3rem 0.8rem;
-  border: 1px solid var(--line-strong);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--panel) 82%, transparent);
-  color: var(--ink-soft);
-  font-size: 0.86rem;
-  text-decoration: none;
-}
-.stats a:hover { border-color: var(--teal); color: var(--ink); }
-.stats strong {
-  color: var(--teal);
-  font-family: "IBM Plex Mono", ui-monospace, Menlo, monospace;
-  font-weight: 600;
-}
-html[data-theme="dark"] .stats strong { color: var(--label); }
 .actions {
   display: flex;
   flex-wrap: wrap;
@@ -499,7 +471,6 @@ html[data-theme="dark"] .stats strong { color: var(--label); }
   gap: 0.7rem;
   margin-top: 2rem;
 }
-.hero .stats + .actions { margin-top: 1.4rem; }
 .button {
   display: inline-flex;
   align-items: center;
@@ -666,6 +637,66 @@ code, .mono { font-family: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monos
 .op { color: var(--syn-op); }
 .cm { color: var(--muted); font-style: italic; }
 
+.highlights { position: relative; padding: 3.25rem 0 4.5rem; }
+.stat-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  border-radius: 16px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--panel) 78%, transparent), color-mix(in srgb, var(--panel) 58%, transparent));
+  -webkit-backdrop-filter: blur(18px) saturate(1.45);
+  backdrop-filter: blur(18px) saturate(1.45);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #fff 85%, transparent),
+    0 16px 40px -28px rgba(28, 30, 33, 0.45);
+}
+html[data-theme="dark"] .stat-cards {
+  border-color: color-mix(in srgb, #fff 14%, transparent);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--panel) 66%, transparent), color-mix(in srgb, var(--panel) 42%, transparent));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 16px 40px -24px rgba(0, 0, 0, 0.55);
+}
+html[data-theme="dark"] .stat-cards strong { color: var(--label); }
+@media (prefers-reduced-transparency: reduce) {
+  .stat-cards {
+    background: var(--panel);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+}
+.stat-cards a {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.55rem;
+  height: 100%;
+  padding: 1.35rem 1.4rem 1.45rem;
+  border-right: 1px solid var(--line);
+  color: var(--ink-soft);
+  text-decoration: none;
+}
+.stat-cards li:last-child a { border-right: 0; }
+.stat-cards a:hover { background: color-mix(in srgb, var(--teal) 8%, transparent); color: var(--ink); }
+.stat-cards strong {
+  color: var(--teal);
+  font-family: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+  font-size: clamp(1.85rem, 3vw, 2.35rem);
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+.stat-cards span {
+  max-width: 16rem;
+  font-size: 0.98rem;
+  line-height: 1.4;
+  text-wrap: balance;
+}
 .install-section { padding: 0.25rem 0 1.5rem; }
 .install-block { width: 100%; max-width: min(880px, 75vw); margin-inline: auto; text-align: left; }
 .install-title { margin: 0 0 0.7rem; font-size: 1.6rem; font-weight: 700; letter-spacing: -0.03em; }
@@ -1169,9 +1200,10 @@ html[data-theme="dark"] .matrix {
   .hero-art { --art-skip: -480ms; }
   .hero h1 { max-width: none; font-size: clamp(1.15rem, 5.4vw, 2.05rem); line-height: 1.08; }
   .lede { margin-top: 0.7rem; font-size: 0.95rem; }
-  .stats { gap: 0.35rem; margin-top: 0.8rem; }
-  .stats a { font-size: 0.8rem; }
-  .hero .stats + .actions { margin-top: 0.9rem; }
+  .highlights { padding: 1.75rem 0 2.75rem; }
+  .stat-cards { grid-template-columns: minmax(0, 1fr); }
+  .stat-cards a { border-right: 0; border-bottom: 1px solid var(--line); padding: 1.05rem 1.15rem 1.15rem; }
+  .stat-cards li:last-child a { border-bottom: 0; }
   .h1-break { display: block; }
   .hero .actions {
     display: grid;

@@ -112,11 +112,6 @@ const highlights = [
     <div class="wrap">
       <h1>Blazing fast HTTP and gRPC<br class="h1-break" /> framework <span class="h1-for">for <span class="zig-name"><img class="zig-logo zig-logo-light" src={url("zig-light.svg")} alt="" width="301" height="140" /><img class="zig-logo zig-logo-dark" src={url("zig-dark.svg")} alt="" width="301" height="140" /><span class="sr-only">Zig</span></span></span></h1>
       <p class="lede">Write the handler once. bolt serves every client, and you install nothing else.</p>
-      <ul class="stats" aria-label="Benchmark highlights">
-        {highlights.map((item) => (
-          <li><a href="#benchmarks" data-proto-jump={item.protocol}><strong>{item.figure}</strong> {item.text}</a></li>
-        ))}
-      </ul>
       <div class="actions">
         <a class="button" href="https://github.com/dbrrt/bolt">View on GitHub</a>
         <a class="button button-quiet" href={url("docs/")}>Read the guide</a>
@@ -178,6 +173,21 @@ const highlights = [
       </div>
     </div>
   </section>
+
+  <div class="highlights">
+    <div class="wrap">
+      <ul class="stat-cards" aria-label="Benchmark highlights">
+        {highlights.map((item) => (
+          <li>
+            <a href="#benchmarks" data-proto-jump={item.protocol}>
+              <strong>{item.figure}</strong>
+              <span>{item.text}</span>
+            </a>
+          </li>
+        ))}
+      </ul>
+    </div>
+  </div>
 
   <div class="install-section" id="install">
     <BrushArt name="install" class="band" box={bands.install.box} layers={bands.install.layers} lazy />
