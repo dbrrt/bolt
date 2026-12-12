@@ -1,5 +1,5 @@
 export const product =
-  "HTTP/1.1, HTTP/2, HTTP/3, and gRPC from one handler, in Zig. QUIC and TLS 1.3 included, with no OpenSSL and no dependencies.";
+  "Write the handler once. bolt serves every client, and you install nothing else.";
 
 /** Absolute public URL for this page, without a query string or hash. */
 export function absolutePage(site: URL, pathname: string): string {

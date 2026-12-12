@@ -1052,42 +1052,9 @@ html[data-theme="dark"] .matrix {
   text-decoration: none;
 }
 .matrix-start:hover { text-decoration: underline; }
-.section.status,
-.section.status:nth-of-type(even) { background: none; }
-.status h2 {
-  font-weight: 800;
-  letter-spacing: -0.045em;
-  margin-bottom: 0.45rem;
-}
-.status .section-lead {
-  margin-bottom: 2.75rem;
-  font-size: 1.15rem;
-  color: var(--ink-soft);
-}
-.gaps {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 2.4rem 4.25rem;
-  max-width: 44rem;
-  margin: 0 auto;
-  padding: 0;
-  list-style: none;
-  text-align: left;
-}
-.gaps strong {
-  display: block;
-  margin: 0 0 0.35rem;
-  font-size: 1.02rem;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-}
-.gaps span {
-  display: block;
-  color: var(--ink-soft);
-  font-size: 0.98rem;
-  line-height: 1.45;
-}
-.status .actions { margin-top: 3rem; }
+.section.close,
+.section.close:nth-of-type(even) { background: none; padding: 1.25rem 0 3.25rem; }
+.section.close .actions { margin-top: 0; }
 .matrix-start svg {
   width: 0.95rem;
   height: 0.95rem;
@@ -1219,7 +1186,7 @@ html[data-theme="dark"] .matrix {
   .proof-body { grid-template-columns: minmax(0, 1fr); }
   .proof-code,
   .pane.night { height: 11rem; }
-  .gaps { grid-template-columns: minmax(0, 1fr); gap: 1.6rem; }
+  .section.close { padding: 0.5rem 0 2.25rem; }
   .proof-code .file-pane,
   .proof-code .block { height: 100%; }
   .proof-files {

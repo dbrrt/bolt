@@ -21,8 +21,7 @@ QUIC and TLS 1.3 included. No OpenSSL, no dependencies. 1.4 M requests per secon
 <a href="#benchmarks">Benchmarks</a> ·
 <a href="#install">Install</a> ·
 <a href="#usage">Usage</a> ·
-<a href="#under-the-hood">Under the hood</a> ·
-<a href="#status">Status</a>
+<a href="#under-the-hood">Under the hood</a>
 </p>
 
 ```zig
@@ -178,12 +177,6 @@ The build links libc for sockets, kqueue, and pthreads. It links no C TLS or QUI
 `Server` starts one worker per CPU, up to 128, and workers call the sockets directly. The backend is io_uring on Linux (poll if the ring does not open), kqueue on macOS, and poll elsewhere. TCP listeners set `SO_REUSEPORT`. Linux gives each worker its own HTTP/3 UDP socket. macOS keeps one and hands handshakes to other threads.
 
 Each worker preallocates 512 connections, 16 KiB to read and 16 KiB to write, and doubles the count up to 16,384. HTTP/1.1 and HTTP/2 give the handler a 512-byte scratch. HTTP/3 gives it 2,048 bytes. `resp.json` writes into that scratch.
-
-## Status
-
-v0.0.2. The API will change.
-
-- **Linux and macOS.** Other systems fall back to poll.
 
 ## Build from source
 
