@@ -209,43 +209,22 @@ a:hover { color: var(--hover-ink); }
   line-height: 1;
 }
 .nav a.nav-version:hover { color: #fff; background: #176c2f; }
-.nav a.nav-github {
-  gap: 0.45rem;
-  height: 2.15rem;
-  padding: 0 0.7rem;
-  border: 1px solid var(--line-strong);
-  border-radius: 999px;
-  background: var(--chip);
-  color: var(--ink);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-.nav a.nav-github:hover { background: var(--chip-hover); color: var(--ink); }
-.nav-github-mark { display: block; width: 1.2rem; height: 1.2rem; }
 .nav a.nav-discord,
 .nav a.nav-version,
 .nav a.nav-github,
 .theme-toggle { position: relative; }
-.nav a.nav-discord {
+.nav a.nav-discord,
+.nav a.nav-github {
   justify-content: center;
   width: 2.15rem;
   padding: 0;
   border-radius: 999px;
   color: var(--ink-soft);
 }
-.nav a.nav-discord:hover { color: var(--ink); background: var(--chip); }
-.nav-discord-mark { display: block; width: 1.25rem; height: 1.25rem; }
-.nav-github-stars {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.2rem;
-  color: var(--ink-soft);
-  font-size: 0.84rem;
-  line-height: 1;
-}
-.nav-github-count { display: block; line-height: 1; transform: translateY(0.05em); }
-.nav a.nav-github:hover .nav-github-stars { color: var(--ink); }
-.nav-github-stars svg { display: block; width: 0.85rem; height: 0.85rem; }
+.nav a.nav-discord:hover,
+.nav a.nav-github:hover { color: var(--ink); background: var(--chip); }
+.nav-discord-mark,
+.nav-github-mark { display: block; width: 1.25rem; height: 1.25rem; }
 
 .theme-toggle, .burger {
   display: inline-grid;
@@ -1361,9 +1340,10 @@ html[data-theme="dark"] .matrix {
   .nav-sep { display: none; }
   .nav > a:not(.button) { height: auto; }
   .nav > a:not(.button):not(.nav-version):not(.nav-github):not(.nav-discord) { padding: 0.85rem 0.25rem; border-bottom: 1px solid var(--line); }
-  .nav a.nav-discord { align-self: flex-start; width: 2.15rem; height: 2.15rem; margin: 0.75rem 0.25rem 0.15rem; border-bottom: 0; }
+  .nav a.nav-discord,
+  .nav a.nav-github { align-self: flex-start; width: 2.15rem; height: 2.15rem; margin: 0.35rem 0.25rem 0.15rem; border-bottom: 0; }
+  .nav a.nav-discord { margin-top: 0.75rem; }
   .nav a.nav-version { align-self: flex-start; height: 2.15rem; margin: 0.75rem 0.25rem; }
-  .nav a.nav-github { align-self: flex-start; height: 2.15rem; margin: 0.35rem 0.25rem 0.15rem; border-bottom: 0; }
   html[data-nav-open] .nav-backdrop {
     display: block;
     position: fixed;
