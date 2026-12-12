@@ -17,6 +17,7 @@ const faviconPng = url("favicon.png");
 const touchIcon = url("apple-touch-icon.png");
 const site = Astro.site ?? new URL("https://dbrrt.github.io");
 const canonical = absolutePage(site, Astro.url.pathname);
+const preview = new URL(url("og.png"), site).href;
 const jsonLd = structuredData({
   home: homeUrl(site),
   canonical,
@@ -51,7 +52,12 @@ const jsonLd = structuredData({
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonical} />
-    <meta name="twitter:card" content="summary" />
+    <meta property="og:image" content={preview} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="bolt. HTTP/1.1, HTTP/2, HTTP/3, and gRPC from one handler, in Zig." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content={preview} />
     <meta name="twitter:title" content={title} />
     <meta name="twitter:description" content={description} />
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
@@ -147,6 +153,9 @@ const jsonLd = structuredData({
         const tab = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-proto-tab]");
         if (!tab?.dataset.protoTab) return;
         applyProtocol(tab.dataset.protoTab);
+      });
+      document.querySelectorAll<HTMLElement>("[data-proto-jump]").forEach((link) => {
+        link.addEventListener("click", () => applyProtocol(link.dataset.protoJump ?? "h1"));
       });
       document.querySelector("[data-proto-tabs]")?.addEventListener("keydown", (event) => {
         const key = (event as KeyboardEvent).key;

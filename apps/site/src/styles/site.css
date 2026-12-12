@@ -477,6 +477,42 @@ h1 {
 .zig-logo-dark { display: none; }
 html[data-theme="dark"] .zig-logo-light { display: none; }
 html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
+.lede {
+  margin: 1rem auto 0;
+  max-width: 37rem;
+  color: var(--ink-soft);
+  font-size: clamp(1rem, 1.5vw, 1.15rem);
+  line-height: 1.45;
+  text-wrap: balance;
+}
+.stats {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.45rem;
+  margin: 1.1rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+.stats a {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  padding: 0.3rem 0.8rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+  color: var(--ink-soft);
+  font-size: 0.86rem;
+  text-decoration: none;
+}
+.stats a:hover { border-color: var(--teal); color: var(--ink); }
+.stats strong {
+  color: var(--teal);
+  font-family: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+  font-weight: 600;
+}
+html[data-theme="dark"] .stats strong { color: var(--label); }
 .actions {
   display: flex;
   flex-wrap: wrap;
@@ -484,6 +520,7 @@ html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
   gap: 0.7rem;
   margin-top: 2rem;
 }
+.hero .stats + .actions { margin-top: 1.4rem; }
 .button {
   display: inline-flex;
   align-items: center;
@@ -662,6 +699,7 @@ code, .mono { font-family: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monos
   box-shadow: 0 0 0 4px rgba(84, 104, 255, 0.12), 0 18px 40px -16px rgba(11, 18, 32, 0.55);
 }
 .install-block .term-label { font-size: 0.85rem; }
+.install-note { margin: 0.6rem 0 0; color: var(--ink-soft); font-size: 0.92rem; }
 .install-block .terminal .copy {
   padding: 0.5rem 1rem;
   font-size: 0.9rem;
@@ -736,8 +774,29 @@ h2 {
   margin: 0 auto 2rem;
   font-size: 1.08rem;
   color: var(--ink-soft);
+  text-wrap: balance;
 }
 .note { margin: 0.75rem auto 0; max-width: 46rem; color: var(--ink-soft); font-size: 0.92rem; }
+.note code, .section-lead code {
+  font-family: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+  font-size: 0.9em;
+  white-space: nowrap;
+}
+.missing {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.1rem 2.5rem;
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 0;
+  list-style: none;
+}
+.missing li { display: flex; flex-direction: column; gap: 0.2rem; }
+.missing strong { font-size: 1.02rem; font-weight: 650; letter-spacing: -0.02em; }
+.missing span { color: var(--ink-soft); font-size: 0.95rem; line-height: 1.5; }
+@media (max-width: 600px) {
+  .missing { grid-template-columns: minmax(0, 1fr); }
+}
 .table-scroll {
   border: 1px solid var(--line);
   border-radius: 16px;
@@ -1142,6 +1201,10 @@ html[data-theme="dark"] .matrix {
   .hero { padding: 7rem 0 0.85rem; min-height: 0; }
   .hero-art { --art-skip: -480ms; }
   .hero h1 { max-width: none; font-size: clamp(1.15rem, 5.4vw, 2.05rem); line-height: 1.08; }
+  .lede { margin-top: 0.7rem; font-size: 0.95rem; }
+  .stats { gap: 0.35rem; margin-top: 0.8rem; }
+  .stats a { font-size: 0.8rem; }
+  .hero .stats + .actions { margin-top: 0.9rem; }
   .h1-break { display: block; }
   .hero .actions {
     display: grid;
@@ -1315,10 +1378,6 @@ html[data-theme="dark"] .matrix {
     background: rgba(10, 15, 28, 0.35);
   }
   .button, .theme-toggle, .burger { border-radius: 12px; }
-}
-
-@media (max-width: 480px) {
-  #contract h2 .h2-line { display: block; }
 }
 
 @media (max-width: 560px) {
