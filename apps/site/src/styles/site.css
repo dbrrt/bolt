@@ -222,6 +222,10 @@ a:hover { color: var(--hover-ink); }
 }
 .nav a.nav-github:hover { background: var(--chip-hover); color: var(--ink); }
 .nav-github-mark { display: block; width: 1.2rem; height: 1.2rem; }
+.nav a.nav-discord,
+.nav a.nav-version,
+.nav a.nav-github,
+.theme-toggle { position: relative; }
 .nav a.nav-discord {
   justify-content: center;
   width: 2.15rem;
@@ -261,6 +265,47 @@ a:hover { color: var(--hover-ink); }
 .theme-toggle .sun { display: none; }
 html[data-theme="dark"] .theme-toggle .sun { display: block; }
 html[data-theme="dark"] .theme-toggle .moon { display: none; }
+.tip {
+  position: absolute;
+  top: calc(100% + 0.7rem);
+  left: 50%;
+  z-index: 5;
+  padding: 0.28rem 0.5rem;
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--paper);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateX(-50%) translateY(2px);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+.theme-toggle .tip { left: auto; right: 0; transform: translateY(2px); }
+.nav-discord:hover .tip,
+.nav-discord:focus-visible .tip,
+.nav-version:hover .tip,
+.nav-version:focus-visible .tip,
+.nav-github:hover .tip,
+.nav-github:focus-visible .tip {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+.theme-toggle:hover .tip,
+.theme-toggle:focus-visible .tip {
+  opacity: 1;
+  transform: translateY(0);
+}
+@media (prefers-reduced-motion: reduce) {
+  .tip { transition: none; }
+}
+@media (max-width: 760px) {
+  .tip { display: none; }
+}
 .burger .cross { display: none; }
 html[data-nav-open] .burger .bars { display: none; }
 html[data-nav-open] .burger .cross { display: inline; }
