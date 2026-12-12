@@ -1,32 +1,46 @@
-dist/
-
+# Zig
 .zig-cache/
 zig-out/
 zig-pkg/
-apps/site/node_modules/
+dist/
+
+# Moon
+.moon/cache/
+
+# Packages
+node_modules/
+
+# Docs site
 apps/site/dist/
 apps/site/.astro/
-.moon/cache/
+
+# Editors
 .DS_Store
 *.tmp
 *.swp
 .idea/
+
+# Bench binaries
 bench/c/bolt-bench-c
 bench/cpp/bolt-bench-cpp
 bench/cpp/bolt-bench-cpp-h2
-bench/fastify/node_modules/
-bench/rust/target/
-bench/h3go/bolt-bench-h3-go
 bench/fasthttp/bolt-bench-fasthttp
 bench/h2go/bolt-bench-h2-go
+bench/h3go/bolt-bench-h3-go
+bench/grpcgo/bolt-bench-grpc-go
+
+# Bench tool caches
+bench/rust/target/
 bench/actix/target/
 bench/h3quinn/target/
-bench/grpcgo/bolt-bench-grpc-go
-bench/grpcjs/node_modules/
 bench/tonic/target/
 bench/kxrpc/.gradle/
+bench/kxrpc/.kotlin/
 bench/kxrpc/build/
-bench/h3aioquic/.venv/
-bench/grpcpy/.venv/
 bench/grpcjava/.gradle/
 bench/grpcjava/build/
+bench/h3aioquic/.venv/
+bench/grpcpy/.venv/
+__pycache__/
+*.pyc
+*.dSYM/

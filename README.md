@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-<b>Blazing fast HTTP and gRPC framework for Zig</b>
+<b>Unified HTTP/1.1, HTTP/2, HTTP/3, and gRPC framework for Zig</b>
 </p>
 
 <p align="center">
@@ -18,7 +18,9 @@
 <a href="https://dbrrt.github.io/bolt/">Docs</a> ·
 <a href="#install">Install</a> ·
 <a href="#features">Features</a> ·
+<a href="#under-the-hood">Under the hood</a> ·
 <a href="#quick-start">Quick start</a> ·
+<a href="#usage">Usage</a> ·
 <a href="#build-from-source">Build from source</a> ·
 <a href="#benchmarks">Benchmarks</a> ·
 <a href="#license">License</a>
@@ -70,6 +72,14 @@ A checkout can use `.bolt = .{ .path = "../bolt" }` instead of a fetch.
 - App runs middleware, then the route. `resp.html` is a page. `resp.json` is an API body.
 - `cache` sets `Cache-Control`. `notModified` answers 304 when the tag matches.
 
+## Under the hood
+
+The sources are Zig. The build links libc for sockets, kqueue, and pthreads, and it does not link a C TLS or QUIC library. HTTP/3 uses `std.crypto`: X25519, AES-128-GCM, ChaCha20-Poly1305, and an ECDSA P-256 certificate.
+
+Workers call the sockets directly. `Server` starts one worker per CPU, up to 128. The default backend is kqueue on macOS (`std.Io.Kqueue`), io_uring on Linux (`std.os.linux.IoUring`, or poll if the ring does not open), and poll on any other OS. TCP listeners set `SO_REUSEPORT`. macOS keeps one HTTP/3 UDP socket and hands handshakes to other threads. Linux gives each worker its own UDP socket.
+
+Each worker preallocates 512 connections from the page allocator, 16 KiB to read and 16 KiB to write, and doubles the connection count up to 16,384. HTTP/1 and HTTP/2 give the handler a 512-byte scratch. HTTP/3 gives it 2,048 bytes. HTTP/2 and HTTP/3 each keep a fixed 64 KiB header buffer on the connection. `resp.json` writes into the scratch with `std.Io.Writer.fixed`.
+
 ## Docs
 
 [https://dbrrt.github.io/bolt/](https://dbrrt.github.io/bolt/)
@@ -81,7 +91,7 @@ The example server answers `GET /plaintext` with `Hello, World!`.
 Run
 
 ```bash
-moon run bolt:dev
+zig build run
 ```
 
 Request
@@ -90,15 +100,65 @@ Request
 curl -sS http://127.0.0.1:8080/plaintext
 ```
 
+Test
+
+```bash
+zig build test
+```
+
+## Usage
+
+Middleware runs before every route, including the gRPC call. `.grpc = true` unwraps one unary message on HTTP/2 when the request asks for trailers, and on HTTP/3 when that listener is on. `req.body` is those bytes, and a missing `grpc-status` is sent as 0.
+
+```zig
+const bolt = @import("bolt");
+
+fn auth(req: *const bolt.Request, resp: *bolt.Response, next: bolt.Next) void {
+    if (req.header("authorization") == null) {
+        resp.status = 401;
+        return;
+    }
+    next(req, resp);
+}
+
+fn user(_: *const bolt.Request, resp: *bolt.Response, params: *const bolt.Params) void {
+    const id = params.get("id") orelse "";
+    resp.json(.{ .id = id }) catch {
+        resp.status = 500;
+        return;
+    };
+}
+
+fn sayHello(_: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Params) void {
+    resp.body = "Hello, World!";
+}
+
+const Web = bolt.App(&.{auth}, &.{
+    bolt.Route.get("/users/:id", user),
+    bolt.Route.post("/Greeter/SayHello", sayHello),
+});
+
+pub fn main() !void {
+    var server = bolt.Server.init("127.0.0.1", 8080, &Web.handler, .{ .grpc = true });
+    try server.run();
+}
+```
+
 ## Build from source
 
-Zig 0.16.0. Tasks use moon 2.6.8. With proto, `.prototools` selects both.
+Zig 0.16.0. `zig build` installs the example server. `-Doptimize=ReleaseFast` is the build the benchmark scripts run.
 
-`moon run lint` checks the Zig sources.
+moon 2.6.8 is optional. With proto, `.prototools` selects Zig and moon.
+
+| Task | Description |
+| --- | --- |
+| `moon run bolt:dev` | ReleaseFast server on 127.0.0.1:8080 |
+| `moon run bolt:test` | Same result as `zig build test` |
+| `moon run bolt:lint` | Lint `src/` and `build.zig` |
 
 ## Benchmarks
 
-A cell is requests per second from one local run of a 200 `Hello, World!`, and these samples are not a ranking.
+A cell is requests per second from one local run of a 200 `Hello, World!`, and these samples are not a ranking. `bolt-bench` opens 64 connections, warms up for 1s, and measures for 3s.
 
 <details name="proto" open>
 <summary>HTTP/1 · <code>moon run bolt:bench</code></summary>

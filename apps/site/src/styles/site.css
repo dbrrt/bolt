@@ -414,6 +414,8 @@ h1 {
   display: inline-block;
   height: 1.06em;
   width: calc(1.06em * 301 / 140);
+  max-width: calc(1.06em * 301 / 140);
+  min-width: 0;
   margin-inline: 0.1em 0;
   /* Letter baseline is y=117 in the 140-tall wordmark; the bolt hangs below it. */
   vertical-align: calc(-1.06em * 23 / 140);
@@ -1075,7 +1077,7 @@ html[data-theme="dark"] .matrix {
 @media (max-width: 760px) {
   .hero { padding: 7rem 0 0.85rem; min-height: 0; }
   .hero-art { --art-skip: -480ms; }
-  .hero h1 { max-width: none; font-size: 2.05rem; line-height: 1.02; }
+  .hero h1 { max-width: none; font-size: clamp(1.15rem, 5.4vw, 2.05rem); line-height: 1.08; }
   .h1-break { display: block; }
   .hero .actions {
     display: grid;
@@ -1260,6 +1262,5 @@ html[data-theme="dark"] .matrix {
 }
 
 @media (max-width: 460px) {
-  .hero h1 { font-size: 1.85rem; }
   .hero .actions { grid-template-columns: 1fr; }
 }
