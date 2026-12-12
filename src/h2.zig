@@ -787,6 +787,8 @@ pub const Conn = struct {
                     };
                     var resp: response_mod.Response = undefined;
                     resp.reset(&self.scratch);
+                    resp.grpc_buf = self.body_buf;
+                    resp.grpc_cap = self.limits.max_body_len;
                     self.handler(&req, &resp);
                     self.handler_calls += 1;
                     if (resp.overflowed_headers) return self.connectionError(tx, .internal);
@@ -807,6 +809,8 @@ pub const Conn = struct {
         };
         var resp: response_mod.Response = undefined;
         resp.reset(&self.scratch);
+        resp.grpc_buf = self.body_buf;
+        resp.grpc_cap = self.limits.max_body_len;
         self.handler(&req, &resp);
         self.handler_calls += 1;
         if (resp.overflowed_headers) return self.connectionError(tx, .internal);
@@ -815,6 +819,7 @@ pub const Conn = struct {
     }
 
     fn writeResponse(self: *Conn, tx: anytype, s: *Stream, resp: *response_mod.Response) !void {
+        if (resp.streaming) return self.writeStreamed(tx, s, resp);
         var decoded_buf: [4096]u8 = undefined;
         var body = resp.body;
         if (resp.chunked) {
@@ -842,7 +847,53 @@ pub const Conn = struct {
         try self.writeRawData(tx, s, body, true);
     }
 
+    fn writeStreamed(self: *Conn, tx: anytype, s: *Stream, resp: *response_mod.Response) !void {
+        var sum: usize = 0;
+        var i: usize = 0;
+        while (i < resp.stream_count) : (i += 1) sum += resp.stream_chunks[i].len;
+        var block: [8192]u8 = undefined;
+        var n: usize = 0;
+        n += hpack.writeStatus(block[n..], resp.status);
+        var cl_txt: [16]u8 = undefined;
+        const cl = std.fmt.bufPrint(&cl_txt, "{d}", .{sum}) catch unreachable;
+        n += hpack.writeLiteral(block[n..], hpack.staticNameIndex("content-length"), "", cl);
+        for (resp.headers_buf[0..resp.headers_len]) |h| {
+            if (stripResponseHeader(h.name)) continue;
+            if (n + h.name.len + h.value.len + 8 > block.len) return self.connectionError(tx, .internal);
+            n += hpack.writeLiteral(block[n..], hpack.staticNameIndex(h.name), h.name, h.value);
+        }
+        if (s.is_head or sum == 0) {
+            try self.writeFrame(tx, .headers, end_headers_flag | end_stream_flag, s.id, block[0..n]);
+            return;
+        }
+        try self.writeFrame(tx, .headers, end_headers_flag, s.id, block[0..n]);
+        var last: usize = resp.stream_count;
+        while (last > 0) {
+            last -= 1;
+            if (resp.stream_chunks[last].len != 0) break;
+        }
+        i = 0;
+        while (i < last) : (i += 1) {
+            if (resp.stream_chunks[i].len == 0) continue;
+            try self.writeRawData(tx, s, resp.stream_chunks[i], false);
+        }
+        try self.writeRawData(tx, s, resp.stream_chunks[last], true);
+    }
+
     fn writeGrpc(self: *Conn, tx: anytype, s: *Stream, resp: *response_mod.Response) !void {
+        if (resp.grpc_overflow) {
+            try self.writeGrpcHead(tx, s.id, resp);
+            try self.writeGrpcTrailers(tx, s.id, "8", null);
+            return;
+        }
+        if (resp.grpc_stream) {
+            try self.writeGrpcHead(tx, s.id, resp);
+            if (resp.grpc_framed.len > 0) try self.writeRawData(tx, s, resp.grpc_framed, false);
+            const status_text = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0";
+            const message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
+            try self.writeGrpcTrailers(tx, s.id, status_text, message);
+            return;
+        }
         var decoded_buf: [4096]u8 = undefined;
         var body = resp.body;
         if (resp.chunked) {

@@ -28,6 +28,8 @@ const Closer = struct {
             self.incomplete.* -= 1;
         }
         server.cleanupConnStream(self.gpa, slot, c, self.stream_owner);
+        server.dropTls(slot);
+        server.dropWs(slot);
         server.destroyH2(self.gpa, &self.h2s[slot]);
         self.phases[slot] = 0;
         if (c.pending == 0) {
@@ -104,6 +106,8 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
         gpa.free(h2s);
     }
     @memset(h2s, null);
+    if (srv.limits.tls) server.armTls(gpa, &srv.tls_identity);
+    defer if (srv.limits.tls) server.disarmTls();
 
     const stream_cap = srv.limits.max_head_len + srv.limits.max_body_len + 64;
     const stream_buf = gpa.alloc(u8, stream_cap) catch return;
@@ -253,8 +257,15 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                     continue;
                 }
                 const was_incomplete = (c.incomplete_since_ms != 0);
-                c.rlen += @intCast(cqe.res);
+                const got: usize = @intCast(cqe.res);
+                const plain_at = c.rlen;
+                c.rlen += got;
                 const active_rbuf = server.activeReadSlice(gpa, slot, c, b, stream_buf, &stream_owner, srv.limits);
+                if (!server.tlsUnwrap(slot, active_rbuf, &c.rlen, plain_at, &b.wbuf, &c.wlen)) {
+                    closer.close(slot);
+                    continue;
+                }
+                if (phases[slot] != 6) {
                 const inbound = server.classifyAndMaybeH2(
                     gpa,
                     &phases[slot],
@@ -288,6 +299,13 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                         &ext_body,
                     );
                     if (!step.keep_open) c.close_after = true;
+                    if (step.websocket) {
+                        if (conn_mod.takeWebSocket()) |path| server.adoptWs(gpa, slot, path);
+                        phases[slot] = 6;
+                        if (c.rlen > 0 and !server.pumpWebSocket(slot, active_rbuf, &c.rlen, &b.wbuf, &c.wlen, srv.handler)) {
+                            c.close_after = true;
+                        }
+                    }
                     if (ext_body.len > 0) {
                         ext.slice = ext_body;
                         ext.off = 0;
@@ -297,8 +315,17 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                         server.cleanupConnStream(gpa, slot, c, &stream_owner);
                     }
                 }
+                } else if (!server.pumpWebSocket(slot, active_rbuf, &c.rlen, &b.wbuf, &c.wlen, srv.handler)) {
+                    closer.close(slot);
+                    continue;
+                }
 
-                if ((phases[slot] == 2 or c.rlen > 0) and !c.close_after) {
+                if (!server.sealOutgoing(&b.wbuf, &c.wlen)) {
+                    closer.close(slot);
+                    continue;
+                }
+
+                if ((phases[slot] == 2 or phases[slot] == 5 or c.rlen > 0) and !c.close_after) {
                     c.incomplete_since_ms = server.monotonicMs();
                     if (!was_incomplete) incomplete_count += 1;
                     if (!timer_armed) {
@@ -355,7 +382,7 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                     c.write_armed = false;
                     if (c.close_after) {
                         closer.close(slot);
-                    } else if (c.incomplete_since_ms == 0 or phases[slot] == 2) {
+                    } else if (c.incomplete_since_ms == 0 or phases[slot] == 2 or phases[slot] == 5) {
                         const next_rbuf = server.activeReadSlice(gpa, slot, c, b, stream_buf, &stream_owner, srv.limits);
                         if (c.rlen < next_rbuf.len) {
                             queueRecv(&ring, c, slot, next_rbuf[c.rlen..]);

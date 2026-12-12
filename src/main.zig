@@ -13,6 +13,8 @@ pub fn main(init: std.process.Init) !void {
     var backend: bolt.Backend = .auto;
     var http3 = false;
     var grpc_on = false;
+    var tls_on = false;
+    var http3_retry = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -41,9 +43,13 @@ pub fn main(init: std.process.Init) !void {
             http3 = true;
         } else if (std.mem.eql(u8, arg, "--grpc")) {
             grpc_on = true;
+        } else if (std.mem.eql(u8, arg, "--tls")) {
+            tls_on = true;
+        } else if (std.mem.eql(u8, arg, "--http3-retry")) {
+            http3_retry = true;
         } else if (std.mem.eql(u8, arg, "--help")) {
             std.log.info(
-                "usage: bolt [--address {s}] [--port {d}] [--backend auto|poll|kqueue|io_uring] [--http3] [--grpc]",
+                "usage: bolt [--address {s}] [--port {d}] [--backend auto|poll|kqueue|io_uring] [--http3] [--grpc] [--tls] [--http3-retry]",
                 .{ default_address, default_port },
             );
             return;
@@ -58,6 +64,12 @@ pub fn main(init: std.process.Init) !void {
         limits.http3 = true;
         limits.http3_cert_pem = try readPem(arena, init.io, "src/fixtures/http3_cert.pem");
         limits.http3_key_pem = try readPem(arena, init.io, "src/fixtures/http3_key.pem");
+        limits.http3_retry = http3_retry;
+    }
+    if (tls_on) {
+        limits.tls = true;
+        limits.tls_cert_pem = try readPem(arena, init.io, "src/fixtures/http3_cert.pem");
+        limits.tls_key_pem = try readPem(arena, init.io, "src/fixtures/http3_key.pem");
     }
     limits.grpc = grpc_on;
     var srv = bolt.Server.init(address_text, port, &bolt.benchmarkHandler, limits);

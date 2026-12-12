@@ -35,6 +35,8 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
         gpa.free(h2s);
     }
     @memset(h2s, null);
+    if (srv.limits.tls) server.armTls(gpa, &srv.tls_identity);
+    defer if (srv.limits.tls) server.disarmTls();
 
     const stream_cap = srv.limits.max_head_len + srv.limits.max_body_len + 64;
     const stream_buf = gpa.alloc(u8, stream_cap) catch return;
@@ -127,6 +129,8 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
                     };
                     slab.metas[slot] = .{ .fd = cfd };
                     phases[slot] = 0;
+                    server.dropTls(slot);
+                    server.dropWs(slot);
                     server.destroyH2(gpa, &h2s[slot]);
                     if (change_len == changes.len) {
                         _ = std.Io.Kqueue.kevent(kq, &changes, &.{}, null) catch {};
@@ -167,6 +171,8 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
                     };
                     slab.metas[slot] = .{ .fd = cfd };
                     phases[slot] = 0;
+                    server.dropTls(slot);
+                    server.dropWs(slot);
                     server.destroyH2(gpa, &h2s[slot]);
 
                     if (change_len == changes.len) {
@@ -218,7 +224,7 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
                     dead = true;
                 }
 
-                if (phases[slot] == 2 and !dead and !c.close_after) {
+                if ((phases[slot] == 2 or phases[slot] == 5) and !dead and !c.close_after) {
                     c.incomplete_since_ms = server.monotonicMs();
                     if (!was_incomplete) incomplete_count += 1;
                 } else if (c.rlen > 0 and !c.close_after and !dead) {
@@ -257,6 +263,8 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
                     incomplete_count -= 1;
                 }
                 server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                server.dropTls(slot);
+                server.dropWs(slot);
                 server.destroyH2(gpa, &h2s[slot]);
                 phases[slot] = 0;
                 _ = posix.system.close(c.fd);
@@ -272,6 +280,8 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
                     c.incomplete_since_ms = 0;
                     incomplete_count -= 1;
                     server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                    server.dropTls(slot);
+                    server.dropWs(slot);
                     server.destroyH2(gpa, &h2s[slot]);
                     phases[slot] = 0;
                     _ = posix.system.close(c.fd);

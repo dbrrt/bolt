@@ -127,7 +127,8 @@ pub fn openInitial(packet: []u8, initial_dcid: []const u8, from_client: bool, ou
 pub fn openLong(packet: []u8, keys: DirectionalKeys, out: []u8) Error!Opened {
     if (packet.len < 7 or packet[0] & 0x80 == 0) return error.Packet;
     const pkt_type: u8 = (packet[0] & 0x30) >> 4;
-    if (pkt_type != 0 and pkt_type != 2) return error.Packet;
+    // Initial (0), 0-RTT (1), and Handshake (2). Retry has no protected payload.
+    if (pkt_type > 2) return error.Packet;
     const version = std.mem.readInt(u32, packet[1..5], .big);
     if (version != 0x00000001) return error.Packet;
 

@@ -224,8 +224,11 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
 
         if (isGrpcCall(limits, view.method, view.target, headers[0..view.header_count])) {
             var scratch: [2048]u8 = undefined;
+            var grpc_store: [4096]u8 = undefined;
             var resp: conn.Response = undefined;
             resp.reset(&scratch);
+            resp.grpc_buf = &grpc_store;
+            resp.grpc_cap = limits.max_body_len;
             const decoded_msg = grpc.decode(view.body, limits.max_body_len, view.overflow);
             var grpc_body: ?[]const u8 = null;
             var status_text: []const u8 = "13";
@@ -249,11 +252,18 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
                         qconn.request_done = true;
                         return writeAppClose(dst, 0x102);
                     }
-                    var plain = resp.body;
-                    if (resp.chunked) plain = try unchunk(resp.body, &unchunked);
-                    grpc_body = plain;
-                    status_text = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0";
-                    message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
+                    if (resp.grpc_overflow) {
+                        status_text = "8";
+                    } else if (resp.grpc_stream) {
+                        status_text = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0";
+                        message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
+                    } else {
+                        var plain = resp.body;
+                        if (resp.chunked) plain = try unchunk(resp.body, &unchunked);
+                        grpc_body = plain;
+                        status_text = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0";
+                        message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
+                    }
                 },
             }
             http.state = .responding;
@@ -266,7 +276,9 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
                 n += try writeStream(dst[n..], 11, &[_]u8{0x03}, true);
                 wrote_ctrl = true;
             }
-            n += try writeGrpcAnswer(dst[n..], req_id, &resp, grpc_body, status_text, message);
+            const streamed = resp.grpc_stream and !resp.grpc_overflow;
+            const grpc_payload: ?[]const u8 = if (resp.grpc_overflow) null else if (streamed) resp.grpc_framed else grpc_body;
+            n += try writeGrpcAnswer(dst[n..], req_id, &resp, grpc_payload, status_text, message, streamed);
             http.state = .closed;
             http.active = false;
             slot.active = false;
@@ -302,9 +314,17 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
         http.state = .responding;
         var send_body: []const u8 = resp.body;
         var decoded: [8192]u8 = undefined;
-        if (resp.chunked) send_body = try unchunk(resp.body, &decoded);
-        const content_len = send_body.len;
-        if (view.method == .HEAD) send_body = &.{};
+        var content_len: usize = resp.body.len;
+        if (resp.streaming) {
+            content_len = 0;
+            var si: usize = 0;
+            while (si < resp.stream_count) : (si += 1) content_len += resp.stream_chunks[si].len;
+            send_body = "";
+        } else if (resp.chunked) {
+            send_body = try unchunk(resp.body, &decoded);
+            content_len = send_body.len;
+        }
+        if (view.method == .HEAD) send_body = "";
 
         var section_fields: [40]qpack.Header = undefined;
         var status_buf: [8]u8 = undefined;
@@ -324,9 +344,16 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
         }
         var section: [2048]u8 = undefined;
         const slen = qpack.encodeSection(section_fields[0..count], &section) catch return error.Compression;
-        var framed: [4096]u8 = undefined;
+        var framed: [8192]u8 = undefined;
         var flen = try writeH3(framed[0..], 0x01, section[0..slen]);
-        if (send_body.len != 0) flen += try writeH3(framed[flen..], 0x00, send_body);
+        if (resp.streaming and view.method != .HEAD) {
+            var si: usize = 0;
+            while (si < resp.stream_count) : (si += 1) {
+                const chunk = resp.stream_chunks[si];
+                if (chunk.len == 0) continue;
+                flen += try writeH3(framed[flen..], 0x00, chunk);
+            }
+        } else if (send_body.len != 0) flen += try writeH3(framed[flen..], 0x00, send_body);
 
         if (!wrote_ctrl) {
             _ = try ensureStream(qconn, 3, true);
@@ -529,6 +556,7 @@ fn writeGrpcAnswer(
     payload: ?[]const u8,
     status_text: []const u8,
     message: ?[]const u8,
+    preframed: bool,
 ) Error!usize {
     var fields: [40]qpack.Header = undefined;
     var count: usize = 0;
@@ -553,13 +581,17 @@ fn writeGrpcAnswer(
     }
     var tsection: [512]u8 = undefined;
     const tlen = qpack.encodeSection(trailers[0..tcount], &tsection) catch return error.Compression;
-    var framed: [4096]u8 = undefined;
+    var framed: [8192]u8 = undefined;
     var flen = try writeH3(framed[0..], 0x01, section[0..slen]);
     if (payload) |bytes| {
-        var prefix: [5]u8 = undefined;
-        grpc.writePrefix(&prefix, bytes.len);
-        flen += try writeH3(framed[flen..], 0x00, &prefix);
-        if (bytes.len != 0) flen += try writeH3(framed[flen..], 0x00, bytes);
+        if (preframed) {
+            if (bytes.len != 0) flen += try writeH3(framed[flen..], 0x00, bytes);
+        } else {
+            var prefix: [5]u8 = undefined;
+            grpc.writePrefix(&prefix, bytes.len);
+            flen += try writeH3(framed[flen..], 0x00, &prefix);
+            if (bytes.len != 0) flen += try writeH3(framed[flen..], 0x00, bytes);
+        }
     }
     flen += try writeH3(framed[flen..], 0x01, tsection[0..tlen]);
     return writeStream(dst, id, framed[0..flen], true);

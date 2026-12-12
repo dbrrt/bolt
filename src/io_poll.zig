@@ -41,6 +41,8 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
         gpa.free(h2s);
     }
     @memset(h2s, null);
+    if (srv.limits.tls) server.armTls(gpa, &srv.tls_identity);
+    defer if (srv.limits.tls) server.disarmTls();
 
     const stream_cap = srv.limits.max_head_len + srv.limits.max_body_len + 64;
     const stream_buf = gpa.alloc(u8, stream_cap) catch return;
@@ -109,6 +111,8 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                 }
                 metas[count] = .{ .fd = cfd };
                 phases[count] = 0;
+                server.dropTls(count);
+                server.dropWs(count);
                 server.destroyH2(gpa, &h2s[count]);
                 pfds[count + 3] = .{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 };
                 count += 1;
@@ -139,6 +143,8 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                 }
                 metas[count] = .{ .fd = cfd };
                 phases[count] = 0;
+                server.dropTls(count);
+                server.dropWs(count);
                 server.destroyH2(gpa, &h2s[count]);
                 pfds[count + 3] = .{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 };
                 count += 1;
@@ -174,7 +180,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                     dead = true;
                 }
 
-                if (phases[i] == 2 and !dead and !c.close_after) {
+                if ((phases[i] == 2 or phases[i] == 5) and !dead and !c.close_after) {
                     c.incomplete_since_ms = server.monotonicMs();
                     if (!was_incomplete) incomplete_count += 1;
                 } else if (c.rlen > 0 and !c.close_after and !dead) {
@@ -200,6 +206,8 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                     incomplete_count -= 1;
                 }
                 server.cleanupConnStream(gpa, i, c, &stream_owner);
+                server.dropTls(i);
+                server.dropWs(i);
                 server.destroyH2(gpa, &h2s[i]);
                 phases[i] = 0;
                 _ = posix.system.close(c.fd);
@@ -213,6 +221,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                     metas[last] = .{};
                     phases[i] = phases[last];
                     phases[last] = 0;
+                    server.swapSide(i, last);
                     h2s[i] = h2s[last];
                     h2s[last] = null;
                     bufs[i] = bufs[last];

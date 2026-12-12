@@ -7,6 +7,8 @@ const h2 = @import("h2.zig");
 const h3 = @import("h3.zig");
 const quic = @import("quic.zig");
 const quic_tls = @import("quic_tls.zig");
+const tls_mod = @import("tls.zig");
+const ws = @import("ws.zig");
 const io_poll = @import("io_poll.zig");
 const io_macos = @import("io_macos.zig");
 const io_linux = @import("io_linux.zig");
@@ -188,6 +190,8 @@ pub const Server = struct {
     udp_fd: posix.fd_t = -1,
     /// Parsed once in `listen` when `http3` is set. Workers share this value.
     http3_identity: quic_tls.Identity = .{},
+    /// Parsed once in `listen` when `tls` is set. Separate from the HTTP/3 certificate.
+    tls_identity: quic_tls.Identity = .{},
     bound_addr: posix.sockaddr.in = undefined,
     worker_count: usize = 0,
     inbox_rfds: [max_workers]posix.fd_t = [_]posix.fd_t{-1} ** max_workers,
@@ -215,6 +219,9 @@ pub const Server = struct {
         if (self.bound_lfd >= 0) return;
         if (self.limits.http3 and self.http3_identity.cert_len == 0) {
             self.http3_identity = try quic_tls.loadIdentity(self.limits.http3_cert_pem, self.limits.http3_key_pem);
+        }
+        if (self.limits.tls and self.tls_identity.cert_len == 0) {
+            self.tls_identity = try quic_tls.loadIdentity(self.limits.tls_cert_pem, self.limits.tls_key_pem);
         }
         ignoreSigpipe();
 
@@ -497,11 +504,12 @@ const BufTx = struct {
 
     pub fn write(self: *BufTx, bytes: []const u8) error{ NoSpaceLeft, Closed }!void {
         var rest = bytes;
+        const reserve: usize = if (tls_on) 128 else 0;
         while (rest.len > 0) {
-            if (self.len.* == self.buf.len) {
+            if (self.len.* + reserve >= self.buf.len) {
                 if (!self.flush()) return error.Closed;
             }
-            const space = self.buf.len - self.len.*;
+            const space = if (self.buf.len > self.len.* + reserve) self.buf.len - self.len.* - reserve else 0;
             if (space == 0) return error.NoSpaceLeft;
             const n = @min(space, rest.len);
             @memcpy(self.buf[self.len.*..][0..n], rest[0..n]);
@@ -511,6 +519,7 @@ const BufTx = struct {
     }
 
     fn flush(self: *BufTx) bool {
+        if (!sealOutgoing(self.buf, self.len)) return false;
         while (self.off.* < self.len.*) {
             const slice = self.buf[self.off.*..self.len.*];
             const rc = posix.system.write(self.fd, slice.ptr, slice.len);
@@ -523,6 +532,7 @@ const BufTx = struct {
         }
         self.off.* = 0;
         self.len.* = 0;
+        tls_seal_from = 0;
         return true;
     }
 };
@@ -562,9 +572,185 @@ pub fn drainH2Spare(gpa: std.mem.Allocator) void {
     }
 }
 
+const WsHold = struct {
+    path: [256]u8 = undefined,
+    len: u16 = 0,
+    live: bool = false,
+};
+
+threadlocal var tls_on: bool = false;
+threadlocal var tls_broken: bool = false;
+threadlocal var tls_id: ?*const quic_tls.Identity = null;
+threadlocal var tls_gpa: std.mem.Allocator = std.heap.page_allocator;
+threadlocal var tls_table: []?*tls_mod.Session = &.{};
+threadlocal var tls_index: ?usize = null;
+threadlocal var tls_seal_from: usize = 0;
+threadlocal var ws_table: []WsHold = &.{};
+threadlocal var ws_gpa: std.mem.Allocator = std.heap.page_allocator;
+
+/// Allocate the per-worker TLS table. Call once at worker start when `Limits.tls` is set.
+pub fn armTls(gpa: std.mem.Allocator, identity: *const quic_tls.Identity) void {
+    tls_on = true;
+    tls_id = identity;
+    tls_gpa = gpa;
+    tls_broken = false;
+    if (tls_table.len != 0) return;
+    tls_table = gpa.alloc(?*tls_mod.Session, max_dynamic_conns) catch {
+        tls_broken = true;
+        return;
+    };
+    @memset(tls_table, null);
+}
+
+pub fn disarmTls() void {
+    for (tls_table) |*slot| dropTlsPtr(slot);
+    if (tls_table.len != 0) tls_gpa.free(tls_table);
+    tls_table = &.{};
+    if (ws_table.len != 0) ws_gpa.free(ws_table);
+    ws_table = &.{};
+    tls_on = false;
+    tls_broken = false;
+    tls_id = null;
+    tls_index = null;
+    tls_seal_from = 0;
+}
+
+pub fn dropTls(slot: usize) void {
+    if (slot >= tls_table.len) return;
+    dropTlsPtr(&tls_table[slot]);
+}
+
+fn dropTlsPtr(slot: *?*tls_mod.Session) void {
+    if (slot.*) |session| {
+        tls_gpa.destroy(session);
+        slot.* = null;
+    }
+}
+
+pub fn dropWs(slot: usize) void {
+    if (slot < ws_table.len) ws_table[slot].live = false;
+}
+
+pub fn swapSide(a: usize, b: usize) void {
+    if (a < tls_table.len and b < tls_table.len) {
+        const tmp = tls_table[a];
+        tls_table[a] = tls_table[b];
+        tls_table[b] = tmp;
+    }
+    if (a < ws_table.len and b < ws_table.len) {
+        const tmp = ws_table[a];
+        ws_table[a] = ws_table[b];
+        ws_table[b] = tmp;
+    }
+}
+
+pub fn noteTlsSlot(slot: usize) void {
+    tls_index = slot;
+}
+
+fn sessionAt(slot: usize) ?*tls_mod.Session {
+    if (slot >= tls_table.len) return null;
+    return tls_table[slot];
+}
+
+fn ensureTls(slot: usize) ?*tls_mod.Session {
+    if (tls_id == null or slot >= tls_table.len) return null;
+    if (tls_table[slot]) |have| return have;
+    const session = tls_gpa.create(tls_mod.Session) catch return null;
+    var seed: [32]u8 = undefined;
+    var rnd: [32]u8 = undefined;
+    quic.randomBytes(&seed);
+    quic.randomBytes(&rnd);
+    session.* = tls_mod.Session.initServer(tls_id.?, seed, rnd) catch {
+        tls_gpa.destroy(session);
+        return null;
+    };
+    tls_table[slot] = session;
+    return session;
+}
+
+/// Decrypt ciphertext that was appended at `plain_at`. Handshake records are appended to `wbuf`.
+pub fn tlsUnwrap(slot: usize, rbuf: []u8, rlen: *usize, plain_at: usize, wbuf: []u8, wlen: *usize) bool {
+    tls_index = slot;
+    if (!tls_on) return true;
+    if (tls_broken or plain_at > rlen.*) return false;
+    const cipher_len = rlen.* - plain_at;
+    var session = sessionAt(slot);
+    if (session == null) {
+        if (cipher_len == 0) return true;
+        if (rbuf[plain_at] != 0x16) return false;
+        session = ensureTls(slot);
+        if (session == null) return false;
+    }
+    var plain: [read_cap]u8 = undefined;
+    const pushed = session.?.push(rbuf[plain_at..][0..cipher_len], wbuf[wlen.*..], &plain) catch return false;
+    wlen.* += pushed.written;
+    tls_seal_from = wlen.*;
+    if (pushed.plain_len > 0) {
+        @memcpy(rbuf[plain_at..][0..pushed.plain_len], plain[0..pushed.plain_len]);
+    }
+    rlen.* = plain_at + pushed.plain_len;
+    return true;
+}
+
+pub fn sealOutgoing(buf: []u8, len: *usize) bool {
+    if (!tls_on) return true;
+    const idx = tls_index orelse return true;
+    const session = sessionAt(idx) orelse return true;
+    if (!session.ready or !session.write_app) return true;
+    if (tls_seal_from >= len.*) return true;
+    const nplain = len.* - tls_seal_from;
+    var copy: [write_cap]u8 = undefined;
+    if (nplain > copy.len) return false;
+    @memcpy(copy[0..nplain], buf[tls_seal_from..][0..nplain]);
+    var out_pos = tls_seal_from;
+    var in_pos: usize = 0;
+    while (in_pos < nplain) {
+        const take = @min(@as(usize, 4000), nplain - in_pos);
+        if (out_pos >= buf.len) return false;
+        const n = session.seal(copy[in_pos..][0..take], buf[out_pos..]) catch return false;
+        out_pos += n;
+        in_pos += take;
+    }
+    len.* = out_pos;
+    tls_seal_from = out_pos;
+    return true;
+}
+
+fn bumpTlsPhase(phase: *u8) void {
+    const idx = tls_index orelse return;
+    const session = sessionAt(idx) orelse return;
+    if (!session.ready) return;
+    if (phase.* == 1) phase.* = 4 else if (phase.* == 2) phase.* = 5;
+}
+
+pub fn adoptWs(gpa: std.mem.Allocator, slot: usize, path: []const u8) void {
+    if (ws_table.len == 0) {
+        ws_table = gpa.alloc(WsHold, max_dynamic_conns) catch return;
+        ws_gpa = gpa;
+        for (ws_table) |*hold| hold.* = .{};
+    }
+    if (slot >= ws_table.len) return;
+    const n = @min(path.len, ws_table[slot].path.len);
+    @memcpy(ws_table[slot].path[0..n], path[0..n]);
+    ws_table[slot].len = @intCast(n);
+    ws_table[slot].live = true;
+}
+
+fn wsPath(slot: usize) []const u8 {
+    if (slot >= ws_table.len or !ws_table[slot].live) return "/";
+    return ws_table[slot].path[0..ws_table[slot].len];
+}
+
+pub fn pumpWebSocket(slot: usize, rbuf: []u8, rlen: *usize, wbuf: []u8, wlen: *usize, handler: conn_mod.Handler) bool {
+    const step = ws.pump(rbuf, rlen, wbuf, wlen, wsPath(slot), handler);
+    return step.keep_open;
+}
+
 /// Classifies the first bytes on a connection, or feeds an HTTP/2 connection.
-/// HTTP/1.1 bytes stay in the caller buffer for `processBuffer`. `phase` is
-/// 0 until classified, then 1 (HTTP/1.1) or 2 (HTTP/2).
+/// `phase` is 0 until classified, then 1 (HTTP/1.1), 2 (HTTP/2), 4 (TLS HTTP/1.1),
+/// or 5 (TLS HTTP/2). Phase 5 is not the cleartext blast path. ALPN chooses the
+/// protocol; the HTTP/2 preface is still the first decrypted application data.
 pub fn classifyAndMaybeH2(
     gpa: std.mem.Allocator,
     phase: *u8,
@@ -577,7 +763,8 @@ pub fn classifyAndMaybeH2(
     body_buf: []u8,
 ) Inbound {
     _ = body_buf;
-    if (phase.* == 1) return .http1;
+    if (phase.* == 1 or phase.* == 4) return .http1;
+    if (phase.* == 6) return .http1;
     if (phase.* == 0) {
         if (c.rlen == 0) return .pending;
         switch (h2.classifyFirstBytes(bytes[0..c.rlen])) {
@@ -588,6 +775,7 @@ pub fn classifyAndMaybeH2(
             },
             .http1 => {
                 phase.* = 1;
+                bumpTlsPhase(phase);
                 return .http1;
             },
             .http2 => {
@@ -596,12 +784,13 @@ pub fn classifyAndMaybeH2(
                 conn.gpa = gpa;
                 h2_slot.* = conn;
                 phase.* = 2;
+                bumpTlsPhase(phase);
             },
         }
     }
     const conn = h2_slot.* orelse return .close;
     var tx = BufTx{ .fd = c.fd, .buf = wbuf, .len = &c.wlen, .off = &c.woff };
-    if (phase.* == 2 and conn.preface_got == 0) {
+    if ((phase.* == 2 or phase.* == 5) and conn.preface_got == 0) {
         conn.start(&tx) catch {
             c.close_after = true;
             return .close;
@@ -649,6 +838,7 @@ pub inline fn readAndProcessConn(
     h2_slot: *?*h2.Conn,
 ) bool {
     var dead = false;
+    const plain_at = c.rlen;
     var rslice = activeReadSlice(gpa, slot, c, b, stream_buf, stream_owner, limits);
     while (true) {
         if (c.rlen >= rslice.len) {
@@ -674,6 +864,13 @@ pub inline fn readAndProcessConn(
                 break;
             },
         }
+    }
+
+    if (!tlsUnwrap(slot, rslice, &c.rlen, plain_at, &b.wbuf, &c.wlen)) return false;
+    if (phase.* == 6) {
+        if (!pumpWebSocket(slot, rslice, &c.rlen, &b.wbuf, &c.wlen, handler)) c.close_after = true;
+        if (!sealOutgoing(&b.wbuf, &c.wlen)) return false;
+        return !dead and !c.close_after;
     }
 
     if (!dead or c.rlen > 0) {
@@ -710,6 +907,11 @@ pub inline fn readAndProcessConn(
         &ext_body,
     );
     if (!step.keep_open) c.close_after = true;
+    if (step.websocket) {
+        if (conn_mod.takeWebSocket()) |path| adoptWs(gpa, slot, path);
+        phase.* = 6;
+        if (c.rlen > 0 and !pumpWebSocket(slot, rslice, &c.rlen, &b.wbuf, &c.wlen, handler)) c.close_after = true;
+    }
     if (ext_body.len > 0) {
         ext.slice = ext_body;
         ext.off = 0;
@@ -724,10 +926,12 @@ pub inline fn readAndProcessConn(
         cleanupConnStream(gpa, slot, c, stream_owner);
     }
 
+    if (!sealOutgoing(&b.wbuf, &c.wlen)) return false;
     return !dead;
 }
 
 pub fn flushWrites(c: *ConnMeta, wbuf: *[write_cap]u8, ext: *ExtBody) bool {
+    if (!sealOutgoing(wbuf, &c.wlen)) return false;
     if (!c.has_ext_body) {
         while (c.woff < c.wlen) {
             const slice = wbuf[c.woff..c.wlen];
@@ -743,6 +947,28 @@ pub fn flushWrites(c: *ConnMeta, wbuf: *[write_cap]u8, ext: *ExtBody) bool {
         }
         c.woff = 0;
         c.wlen = 0;
+        tls_seal_from = 0;
+        return true;
+    }
+
+    if (tls_on) {
+        while (c.woff < c.wlen) {
+            const slice = wbuf[c.woff..c.wlen];
+            const rc = posix.system.write(c.fd, slice.ptr, slice.len);
+            switch (posix.errno(rc)) {
+                .SUCCESS => c.woff += @intCast(rc),
+                .INTR => continue,
+                .AGAIN => return true,
+                else => return false,
+            }
+        }
+        if (!writeSealedExt(c, ext)) return false;
+        c.woff = 0;
+        c.wlen = 0;
+        tls_seal_from = 0;
+        ext.slice = "";
+        ext.off = 0;
+        c.has_ext_body = false;
         return true;
     }
 
@@ -780,9 +1006,32 @@ pub fn flushWrites(c: *ConnMeta, wbuf: *[write_cap]u8, ext: *ExtBody) bool {
     }
     c.woff = 0;
     c.wlen = 0;
+    tls_seal_from = 0;
     ext.slice = "";
     ext.off = 0;
     c.has_ext_body = false;
+    return true;
+}
+
+fn writeSealedExt(c: *ConnMeta, ext: *ExtBody) bool {
+    const idx = tls_index orelse return false;
+    const session = sessionAt(idx) orelse return false;
+    var rec: [4096]u8 = undefined;
+    while (ext.off < ext.slice.len) {
+        const take = @min(@as(usize, 4000), ext.slice.len - ext.off);
+        const n = session.seal(ext.slice[ext.off..][0..take], &rec) catch return false;
+        var sent: usize = 0;
+        while (sent < n) {
+            const rc = posix.system.write(c.fd, rec[sent..].ptr, n - sent);
+            switch (posix.errno(rc)) {
+                .SUCCESS => sent += @intCast(rc),
+                .INTR => continue,
+                .AGAIN => return sent == 0,
+                else => return false,
+            }
+        }
+        ext.off += take;
+    }
     return true;
 }
 
@@ -943,7 +1192,7 @@ pub const UdpSlot = struct {
                 return;
             }
             if (!isNewInitial(dgram)) return;
-            conn = self.spawn(&srv.http3_identity) orelse return;
+            conn = self.spawn(&srv.http3_identity, srv.limits.http3_retry) orelse return;
             _ = self.remember(conn.?, dcid);
         }
         self.finishConn(srv, conn.?, dgram, src, slen, reply, copy, plain);
@@ -978,13 +1227,21 @@ pub const UdpSlot = struct {
             self.unlock();
             return;
         }
+        const src_addr = addrBits(src);
+        const on_path = c.path.verified and src_addr == c.path.addr and src.port == c.path.port;
         var total: usize = flight;
-        if ((dgram[0] & 0x80) == 0 and c.handshake_done) {
+        if ((dgram[0] & 0x80) == 0 and c.handshake_done and on_path) {
             total += replyApplication(c, dgram, srv, flight, reply, copy, plain);
+        }
+        if (c.early_plain_len > 0 and c.handshake_done and on_path) {
+            const early = c.early_plain[0..c.early_plain_len];
+            total += replyPayload(c, early, srv, total, reply);
+            c.early_plain_len = 0;
         }
         self.lock();
         _ = self.remember(c, &c.local_cid);
         if (c.original_dcid.len != 0) _ = self.remember(c, c.original_dcid.slice());
+        if (c.extra_cid_set) _ = self.remember(c, &c.extra_cid);
         // A finished response leaves the connection in place so the next datagram
         // on this connection id can carry another request. Discard, idle expiry,
         // and server stop are what free the slot.
@@ -1006,6 +1263,11 @@ pub const UdpSlot = struct {
         const opened = quic.openShortPayload(copy[0..dgram.len], 8, c.levels[2].client, plain) catch return 0;
         const payload = plain[0..opened.payload_len];
         if (quic.closesConnection(payload)) c.discard = true;
+        return replyPayload(c, payload, srv, at, reply);
+    }
+
+    fn replyPayload(c: *quic.QuicConn, payload: []const u8, srv: *Server, at: usize, reply: []u8) usize {
+        if (!c.levels[2].installed or c.peer_cid_count == 0 or at >= reply.len) return 0;
         var frames: [8192]u8 = undefined;
         const framed = h3.serve(c, srv.limits, payload, srv.handler, &frames) catch return 0;
         if (framed == 0) return 0;
@@ -1040,7 +1302,7 @@ pub const UdpSlot = struct {
         }
     }
 
-    fn spawn(self: *UdpSlot, identity: *const quic_tls.Identity) ?*quic.QuicConn {
+    fn spawn(self: *UdpSlot, identity: *const quic_tls.Identity, retry: bool) ?*quic.QuicConn {
         const idx = self.freeSlot() orelse blk: {
             // Full: a sweep may free the slots of clients that left without a CONNECTION_CLOSE.
             self.sweepIdle(monotonicMs());
@@ -1064,6 +1326,7 @@ pub const UdpSlot = struct {
             self.returnSlot(idx);
             return null;
         };
+        conn.want_retry = retry;
         conn.slot = idx;
         self.conns[idx] = conn;
         _ = self.remember(conn, rnd[0..8]);
@@ -1290,7 +1553,7 @@ fn dispatch(self: *UdpSlot, srv: *Server, dgram: []const u8, src: posix.sockaddr
                 _ = std.c.pthread_mutex_unlock(&self.map_mu);
                 return;
             }
-            conn = self.spawn(&srv.http3_identity) orelse {
+            conn = self.spawn(&srv.http3_identity, srv.limits.http3_retry) orelse {
                 _ = std.c.pthread_mutex_unlock(&self.map_mu);
                 return;
             };

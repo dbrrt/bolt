@@ -38,16 +38,16 @@ pub fn main() !void {
 }
 ```
 
-That server answers HTTP/1.1 and HTTP/2. A certificate adds HTTP/3. `.grpc = true` adds gRPC.
+That server answers HTTP/1.1 and HTTP/2. A certificate adds HTTP/3. `.tls = true` adds TLS 1.3 on TCP. `.grpc = true` adds gRPC.
 
 ## Why bolt
 
 - **One handler, four protocols.** HTTP/1.1 and HTTP/2 share the TCP port. HTTP/3 takes the same port over UDP. gRPC rides on HTTP/2 and HTTP/3.
-- **QUIC and TLS 1.3 in Zig.** HTTP/3 runs on `std.crypto`. No OpenSSL, no quiche, nothing to link but libc.
+- **QUIC and TLS 1.3 in Zig.** HTTP/3 and TLS on TCP run on `std.crypto`. No OpenSSL, no quiche, nothing to link but libc.
 - **Fast on every protocol.** 1.4 M requests per second on pipelined HTTP/1.1 and multiplexed HTTP/2. 3.4× grpc-go on multiplexed gRPC. 3× quic-go on QUIC handshakes. [Numbers below](#benchmarks).
 - **Strict.** Smuggled and ambiguous requests are rejected before your handler runs. The [constitution](constitution.md) blocks any speedup that skips validation.
 - **Preallocated.** Each worker allocates its connections and buffers up front, and a request that fits them allocates nothing. io_uring on Linux, kqueue on macOS, one worker per core.
-- **Small.** HPACK, QPACK, QUIC, TLS 1.3, and protobuf in 12,000 lines of Zig. 97 tests.
+- **Small.** HPACK, QPACK, QUIC, TLS 1.3, and protobuf in 12,000 lines of Zig. 110 tests.
 
 ## Benchmarks
 
@@ -133,7 +133,7 @@ A checkout can use `.bolt = .{ .path = "../bolt" }` instead of a fetch.
 
 ## Usage
 
-Middleware runs before every route. `.grpc = true` makes `req.body` the bytes of one unary message, and a missing `grpc-status` is sent as 0.
+Middleware runs before every route. `.grpc = true` makes `req.body` the bytes of one message. `resp.setGrpcMessages` sends an ordered list and one trailer; a missing `grpc-status` is 0. `.tls = true` with `tls_cert_pem` and `tls_key_pem` serves TLS 1.3, and ALPN `h2` selects HTTP/2. `resp.setStream` writes the body in chunks. `resp.acceptWebSocket` completes an HTTP/1.1 upgrade. `http3_retry` answers the first Initial with Retry. A 0-RTT packet is delivered once after the handshake, and a new path waits for `PATH_RESPONSE`.
 
 ```zig
 const bolt = @import("bolt");
@@ -173,7 +173,7 @@ The [guide](https://dbrrt.github.io/bolt/docs/) covers HTTP/3, protobuf, caching
 
 ## Under the hood
 
-The build links libc for sockets, kqueue, and pthreads. It links no C TLS or QUIC library. HTTP/3 uses `std.crypto`: X25519, AES-128-GCM, ChaCha20-Poly1305, and an ECDSA P-256 certificate.
+The build links libc for sockets, kqueue, and pthreads. It links no C TLS or QUIC library. HTTP/3 and TLS on TCP use `std.crypto`: X25519, AES-128-GCM, ChaCha20-Poly1305, and an ECDSA P-256 certificate.
 
 `Server` starts one worker per CPU, up to 128, and workers call the sockets directly. The backend is io_uring on Linux (poll if the ring does not open), kqueue on macOS, and poll elsewhere. TCP listeners set `SO_REUSEPORT`. Linux gives each worker its own HTTP/3 UDP socket. macOS keeps one and hands handshakes to other threads.
 
@@ -183,10 +183,6 @@ Each worker preallocates 512 connections, 16 KiB to read and 16 KiB to write, an
 
 v0.0.2. The API will change.
 
-- **No TLS on TCP.** HTTP/1.1 and HTTP/2 are cleartext, and HTTP/2 is prior knowledge only. Terminate TLS in front, or use HTTP/3.
-- **Unary gRPC only.** No streaming calls.
-- **Buffered bodies.** No WebSocket, no streamed response. A request body is capped at 1 MiB by default.
-- **Minimal QUIC.** No 0-RTT, Retry, or connection migration.
 - **Linux and macOS.** Other systems fall back to poll.
 
 ## Build from source

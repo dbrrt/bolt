@@ -11,6 +11,8 @@ const qpack = @import("qpack.zig");
 const quic = @import("quic.zig");
 const quic_tls = @import("quic_tls.zig");
 const transport = @import("transport.zig");
+const tls_mod = @import("tls.zig");
+const ws_mod = @import("ws.zig");
 
 const large_static_asset = [_]u8{'A'} ** 65536;
 
@@ -1778,7 +1780,7 @@ test "HTTP/3 refuses a handshake that does not authenticate and an ALPN other th
     try std.testing.expectEqualStrings(conn.plaintext_body, reply_body[0..parsed.body_len]);
 }
 
-test "HTTP/3 discards 0-RTT, closes on a path change, and drops an idle handshake" {
+test "HTTP/3 discards 0-RTT, probes a path change, and drops an idle handshake" {
     const id = try quic_tls.loadIdentity(h3_fixture.cert_pem, h3_fixture.key_pem);
     const local = [_]u8{ 5, 5, 5, 5, 5, 5, 5, 5 };
     const client_cid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -1819,12 +1821,30 @@ test "HTTP/3 discards 0-RTT, closes on a path change, and drops an idle handshak
 
     var moved = [_]u8{0x41} ++ client_cid ++ [_]u8{ 0, 1, 2, 3 };
     const other = quic.Source{ .addr = source.addr, .port = source.port + 1 };
-    const closed = try quic.recvDatagram(slot, other, &moved, &out);
-    try std.testing.expect(closed > 0);
-    try std.testing.expect(slot.closed);
-    try std.testing.expect(slot.discard);
-    try expectQuicClose(out[0..closed], original, &client);
+    const probed = try quic.recvDatagram(slot, other, &moved, &out);
+    try std.testing.expect(probed > 0);
+    try std.testing.expect(!slot.closed);
+    try std.testing.expect(!slot.discard);
+    try std.testing.expect(slot.probe_pending);
+    try std.testing.expect(slot.extra_cid_set);
+    try std.testing.expectEqual(source.port, slot.path.port);
     try std.testing.expectEqual(@as(u64, 4), slot.streams[0].recv_off);
+    var response = [_]u8{0x1b} ++ slot.probe_data;
+    const app = quic_tls.quicKeys(client.client_app_secret, client.suite);
+    var pkt: [256]u8 = undefined;
+    const pn = try quic.writeShortPacket(&pkt, &local, &response, app, 0);
+    _ = try quic.recvDatagram(slot, other, pkt[0..pn], &out);
+    try std.testing.expect(!slot.probe_pending);
+    try std.testing.expectEqual(other.port, slot.path.port);
+    response[1] ^= 0xff;
+    slot.probe_pending = true;
+    slot.probe_addr = other.addr;
+    slot.probe_port = source.port;
+    slot.path.port = source.port;
+    const mismatch = try quic.writeShortPacket(&pkt, &local, &response, app, 1);
+    _ = try quic.recvDatagram(slot, .{ .addr = other.addr, .port = source.port }, pkt[0..mismatch], &out);
+    try std.testing.expect(slot.probe_pending);
+    try std.testing.expectEqual(source.port, slot.path.port);
 
     const idle = try bootQuic(&id, local);
     defer quic.destroy(std.testing.allocator, idle);
@@ -2341,4 +2361,190 @@ test "gRPC refusals skip the handler and HTTP/1.1 stays HTTP/1.1" {
     };
     try std.testing.expect(srv.bound_lfd >= 0);
     try std.testing.expect(srv.udp_fd < 0);
+}
+
+test "gRPC server stream sends each message and one trailer" {
+    const Stream = struct {
+        var calls: usize = 0;
+        fn two(_: *const conn.Request, resp: *conn.Response) void {
+            calls += 1;
+            resp.setGrpcMessages(&.{ "ab", "cd" });
+        }
+        fn many(_: *const conn.Request, resp: *conn.Response) void {
+            calls += 1;
+            var msgs: [33][]const u8 = undefined;
+            for (&msgs) |*msg| msg.* = "x";
+            resp.setGrpcMessages(&msgs);
+        }
+        fn unary(_: *const conn.Request, resp: *conn.Response) void {
+            calls += 1;
+            resp.body = "nope";
+        }
+    };
+    const limits: conn.Limits = .{ .grpc = true, .max_body_len = 64 };
+    var framed: [16]u8 = undefined;
+    const flen = frameGrpc(&framed, 0, 1, "z");
+    var wire: [1024]u8 = undefined;
+    const n = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0..flen]);
+    var out: [4096]u8 = undefined;
+    Stream.calls = 0;
+    const got = try h2Serve(wire[0..n], limits, Stream.two, &out);
+    try std.testing.expectEqual(@as(usize, 1), Stream.calls);
+    var data: [64]u8 = undefined;
+    var heads: [4][]const u8 = undefined;
+    const parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(usize, 2), parts.headers);
+    try std.testing.expectEqual(@as(u8, 0), data[0]);
+    try std.testing.expectEqualStrings("ab", data[5..7]);
+    try std.testing.expectEqualStrings("cd", data[12..14]);
+    try std.testing.expectEqual(@as(u8, '0'), trailerValue(heads[1], "grpc-status").?);
+
+    Stream.calls = 0;
+    const over = try h2Serve(wire[0..n], limits, Stream.many, &out);
+    try std.testing.expectEqual(@as(usize, 1), Stream.calls);
+    const over_parts = h2Parts(over.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(usize, 0), over_parts.data_len);
+    try std.testing.expectEqual(@as(u8, '8'), trailerValue(heads[1], "grpc-status").?);
+
+    var twice: [16]u8 = undefined;
+    var tn: usize = frameGrpc(twice[0..], 0, 1, "a");
+    tn += frameGrpc(twice[tn..], 0, 1, "b");
+    const rn = h2Post(&wire, "/Echo/Once", "application/grpc", true, twice[0..tn]);
+    Stream.calls = 0;
+    const skipped = try h2Serve(wire[0..rn], limits, Stream.unary, &out);
+    try std.testing.expectEqual(@as(usize, 0), Stream.calls);
+    const skip_parts = h2Parts(skipped.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(usize, 0), skip_parts.data_len);
+    try std.testing.expect(std.mem.find(u8, heads[1], "13") != null);
+}
+
+test "HTTP/2 writes each setStream chunk as DATA" {
+    const Chunks = struct {
+        fn handle(_: *const conn.Request, resp: *conn.Response) void {
+            resp.setStream(&.{ "ab", "cd" }) catch {};
+        }
+    };
+    var built: [512]u8 = undefined;
+    const n = h2Get(&built, "GET", "/plain", "localhost", &.{}, 1, true);
+    var out: [4096]u8 = undefined;
+    const got = try h2Serve(built[0..n], .{}, Chunks.handle, &out);
+    var data: [32]u8 = undefined;
+    var heads: [4][]const u8 = undefined;
+    const parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expectEqualStrings("abcd", data[0..parts.data_len]);
+}
+
+test "websocket upgrade echoes a masked text frame" {
+    const Ws = struct {
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            if (req.header("sec-websocket-key")) |key| {
+                resp.acceptWebSocket(key) catch {};
+                return;
+            }
+            resp.body = req.body;
+        }
+    };
+    const req = "GET /chat HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    var rbuf: [256]u8 = undefined;
+    @memcpy(rbuf[0..req.len], req);
+    var rlen: usize = req.len;
+    var wbuf: [512]u8 = undefined;
+    var wlen: usize = 0;
+    var body: [64]u8 = undefined;
+    var sent = false;
+    var ext: []const u8 = "";
+    const step = conn.processBuffer(&rbuf, &rlen, &wbuf, &wlen, &body, .{}, Ws.handle, false, &sent, &ext);
+    try std.testing.expect(step.websocket);
+    try std.testing.expect(std.mem.find(u8, wbuf[0..wlen], "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != null);
+    const path = conn.takeWebSocket().?;
+    const mask = [_]u8{ 1, 2, 3, 4 };
+    rbuf[0] = 0x81;
+    rbuf[1] = 0x82;
+    @memcpy(rbuf[2..6], &mask);
+    rbuf[6] = 'h' ^ mask[0];
+    rbuf[7] = 'i' ^ mask[1];
+    rlen = 8;
+    wlen = 0;
+    const pumped = ws_mod.pump(&rbuf, &rlen, &wbuf, &wlen, path, Ws.handle);
+    try std.testing.expect(pumped.keep_open);
+    try std.testing.expectEqual(@as(u8, 0x81), wbuf[0]);
+    try std.testing.expectEqualStrings("hi", wbuf[2..4]);
+}
+
+fn tlsReadPush(fd: posix.fd_t, client: *tls_mod.Session, plain: []u8, plain_len: *usize) !void {
+    var rec: [4096]u8 = undefined;
+    var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+    const ready = posix.poll(&pfd, 1000) catch return error.Poll;
+    if (ready == 0) return error.Timeout;
+    const rc = posix.system.read(fd, &rec, rec.len);
+    if (posix.errno(rc) != .SUCCESS) return error.Read;
+    const n: usize = @intCast(rc);
+    if (n == 0) return error.Read;
+    var flight: [4096]u8 = undefined;
+    const pushed = try client.push(rec[0..n], &flight, plain[plain_len.*..]);
+    plain_len.* += pushed.plain_len;
+    if (pushed.written > 0) try writeAllFd(fd, flight[0..pushed.written]);
+}
+
+test "TLS listen rejects a bad certificate and serves HTTP/1.1 and HTTP/2" {
+    var bad = server.Server.init("127.0.0.1", 0, testHandler, .{ .tls = true, .tls_cert_pem = "nope", .tls_key_pem = "nope" });
+    try std.testing.expectError(error.Crypto, bad.listen());
+    try std.testing.expect(bad.bound_lfd < 0);
+
+    var srv = server.Server.init("127.0.0.1", 0, testHandler, .{
+        .workers = 1,
+        .tls = true,
+        .tls_cert_pem = h3_fixture.cert_pem,
+        .tls_key_pem = h3_fixture.key_pem,
+    });
+    try srv.listen();
+    const port = std.mem.bigToNative(u16, srv.bound_addr.port);
+    const th = try std.Thread.spawn(.{}, runTestServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    const fd = try tcpConnect(port);
+    defer _ = posix.system.close(fd);
+    var client = try tls_mod.Session.initClient([_]u8{0x11} ** 32, [_]u8{0x21} ** 32, .http1);
+    var hello: [512]u8 = undefined;
+    const hn = try client.clientHello(&hello);
+    try writeAllFd(fd, hello[0..hn]);
+    var plain: [2048]u8 = undefined;
+    var pn: usize = 0;
+    var sent = false;
+    var turns: u8 = 0;
+    while (turns < 8 and std.mem.find(u8, plain[0..pn], conn.plaintext_body) == null) : (turns += 1) {
+        try tlsReadPush(fd, &client, &plain, &pn);
+        if (client.ready and !sent) {
+            var sealed: [512]u8 = undefined;
+            const req = "GET /plaintext HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            const sn = try client.seal(req, &sealed);
+            try writeAllFd(fd, sealed[0..sn]);
+            sent = true;
+        }
+    }
+    try std.testing.expect(std.mem.find(u8, plain[0..pn], conn.plaintext_body) != null);
+
+    const fd2 = try tcpConnect(port);
+    defer _ = posix.system.close(fd2);
+    var h2client = try tls_mod.Session.initClient([_]u8{0x12} ** 32, [_]u8{0x22} ** 32, .h2);
+    const hn2 = try h2client.clientHello(&hello);
+    try writeAllFd(fd2, hello[0..hn2]);
+    pn = 0;
+    sent = false;
+    turns = 0;
+    while (turns < 8 and std.mem.find(u8, plain[0..pn], conn.plaintext_body) == null) : (turns += 1) {
+        try tlsReadPush(fd2, &h2client, &plain, &pn);
+        if (h2client.ready and !sent) {
+            var built: [512]u8 = undefined;
+            const bn = h2Get(&built, "GET", "/plaintext", "localhost", &.{}, 1, true);
+            var sealed: [1024]u8 = undefined;
+            const sn = try h2client.seal(built[0..bn], &sealed);
+            try writeAllFd(fd2, sealed[0..sn]);
+            sent = true;
+        }
+    }
+    try std.testing.expect(std.mem.find(u8, plain[0..pn], conn.plaintext_body) != null);
 }

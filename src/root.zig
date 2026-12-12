@@ -17,6 +17,8 @@ pub const hpack = @import("hpack.zig");
 pub const h2 = @import("h2.zig");
 pub const quic = @import("quic.zig");
 pub const quic_tls = @import("quic_tls.zig");
+pub const tls = @import("tls.zig");
+pub const ws = @import("ws.zig");
 pub const qpack = @import("qpack.zig");
 pub const h3 = @import("h3.zig");
 pub const protobuf = @import("protobuf.zig");
@@ -89,6 +91,8 @@ test {
     _ = conformance;
     _ = quic;
     _ = quic_tls;
+    _ = tls;
+    _ = ws;
     _ = qpack;
     _ = h3;
     _ = @import("grpc.zig");

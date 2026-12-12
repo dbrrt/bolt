@@ -57,6 +57,14 @@ pub const Limits = struct {
     http3_cert_pem: []const u8 = "",
     /// Caller-owned PEM. Required when `http3` is true. Must match the certificate.
     http3_key_pem: []const u8 = "",
+    /// `false` means an Initial with an empty token runs the handshake. `true` answers with Retry first.
+    http3_retry: bool = false,
+    /// `false` means HTTP/1.1 and HTTP/2 stay cleartext. Does not use the HTTP/3 certificate fields.
+    tls: bool = false,
+    /// Caller-owned PEM. Required when `tls` is true. ECDSA P-256. Parsed in `listen`.
+    tls_cert_pem: []const u8 = "",
+    /// Caller-owned PEM. Required when `tls` is true. Must match `tls_cert_pem`.
+    tls_key_pem: []const u8 = "",
     /// `false` means HTTP/2 and HTTP/3 do not decode a gRPC message. Does not bind a socket.
     grpc: bool = false,
 
@@ -149,9 +157,10 @@ pub fn processBuffer(
     use_fast_routes: bool,
     sent_continue: *bool,
     ext_body_out: *[]const u8,
-) struct { keep_open: bool, need_more: bool } {
+) struct { keep_open: bool, need_more: bool, websocket: bool } {
     var cursor: usize = 0;
     var keep_open = true;
+    var websocket = false;
     var scratch_resp_body: [512]u8 = undefined;
 
     while (cursor < rlen.*) {
@@ -371,6 +380,12 @@ pub fn processBuffer(
                     wlen.* += serialized;
                     cursor += total_consumed;
                     sent_continue.* = false;
+                    if (resp.websocket) {
+                        noteWebSocket(req.path());
+                        websocket = true;
+                        keep_open = true;
+                        break;
+                    }
 
                     if (!req.keep_alive or resp.close) {
                         keep_open = false;
@@ -412,7 +427,25 @@ pub fn processBuffer(
         rlen.* = remain;
     }
 
-    return .{ .keep_open = keep_open, .need_more = keep_open and rlen.* < rbuf.len };
+    return .{ .keep_open = keep_open, .need_more = keep_open and rlen.* < rbuf.len, .websocket = websocket };
+}
+
+threadlocal var pending_ws_path: [256]u8 = undefined;
+threadlocal var pending_ws_len: usize = 0;
+threadlocal var pending_ws: bool = false;
+
+fn noteWebSocket(path: []const u8) void {
+    const n = @min(path.len, pending_ws_path.len);
+    @memcpy(pending_ws_path[0..n], path[0..n]);
+    pending_ws_len = n;
+    pending_ws = true;
+}
+
+/// Path saved by the upgrade that just finished. One shot.
+pub fn takeWebSocket() ?[]const u8 {
+    if (!pending_ws) return null;
+    pending_ws = false;
+    return pending_ws_path[0..pending_ws_len];
 }
 
 const host_colon_space_lower: u32 = @bitCast([4]u8{ 'o', 's', 't', ':' });

@@ -2,6 +2,10 @@ const std = @import("std");
 const parse = @import("parse.zig");
 
 pub const max_extra_headers = 32;
+pub const max_grpc_messages = 32;
+pub const max_stream_chunks = 8;
+
+const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 pub const Response = struct {
     status: u16 = 200,
@@ -11,7 +15,22 @@ pub const Response = struct {
     close: bool = false,
     chunked: bool = false,
     overflowed_headers: bool = false,
-    scratch: []u8,
+    scratch: []u8 = "",
+    /// `acceptWebSocket` switched this response to status 101.
+    websocket: bool = false,
+    /// `setStream` keeps the chunks separate. `chunked` is also set.
+    streaming: bool = false,
+    stream_chunks: [max_stream_chunks][]const u8 = undefined,
+    stream_count: u8 = 0,
+    /// `setGrpcMessages` built a framed response list.
+    grpc_stream: bool = false,
+    /// More than 32 messages, or the framed bytes do not fit. Trailer status 8.
+    grpc_overflow: bool = false,
+    grpc_framed: []const u8 = "",
+    grpc_count: u8 = 0,
+    /// Connection body buffer. The handler fills it; slices must not alias it.
+    grpc_buf: []u8 = "",
+    grpc_cap: usize = 0,
 
     /// Sets every field except `headers_buf`, which stays uninitialised until `setHeader`.
     pub inline fn reset(self: *Response, scratch: []u8) void {
@@ -22,6 +41,15 @@ pub const Response = struct {
         self.chunked = false;
         self.overflowed_headers = false;
         self.scratch = scratch;
+        self.websocket = false;
+        self.streaming = false;
+        self.stream_count = 0;
+        self.grpc_stream = false;
+        self.grpc_overflow = false;
+        self.grpc_framed = "";
+        self.grpc_count = 0;
+        self.grpc_buf = "";
+        self.grpc_cap = 0;
     }
 
     pub fn setHeader(self: *Response, name: []const u8, value: []const u8) error{TooManyHeaders}!void {
@@ -82,8 +110,84 @@ pub const Response = struct {
         const n = encodeChunked(self.scratch, chunks) orelse return error.NoSpaceLeft;
         self.body = self.scratch[0..n];
         self.chunked = true;
+        self.streaming = false;
+    }
+
+    /// Sends `chunks` as HTTP/1.1 chunked encoding, or as separate DATA frames on HTTP/2 and HTTP/3.
+    /// The slices stay caller-owned. More than 8 chunks is `error.NoSpaceLeft`.
+    pub fn setStream(self: *Response, chunks: []const []const u8) error{NoSpaceLeft}!void {
+        if (chunks.len > max_stream_chunks) return error.NoSpaceLeft;
+        for (chunks, 0..) |chunk, i| self.stream_chunks[i] = chunk;
+        self.stream_count = @intCast(chunks.len);
+        self.streaming = true;
+        self.chunked = true;
+        self.body = "";
+    }
+
+    /// One request, many response messages. An empty list is a stream of zero messages.
+    /// Over 32 messages, over `grpc_cap` of payload, or a slice that aliases `grpc_buf` sets `grpc_overflow`.
+    pub fn setGrpcMessages(self: *Response, messages: []const []const u8) void {
+        self.grpc_stream = true;
+        self.grpc_overflow = false;
+        self.grpc_framed = "";
+        self.grpc_count = 0;
+        if (messages.len > max_grpc_messages) {
+            self.grpc_overflow = true;
+            return;
+        }
+        var total: usize = 0;
+        for (messages) |msg| {
+            if (aliases(msg, self.grpc_buf)) {
+                self.grpc_overflow = true;
+                return;
+            }
+            total +|= msg.len;
+        }
+        const framed = total +| (messages.len * 5);
+        if (total > self.grpc_cap or framed > self.grpc_buf.len) {
+            self.grpc_overflow = true;
+            return;
+        }
+        var pos: usize = 0;
+        for (messages) |msg| {
+            self.grpc_buf[pos] = 0;
+            std.mem.writeInt(u32, self.grpc_buf[pos + 1 ..][0..4], @intCast(msg.len), .big);
+            pos += 5;
+            if (msg.len > 0) {
+                @memcpy(self.grpc_buf[pos..][0..msg.len], msg);
+                pos += msg.len;
+            }
+        }
+        self.grpc_framed = self.grpc_buf[0..pos];
+        self.grpc_count = @intCast(messages.len);
+    }
+
+    /// HTTP/1.1 WebSocket upgrade. `key` is `Sec-WebSocket-Key`. The accept value lives in `scratch`.
+    pub fn acceptWebSocket(self: *Response, key: []const u8) error{ BadKey, TooManyHeaders }!void {
+        if (self.scratch.len < 28 or key.len == 0 or key.len > 128) return error.BadKey;
+        var sum: [20]u8 = undefined;
+        var hasher = std.crypto.hash.Sha1.init(.{});
+        hasher.update(key);
+        hasher.update(ws_guid);
+        hasher.final(&sum);
+        const accept = std.base64.standard.Encoder.encode(self.scratch[0..28], &sum);
+        try self.setHeader("upgrade", "websocket");
+        try self.setHeader("connection", "Upgrade");
+        try self.setHeader("sec-websocket-accept", self.scratch[0..accept.len]);
+        self.status = 101;
+        self.websocket = true;
+        self.body = "";
+        self.chunked = false;
+        self.streaming = false;
     }
 };
+
+fn aliases(msg: []const u8, buf: []u8) bool {
+    if (msg.len == 0 or buf.len == 0) return false;
+    const a = @intFromPtr(msg.ptr);
+    const b = @intFromPtr(buf.ptr);
+    return a < b + buf.len and b < a + msg.len;
+}
 
 pub const resp_100_continue = "HTTP/1.1 100 Continue\r\n\r\n";
 
@@ -167,6 +271,12 @@ pub fn serializeResponse(
         pos += 2;
     }
 
+    if (resp.websocket) {
+        if (pos + 4 > dst.len) return null;
+        @memcpy(dst[pos..][0..4], "\r\n\r\n");
+        return pos + 4;
+    }
+
     if (resp.chunked) {
         const te_chunked = "transfer-encoding: chunked";
         if (pos + te_chunked.len > dst.len) return null;
@@ -189,6 +299,12 @@ pub fn serializeResponse(
         if (pos + 4 > dst.len) return null;
         @memcpy(dst[pos..][0..4], "\r\n\r\n");
         pos += 4;
+    }
+
+    if (resp.streaming) {
+        if (is_head_method) return pos;
+        const n = encodeChunked(dst[pos..], resp.stream_chunks[0..resp.stream_count]) orelse return null;
+        return pos + n;
     }
 
     if (!is_head_method and resp.body.len > 0) {
@@ -293,6 +409,7 @@ pub inline fn writeStatusLine(dst: []u8, status: u16) ?usize {
 
 inline fn statusLineWire(status: u16) ?[]const u8 {
     return switch (status) {
+        101 => "HTTP/1.1 101 Switching Protocols\r\n",
         200 => "HTTP/1.1 200 OK\r\n",
         201 => "HTTP/1.1 201 Created\r\n",
         202 => "HTTP/1.1 202 Accepted\r\n",
@@ -514,4 +631,59 @@ test "cache and notModified answer 304 when the tag matches" {
     try std.testing.expect(std.mem.find(u8, bytes, "HTTP/1.1 304 Not Modified\r\n") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "content-length: 0\r\n") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "Hello, World!") == null);
+}
+
+test "setStream writes chunked encoding without joining the slices first" {
+    var scratch: [32]u8 = undefined;
+    var resp: Response = .{ .scratch = &scratch };
+    try resp.setStream(&.{ "hello", "", "!" });
+    try std.testing.expect(resp.streaming);
+    try std.testing.expectEqualStrings("", resp.body);
+    var wire: [128]u8 = undefined;
+    const n = serializeResponse(&wire, &resp, false, true).?;
+    const bytes = wire[0..n];
+    try std.testing.expect(std.mem.find(u8, bytes, "transfer-encoding: chunked\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "5\r\nhello\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, bytes, "1\r\n!\r\n0\r\n\r\n"));
+    try std.testing.expectError(error.NoSpaceLeft, resp.setStream(&.{ "", "", "", "", "", "", "", "", "" }));
+}
+
+test "acceptWebSocket matches the RFC 6455 accept value" {
+    var scratch: [64]u8 = undefined;
+    var resp: Response = .{ .scratch = &scratch };
+    try resp.acceptWebSocket("dGhlIHNhbXBsZSBub25jZQ==");
+    try std.testing.expect(resp.websocket);
+    try std.testing.expectEqual(@as(u16, 101), resp.status);
+    try std.testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", resp.headers_buf[2].value);
+    var wire: [256]u8 = undefined;
+    const n = serializeResponse(&wire, &resp, false, true).?;
+    const bytes = wire[0..n];
+    try std.testing.expect(std.mem.startsWith(u8, bytes, "HTTP/1.1 101 Switching Protocols\r\n"));
+    try std.testing.expect(std.mem.find(u8, bytes, "content-length:") == null);
+    try std.testing.expect(std.mem.endsWith(u8, bytes, "\r\n\r\n"));
+}
+
+test "setGrpcMessages frames a list and refuses an alias or a 33rd message" {
+    var scratch: [32]u8 = undefined;
+    var store: [128]u8 = undefined;
+    var resp: Response = .{ .scratch = &scratch };
+    resp.grpc_buf = &store;
+    resp.grpc_cap = 64;
+    resp.setGrpcMessages(&.{ "ab", "cd" });
+    try std.testing.expect(resp.grpc_stream);
+    try std.testing.expect(!resp.grpc_overflow);
+    try std.testing.expectEqual(@as(u8, 2), resp.grpc_count);
+    try std.testing.expectEqual(@as(u8, 0), resp.grpc_framed[0]);
+    try std.testing.expectEqualStrings("ab", resp.grpc_framed[5..7]);
+    resp.setGrpcMessages(&.{store[0..1]});
+    try std.testing.expect(resp.grpc_overflow);
+    var many: [33][]const u8 = undefined;
+    for (&many) |*msg| msg.* = "x";
+    resp.setGrpcMessages(&many);
+    try std.testing.expect(resp.grpc_overflow);
+    try std.testing.expectEqual(@as(usize, 0), resp.grpc_framed.len);
+    resp.setGrpcMessages(&.{});
+    try std.testing.expect(resp.grpc_stream);
+    try std.testing.expect(!resp.grpc_overflow);
+    try std.testing.expectEqual(@as(usize, 0), resp.grpc_framed.len);
 }
