@@ -102,7 +102,7 @@ fn drive(
     };
 }
 
-test "US1: single and reused-connection plaintext, HEAD, and Connection: close" {
+test "single and reused-connection plaintext, HEAD, and Connection: close" {
     var out: [4096]u8 = undefined;
 
     // Two keep-alive requests in sequence
@@ -132,7 +132,7 @@ test "US1: single and reused-connection plaintext, HEAD, and Connection: close" 
     try std.testing.expect(std.mem.find(u8, res_close.written, "{\"message\"") == null);
 }
 
-test "US2 & SC-007: malformed/smuggled requests are rejected and never parse leftover bytes" {
+test "malformed and smuggled requests are rejected and never parse leftover bytes" {
     var out: [4096]u8 = undefined;
 
     // Disagreeing Content-Length followed by a smuggled GET
@@ -175,7 +175,7 @@ test "US2 & SC-007: malformed/smuggled requests are rejected and never parse lef
     try std.testing.expect(std.mem.find(u8, r4.written, "HTTP/1.1 400 Bad Request") != null);
 }
 
-test "US3 & Edge cases: exact header/body limits, Expect: 100-continue, HTTP/1.0, 405" {
+test "exact header and body limits, Expect: 100-continue, HTTP/1.0, and 405" {
     var out: [4096]u8 = undefined;
 
     // Header limit boundary: 64 bytes exact passes, 65 bytes fails with 431
@@ -228,7 +228,7 @@ fn runTestServer(srv: *server.Server) void {
     srv.run() catch {};
 }
 
-test "FR-014: incomplete request is closed after idle_timeout_ms without sending a response" {
+test "incomplete request is closed after idle_timeout_ms without sending a response" {
     const port: u16 = 19190;
     var srv = server.Server.init("127.0.0.1", port, testHandler, .{
         .idle_timeout_ms = 50,
@@ -270,7 +270,7 @@ test "FR-014: incomplete request is closed after idle_timeout_ms without sending
     th.join();
 }
 
-test "Wave 2: arbitrary status codes (418, 299) and Server.listen synchronous validation" {
+test "arbitrary status codes (418, 299) and Server.listen synchronous validation" {
     var out: [4096]u8 = undefined;
 
     const r418 = drive("GET /teapot HTTP/1.1\r\nHost: a\r\n\r\n", .{}, &out);
@@ -287,7 +287,7 @@ test "Wave 2: arbitrary status codes (418, 299) and Server.listen synchronous va
     try std.testing.expectError(error.BadAddress, bad_srv.listen());
 }
 
-test "Wave 4: live-socket large POST body (>16 KiB read_cap up to 1 MiB) streams into worker stream_buf" {
+test "live-socket large POST body (>16 KiB read_cap up to 1 MiB) streams into worker stream_buf" {
     const port: u16 = 19192;
     var srv = server.Server.init("127.0.0.1", port, testHandler, .{
         .workers = 1,
@@ -338,7 +338,7 @@ test "Wave 4: live-socket large POST body (>16 KiB read_cap up to 1 MiB) streams
     try std.testing.expect(std.mem.endsWith(u8, got, "len=100000"));
 }
 
-test "Wave 8: vectored writev streams 64 KiB response body (>16 KiB write_cap) zero-copy" {
+test "vectored writev streams 64 KiB response body (>16 KiB write_cap) zero-copy" {
     const port: u16 = 19193;
     var srv = server.Server.init("127.0.0.1", port, testHandler, .{
         .workers = 1,
@@ -389,7 +389,7 @@ test "Wave 8: vectored writev streams 64 KiB response body (>16 KiB write_cap) z
     try std.testing.expectEqual(@as(usize, 65536), full.len - hdr_end);
 }
 
-test "Wave 9: extended HTTP methods (PUT/DELETE/OPTIONS/PATCH), IMF-fixdate Date header, and chunked response encoding" {
+test "extended HTTP methods (PUT/DELETE/OPTIONS/PATCH), IMF-fixdate Date header, and chunked response encoding" {
     var out: [4096]u8 = undefined;
     const ext_limits: conn.Limits = .{ .allow_extended_methods = true };
 
@@ -428,14 +428,14 @@ test "Wave 9: extended HTTP methods (PUT/DELETE/OPTIONS/PATCH), IMF-fixdate Date
     try std.testing.expect(std.mem.endsWith(u8, r_chunk.written, "\r\n\r\n5\r\nHello\r\n2\r\n, \r\n8\r\nChunked!\r\n0\r\n\r\n"));
 }
 
-test "Wave 10: HTTP/2 connection preface is rejected cleanly without response and isolated transport boundary passes" {
+test "HTTP/2 connection preface is rejected without a response" {
     var out: [4096]u8 = undefined;
 
     const h2_res = drive(transport.h2_connection_preface, .{}, &out);
     try std.testing.expect(!h2_res.keep_open);
     try std.testing.expectEqual(@as(usize, 0), h2_res.written.len);
 
-    // contracts/framing.md §Header block: first Host satisfies FR-011, and whitespace in Host is rejected
+    // The first Host is used. Whitespace in Host is rejected.
     const two_hosts = "GET /plaintext HTTP/1.1\r\nHost: first.example\r\nHost: second.example\r\n\r\n";
     const r_two_hosts = drive(two_hosts, .{}, &out);
     try std.testing.expect(r_two_hosts.keep_open);
@@ -510,7 +510,7 @@ fn h2Observe(req: *const conn.Request, resp: *conn.Response) void {
     });
 }
 
-test "HTTP/2 US1: one retrieval, header mapping, stripped hop headers, second stream" {
+test "HTTP/2 one retrieval, header mapping, stripped hop headers, second stream" {
     var built: [512]u8 = undefined;
     const n1 = h2Get(&built, "GET", "/plaintext", "ex.ample", &.{}, 1, true);
     var out: [4096]u8 = undefined;
@@ -538,7 +538,7 @@ test "HTTP/2 US1: one retrieval, header mapping, stripped hop headers, second st
     try std.testing.expect(first < second);
 }
 
-test "HTTP/2 US3: illegal framing does not call the handler" {
+test "HTTP/2 illegal framing does not call the handler" {
     var out: [4096]u8 = undefined;
     var req: [512]u8 = undefined;
 
@@ -587,7 +587,7 @@ test "HTTP/2 US3: illegal framing does not call the handler" {
     try std.testing.expectEqual(@intFromEnum(h2.ErrorCode.protocol), push.goaway_code.?);
 }
 
-test "HTTP/2 US4 and US5: multiplex, reset, body, HEAD, and limits" {
+test "HTTP/2 multiplex, reset, body, HEAD, and limits" {
     var out: [8192]u8 = undefined;
     var batch: [1024]u8 = undefined;
     var pos: usize = 0;
