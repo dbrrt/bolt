@@ -1,0 +1,7 @@
+{application, bolt_bench_mochiweb,
+ [{description, "MochiWeb HTTP/1.1 benchmark server"},
+  {vsn, "0.1.0"},
+  {registered, []},
+  {applications, [kernel, stdlib]},
+  {env, []},
+  {modules, []}]}.

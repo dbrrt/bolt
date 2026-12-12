@@ -664,6 +664,10 @@ html[data-theme="dark"] .stat-cards strong { color: var(--label); }
 .stat-cards li:last-child a { border-right: 0; }
 .stat-cards a:hover { background: color-mix(in srgb, var(--teal) 8%, transparent); color: var(--ink); }
 .stat-cards strong {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.45rem;
   color: var(--teal);
   font-family: "IBM Plex Mono", ui-monospace, Menlo, monospace;
   font-size: clamp(1.85rem, 3vw, 2.35rem);
@@ -671,6 +675,14 @@ html[data-theme="dark"] .stat-cards strong { color: var(--label); }
   letter-spacing: -0.04em;
   line-height: 1;
 }
+.stat-cards .stat-lib {
+  color: var(--ink);
+  font-family: Inter, "Segoe UI", sans-serif;
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+html[data-theme="dark"] .stat-cards .stat-lib { color: var(--ink); }
 .stat-cards span {
   color: var(--ink-soft);
   font-size: 0.76rem;

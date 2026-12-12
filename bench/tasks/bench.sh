@@ -15,6 +15,20 @@ c++ -O3 -std=c++20 -Wall -Wextra -Werror -pthread bench/cpp/server.cpp -o bench/
 "$CARGO" build --release --quiet --manifest-path bench/rust/Cargo.toml --target-dir bench/rust/target
 "$CARGO" build --release --quiet --manifest-path bench/actix/Cargo.toml --target-dir bench/actix/target
 (cd bench/fasthttp && go build -o bolt-bench-fasthttp .)
+if command -v rebar3 >/dev/null 2>&1; then
+    REBAR3=$(command -v rebar3)
+elif [ -x /opt/homebrew/bin/rebar3 ]; then
+    REBAR3=/opt/homebrew/bin/rebar3
+else
+    echo "rebar3: not found" >&2
+    exit 127
+fi
+(cd bench/mochiweb && "$REBAR3" compile)
+# rebar3 links src, include, and priv into _build. Those directory links make
+# moon try to hash a directory. The server only needs the ebin beams.
+rm -f bench/mochiweb/_build/default/lib/bolt_bench_mochiweb/src \
+    bench/mochiweb/_build/default/lib/bolt_bench_mochiweb/include \
+    bench/mochiweb/_build/default/lib/bolt_bench_mochiweb/priv
 
 rows=/tmp/bolt-h1-rows.txt
 : >"$rows"
@@ -51,6 +65,7 @@ run_target "rust" 18082 ./bench/rust/target/release/bolt-bench-rust --port 18082
 run_target "actix" 18088 ./bench/actix/target/release/bolt-bench-actix --port 18088
 run_target "fasthttp" 18087 ./bench/fasthttp/bolt-bench-fasthttp --port 18087
 run_target "fastify" 18081 node bench/fastify/server.mjs --port 18081
+run_target "mochiweb" 18099 ./bench/mochiweb/server.sh --port 18099
 
 echo
 python3 bench/h2table.py "$rows"

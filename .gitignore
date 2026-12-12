@@ -41,6 +41,7 @@ bench/grpcjava/.gradle/
 bench/grpcjava/build/
 bench/h3aioquic/.venv/
 bench/grpcpy/.venv/
+bench/mochiweb/_build/
 __pycache__/
 *.pyc
 *.dSYM/

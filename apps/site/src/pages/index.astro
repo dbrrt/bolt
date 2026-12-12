@@ -26,11 +26,12 @@ import { product } from "../lib/seo";
 import { url } from "../lib/url";
 
 const h1Rows: { name: string; logo: Logo; times: string[] }[] = [
-  { name: "bolt", logo: "zig", times: ["176,241", "179,933", "1,417,304", "1,397,117"] },
-  { name: "axum 0.8.9", logo: "rust", times: ["167,086", "167,194", "762,573", "768,819"] },
-  { name: "actix-web 4.22.0", logo: "rust", times: ["155,268", "154,933", "1,203,752", "1,213,744"] },
-  { name: "fasthttp 1.82.0", logo: "go", times: ["148,989", "148,533", "1,189,925", "1,210,368"] },
-  { name: "fastify 5.12.8", logo: "javascript", times: ["107,554", "103,726", "166,531", "161,107"] },
+  { name: "bolt", logo: "zig", times: ["187,800", "181,281", "1,476,787", "1,484,424"] },
+  { name: "axum 0.8.9", logo: "rust", times: ["163,163", "165,560", "760,237", "764,259"] },
+  { name: "actix-web 4.22.0", logo: "rust", times: ["154,242", "148,814", "1,197,432", "1,207,640"] },
+  { name: "fasthttp 1.82.0", logo: "go", times: ["142,072", "146,843", "1,172,120", "1,147,869"] },
+  { name: "mochiweb 3.6.1", logo: "erlang", times: ["129,218", "135,296", "284,192", "289,349"] },
+  { name: "fastify 5.12.8", logo: "javascript", times: ["99,379", "93,805", "151,333", "138,013"] },
 ];
 
 const h2Rows: { name: string; logo: Logo; times: string[] }[] = [
@@ -79,10 +80,12 @@ const rate = (value: string) => Number(value.replace(/[^\d]/g, ""));
 const cell = (rows: typeof h1Rows, name: string, column: number) =>
   rate(rows.find((row) => row.name.startsWith(name))?.times[column] ?? "0");
 const times = (value: number) => `${value >= 3.25 ? value.toFixed(1) : Math.round(value)}×`;
+const lib = (rows: typeof h1Rows, name: string) =>
+  (rows.find((row) => row.name.startsWith(name))?.name ?? name).replace(/\s+\d.*$/, "");
 const highlights = [
-  { protocol: "h1", figure: `${(cell(h1Rows, "bolt", 2) / 1e6).toFixed(1)} M`, word: "req/s", text: "req/s on pipelined HTTP/1.1" },
-  { protocol: "grpc", figure: times(cell(grpcRows, "bolt", 1) / cell(grpcRows, "grpc-go", 1)), word: "gRPC", text: "grpc-go on multiplexed gRPC" },
-  { protocol: "h3", figure: times(cell(h3Rows, "bolt", 0) / cell(h3Rows, "quic-go", 0)), word: "QUIC", text: "quic-go on QUIC handshakes" },
+  { protocol: "h1", against: "", figure: `${(cell(h1Rows, "bolt", 2) / 1e6).toFixed(1)} M`, word: "HTTP/1.1 req/s", text: "req/s on pipelined HTTP/1.1" },
+  { protocol: "grpc", against: lib(grpcRows, "grpc-go"), figure: times(cell(grpcRows, "bolt", 1) / cell(grpcRows, "grpc-go", 1)), word: "gRPC (Go)", text: "grpc-go on multiplexed gRPC" },
+  { protocol: "h3", against: lib(h3Rows, "quic-go"), figure: times(cell(h3Rows, "bolt", 0) / cell(h3Rows, "quic-go", 0)), word: "QUIC (Go)", text: "quic-go on QUIC handshakes" },
 ];
 ---
 
@@ -179,8 +182,8 @@ const highlights = [
       <ul class="stat-cards" aria-label="Benchmark highlights">
         {highlights.map((item) => (
           <li>
-            <a href="#benchmarks" data-proto-jump={item.protocol} aria-label={`${item.figure}, ${item.text}`}>
-              <strong>{item.figure}</strong>
+            <a href="#benchmarks" data-proto-jump={item.protocol} aria-label={`${item.against ? `${item.against} ` : ""}${item.figure}, ${item.text}`}>
+              <strong>{item.against && <span class="stat-lib">{item.against}</span>}{item.figure}</strong>
               <span>{item.word}</span>
             </a>
           </li>

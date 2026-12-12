@@ -7,7 +7,7 @@
 
 <p align="center">
 <b>HTTP/1.1, HTTP/2, HTTP/3, and gRPC from one handler, in Zig.</b><br>
-QUIC and TLS 1.3 included. No OpenSSL, no dependencies. 1.4 M requests per second.
+QUIC and TLS 1.3 included. No OpenSSL, no dependencies. 1.5 M requests per second.
 </p>
 
 <p align="center">
@@ -43,7 +43,7 @@ That server answers HTTP/1.1 and HTTP/2. A certificate adds HTTP/3. `.tls = true
 
 - **One handler, four protocols.** HTTP/1.1 and HTTP/2 share the TCP port. HTTP/3 takes the same port over UDP. gRPC rides on HTTP/2 and HTTP/3.
 - **QUIC and TLS 1.3 in Zig.** HTTP/3 and TLS on TCP run on `std.crypto`. No OpenSSL, no quiche, nothing to link but libc.
-- **Fast on every protocol.** 1.4 M requests per second on pipelined HTTP/1.1 and multiplexed HTTP/2. 3.4× grpc-go on multiplexed gRPC. 3× quic-go on QUIC handshakes. [Numbers below](#benchmarks).
+- **Fast on every protocol.** 1.5 M requests per second on pipelined HTTP/1.1 and 1.4 M on multiplexed HTTP/2. 3.4× grpc-go on multiplexed gRPC. 3× quic-go on QUIC handshakes. [Numbers below](#benchmarks).
 - **Strict.** Smuggled and ambiguous requests are rejected before your handler runs. The [constitution](constitution.md) blocks any speedup that skips validation.
 - **Preallocated.** Each worker allocates its connections and buffers up front, and a request that fits them allocates nothing. io_uring on Linux, kqueue on macOS, one worker per core.
 - **Small.** HPACK, QPACK, QUIC, TLS 1.3, and protobuf in 12,000 lines of Zig. 110 tests.
@@ -57,11 +57,12 @@ Requests per second for a 200 `Hello, World!` on loopback. 64 connections, 1 s w
 
 | Target | plain keep | doc keep | plain pipe | doc pipe |
 | --- | ---: | ---: | ---: | ---: |
-| **bolt** | **176,241** | **179,933** | **1,417,304** | **1,397,117** |
-| axum 0.8.9 | 167,086 | 167,194 | 762,573 | 768,819 |
-| actix-web 4.22.0 | 155,268 | 154,933 | 1,203,752 | 1,213,744 |
-| fasthttp 1.82.0 | 148,989 | 148,533 | 1,189,925 | 1,210,368 |
-| fastify 5.12.8 | 107,554 | 103,726 | 166,531 | 161,107 |
+| **bolt** | **187,800** | **181,281** | **1,476,787** | **1,484,424** |
+| axum 0.8.9 | 163,163 | 165,560 | 760,237 | 764,259 |
+| actix-web 4.22.0 | 154,242 | 148,814 | 1,197,432 | 1,207,640 |
+| fasthttp 1.82.0 | 142,072 | 146,843 | 1,172,120 | 1,147,869 |
+| mochiweb 3.6.1 | 129,218 | 135,296 | 284,192 | 289,349 |
+| fastify 5.12.8 | 99,379 | 93,805 | 151,333 | 138,013 |
 
 `keep` is one request at a time. `pipe` is eight pipelined. `plain` is text and `doc` is JSON.
 
