@@ -222,6 +222,15 @@ a:hover { color: var(--hover-ink); }
 }
 .nav a.nav-github:hover { background: var(--chip-hover); color: var(--ink); }
 .nav-github-mark { display: block; width: 1.2rem; height: 1.2rem; }
+.nav a.nav-discord {
+  justify-content: center;
+  width: 2.15rem;
+  padding: 0;
+  border-radius: 999px;
+  color: var(--ink-soft);
+}
+.nav a.nav-discord:hover { color: var(--ink); background: var(--chip); }
+.nav-discord-mark { display: block; width: 1.25rem; height: 1.25rem; }
 .nav-github-stars {
   display: inline-flex;
   align-items: center;
@@ -1006,6 +1015,16 @@ html[data-theme="dark"] .matrix {
 }
 .prose .block { margin: 0.7rem 0; }
 .prose table { margin: 0.2rem 0 0.4rem; }
+.prose .table-x { max-width: 100%; overflow-x: auto; }
+@media (max-width: 760px) {
+  .prose .table-x th, .prose .table-x td { padding-inline: 0.4rem; }
+  .prose .table-x table { table-layout: fixed; width: 100%; }
+  .prose .table-x th:nth-child(1),
+  .prose .table-x td:nth-child(1) { width: 38%; }
+  .prose .table-x th:nth-child(2),
+  .prose .table-x td:nth-child(2) { width: 28%; }
+  .prose .table-x td:first-child code { overflow-wrap: anywhere; }
+}
 .prose td, .prose th { white-space: normal; }
 .rail {
   position: sticky;
@@ -1239,7 +1258,8 @@ html[data-theme="dark"] .matrix {
   html[data-nav-open] .nav { display: flex; }
   .nav-sep { display: none; }
   .nav > a:not(.button) { height: auto; }
-  .nav > a:not(.button):not(.nav-version):not(.nav-github) { padding: 0.85rem 0.25rem; border-bottom: 1px solid var(--line); }
+  .nav > a:not(.button):not(.nav-version):not(.nav-github):not(.nav-discord) { padding: 0.85rem 0.25rem; border-bottom: 1px solid var(--line); }
+  .nav a.nav-discord { align-self: flex-start; width: 2.15rem; height: 2.15rem; margin: 0.75rem 0.25rem 0.15rem; border-bottom: 0; }
   .nav a.nav-version { align-self: flex-start; height: 2.15rem; margin: 0.75rem 0.25rem; }
   .nav a.nav-github { align-self: flex-start; height: 2.15rem; margin: 0.35rem 0.25rem 0.15rem; border-bottom: 0; }
   html[data-nav-open] .nav-backdrop {

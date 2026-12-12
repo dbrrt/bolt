@@ -48,7 +48,16 @@ curl -sS http://127.0.0.1:8080/document`;
 
     <h2 id="install">Install</h2>
     <h3 id="requirements">Requirements</h3>
-    <p>The minimum Zig version is 0.16.0.</p>
+    <table>
+      <thead>
+        <tr><th>Requirement</th><th>What you need</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Zig</td><td><code>0.16.0</code></td></tr>
+        <tr><td><code>libc</code></td><td>Linked for sockets, kqueue, and pthreads</td></tr>
+        <tr><td>Other C libraries</td><td>None. HTTP/3 uses <code>std.crypto</code></td></tr>
+      </tbody>
+    </table>
     <h3 id="fetch">Fetch the package</h3>
     <CodeBlock label="Shell" copy={fetchCommand} code={highlight(fetchCommand, "shell")} />
     <h3 id="build-zig">Add it to build.zig</h3>
@@ -102,20 +111,22 @@ curl -sS http://127.0.0.1:8080/document`;
     <CodeBlock label="user.zig" copy={userInfo} code={highlight(userInfo, "zig")} />
 
     <h2 id="limits">Limits</h2>
-    <p>With default limits the handler sees <span class="mono">GET</span>, <span class="mono">HEAD</span>, and <span class="mono">POST</span>. <span class="mono">allow_extended_methods</span> also admits <span class="mono">PUT</span>, <span class="mono">DELETE</span>, <span class="mono">OPTIONS</span>, and <span class="mono">PATCH</span>.</p>
+    <p>With default limits the handler sees <code>GET</code>, <code>HEAD</code>, and <code>POST</code>. <code>allow_extended_methods</code> also admits <code>PUT</code>, <code>DELETE</code>, <code>OPTIONS</code>, and <code>PATCH</code>.</p>
     <CodeBlock label="Limits" copy={limitsSample} code={highlight(limitsSample, "zig")} />
+    <div class="table-x">
     <table>
       <thead>
         <tr><th>Field</th><th>Default</th><th>Purpose</th></tr>
       </thead>
       <tbody>
-        <tr><td><span class="mono">max_head_len</span></td><td>8,192</td><td>Maximum header block</td></tr>
-        <tr><td><span class="mono">max_body_len</span></td><td>1,048,576</td><td>Maximum body, after chunked decoding</td></tr>
-        <tr><td><span class="mono">idle_timeout_ms</span></td><td>60,000</td><td>Close a connection idle this long</td></tr>
-        <tr><td><span class="mono">workers</span></td><td>one per CPU</td><td><span class="mono">null</span> uses the CPU count, capped at 128</td></tr>
-        <tr><td><span class="mono">allow_extended_methods</span></td><td><span class="mono">false</span></td><td>Also accept PUT, DELETE, OPTIONS, and PATCH</td></tr>
+        <tr><td><code>max_head_len</code></td><td>8,192</td><td>Reject a header block larger than this</td></tr>
+        <tr><td><code>max_body_len</code></td><td>1,048,576</td><td>Reject a body larger than this, after chunked decoding</td></tr>
+        <tr><td><code>idle_timeout_ms</code></td><td>60,000</td><td>Close a connection idle for this many milliseconds</td></tr>
+        <tr><td><code>workers</code></td><td><code>null</code></td><td>One worker per CPU, from 1 to 128</td></tr>
+        <tr><td><code>allow_extended_methods</code></td><td><code>false</code></td><td>Also accept <code>PUT</code>, <code>DELETE</code>, <code>OPTIONS</code>, and <code>PATCH</code></td></tr>
       </tbody>
     </table>
+    </div>
     <p>The included binary listens on <span class="mono">127.0.0.1:8080</span>. Pass <span class="mono">--address</span> and <span class="mono">--port</span> to change that.</p>
 
     <h2 id="protocols">Protocols</h2>

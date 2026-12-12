@@ -40,24 +40,26 @@ import { protoDefine } from "../lib/samples";
     <p>The first middleware runs first. Call <span class="mono">next</span> to continue. Return without it to answer now. After the last middleware, the router runs. The benchmark handler does not use this path.</p>
 
     <h2 id="limits">Limits</h2>
+    <div class="table-x">
     <table>
       <thead>
         <tr><th>Field</th><th>Default</th><th>Purpose</th></tr>
       </thead>
       <tbody>
-        <tr><td><span class="mono">max_head_len</span></td><td>8,192</td><td>Maximum header block</td></tr>
-        <tr><td><span class="mono">max_body_len</span></td><td>1,048,576</td><td>Maximum body, after chunked decoding</td></tr>
-        <tr><td><span class="mono">idle_timeout_ms</span></td><td>60,000</td><td>Close a connection idle this long</td></tr>
-        <tr><td><span class="mono">workers</span></td><td>one per CPU</td><td><span class="mono">null</span> uses the CPU count, capped at 128</td></tr>
-        <tr><td><span class="mono">allow_extended_methods</span></td><td><span class="mono">false</span></td><td>Also accept PUT, DELETE, OPTIONS, and PATCH</td></tr>
-        <tr><td><span class="mono">max_concurrent_streams</span></td><td>128</td><td>Stream cap. Values above 128 are clamped</td></tr>
-        <tr><td><span class="mono">http3</span></td><td><span class="mono">false</span></td><td>Turn on HTTP/3. HTTP/1.1 and HTTP/2 stay on</td></tr>
-        <tr><td><span class="mono">http3_cert_pem</span></td><td>empty</td><td>Certificate. Required when HTTP/3 is on</td></tr>
-        <tr><td><span class="mono">http3_key_pem</span></td><td>empty</td><td>Key for that certificate</td></tr>
-        <tr><td><span class="mono">grpc</span></td><td><span class="mono">false</span></td><td>One unary call on HTTP/2 or HTTP/3</td></tr>
+        <tr><td><code>max_head_len</code></td><td>8,192</td><td>Reject a header block larger than this</td></tr>
+        <tr><td><code>max_body_len</code></td><td>1,048,576</td><td>Reject a body larger than this, after chunked decoding</td></tr>
+        <tr><td><code>idle_timeout_ms</code></td><td>60,000</td><td>Close a connection idle for this many milliseconds</td></tr>
+        <tr><td><code>workers</code></td><td><code>null</code></td><td>One worker per CPU, from 1 to 128</td></tr>
+        <tr><td><code>allow_extended_methods</code></td><td><code>false</code></td><td>Also accept <code>PUT</code>, <code>DELETE</code>, <code>OPTIONS</code>, and <code>PATCH</code></td></tr>
+        <tr><td><code>max_concurrent_streams</code></td><td>128</td><td>Cap HTTP/2 and HTTP/3 streams. A higher value becomes 128</td></tr>
+        <tr><td><code>http3</code></td><td><code>false</code></td><td>Also answer HTTP/3. HTTP/1.1 and HTTP/2 stay on</td></tr>
+        <tr><td><code>http3_cert_pem</code></td><td><code>""</code></td><td>Certificate PEM. Required when <code>http3</code> is on</td></tr>
+        <tr><td><code>http3_key_pem</code></td><td><code>""</code></td><td>Key PEM that matches that certificate</td></tr>
+        <tr><td><code>grpc</code></td><td><code>false</code></td><td>Decode one unary message on HTTP/2, and on HTTP/3 when that listener is on</td></tr>
       </tbody>
     </table>
-    <p><span class="mono">Backend</span> is <span class="mono">auto</span>, <span class="mono">poll</span>, <span class="mono">kqueue</span>, or <span class="mono">io_uring</span>. <span class="mono">auto</span> uses the loop this machine supports.</p>
+    </div>
+    <p><code>Backend</code> is <code>auto</code>, <code>poll</code>, <code>kqueue</code>, or <code>io_uring</code>. <code>auto</code> picks <code>kqueue</code> on macOS, <code>io_uring</code> on Linux, and <code>poll</code> elsewhere.</p>
 
     <h2 id="status">Status</h2>
     <p>Rejected requests use these statuses.</p>
