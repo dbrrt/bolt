@@ -641,7 +641,8 @@ code, .mono { font-family: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monos
 .stat-cards {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin: 0;
+  width: min(880px, 75vw);
+  margin: 0 auto;
   padding: 0;
   list-style: none;
   overflow: hidden;
@@ -691,12 +692,6 @@ html[data-theme="dark"] .stat-cards strong { color: var(--label); }
   letter-spacing: -0.04em;
   line-height: 1;
 }
-.stat-cards span {
-  max-width: 16rem;
-  font-size: 0.98rem;
-  line-height: 1.4;
-  text-wrap: balance;
-}
 .install-section { padding: 0.25rem 0 1.5rem; }
 .install-block { width: 100%; max-width: min(880px, 75vw); margin-inline: auto; text-align: left; }
 .install-title { margin: 0 0 0.7rem; font-size: 1.6rem; font-weight: 700; letter-spacing: -0.03em; }
@@ -709,7 +704,6 @@ html[data-theme="dark"] .stat-cards strong { color: var(--label); }
   box-shadow: 0 0 0 4px rgba(84, 104, 255, 0.12), 0 18px 40px -16px rgba(11, 18, 32, 0.55);
 }
 .install-block .term-label { font-size: 0.85rem; }
-.install-note { margin: 0.6rem 0 0; color: var(--ink-soft); font-size: 0.92rem; }
 .install-block .terminal .copy {
   padding: 0.5rem 1rem;
   font-size: 0.9rem;
@@ -1201,7 +1195,7 @@ html[data-theme="dark"] .matrix {
   .hero h1 { max-width: none; font-size: clamp(1.15rem, 5.4vw, 2.05rem); line-height: 1.08; }
   .lede { margin-top: 0.7rem; font-size: 0.95rem; }
   .highlights { padding: 1.75rem 0 2.75rem; }
-  .stat-cards { grid-template-columns: minmax(0, 1fr); }
+  .stat-cards { width: 100%; grid-template-columns: minmax(0, 1fr); }
   .stat-cards a { border-right: 0; border-bottom: 1px solid var(--line); padding: 1.05rem 1.15rem 1.15rem; }
   .stat-cards li:last-child a { border-bottom: 0; }
   .h1-break { display: block; }

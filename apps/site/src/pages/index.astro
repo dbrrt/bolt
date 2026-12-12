@@ -179,9 +179,8 @@ const highlights = [
       <ul class="stat-cards" aria-label="Benchmark highlights">
         {highlights.map((item) => (
           <li>
-            <a href="#benchmarks" data-proto-jump={item.protocol}>
+            <a href="#benchmarks" data-proto-jump={item.protocol} aria-label={`${item.figure}, ${item.text}`}>
               <strong>{item.figure}</strong>
-              <span>{item.text}</span>
             </a>
           </li>
         ))}
@@ -198,7 +197,6 @@ const highlights = [
           <code set:html={highlight(fetchCommand, "shell")} />
           <button class="copy" type="button" data-copy={fetchCommand}>Copy</button>
         </div>
-        <p class="install-note">Zig 0.16.0. One package, with no dependencies to fetch.</p>
       </div>
     </div>
   </div>
