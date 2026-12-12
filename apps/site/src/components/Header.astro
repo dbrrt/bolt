@@ -22,6 +22,7 @@ const starsLabel = stars === undefined ? undefined : formatStars(stars);
       <nav class="nav" id="site-nav" aria-label="Primary">
         <a href={url("docs/")} aria-current={docs ? "page" : undefined}>Docs</a>
         <a href={install}>Install</a>
+        <a href="https://discord.gg/e3SpygCGJU">Community</a>
         <span class="nav-sep" aria-hidden="true"></span>
         <a class="nav-version" href={release?.href ?? "https://github.com/dbrrt/bolt/releases"} aria-label={release ? `Version ${release.tag}` : "Releases"}>{release ? release.tag : "Releases"}</a>
         <a class="nav-github" href={repoUrl} aria-label={stars === undefined ? "GitHub" : `GitHub, ${starsLabel} ${stars === 1 ? "star" : "stars"}`}>
