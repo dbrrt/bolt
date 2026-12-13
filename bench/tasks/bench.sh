@@ -24,6 +24,15 @@ else
     exit 127
 fi
 (cd bench/mochiweb && "$REBAR3" compile)
+if [ -n "${ZIG17:-}" ] && [ -x "$ZIG17" ]; then
+    :
+elif [ -x "${HOME}/.proto/tools/zig/0.17.0/zig" ]; then
+    ZIG17="${HOME}/.proto/tools/zig/0.17.0/zig"
+else
+    echo "zig 0.17.0: not found (httpx.zig requires it)" >&2
+    exit 127
+fi
+(cd bench/httpx && "$ZIG17" build -Doptimize=ReleaseFast)
 # rebar3 links src, include, and priv into _build. Those directory links make
 # moon try to hash a directory. The server only needs the ebin beams.
 rm -f bench/mochiweb/_build/default/lib/bolt_bench_mochiweb/src \
@@ -66,6 +75,7 @@ run_target "actix" 18088 ./bench/actix/target/release/bolt-bench-actix --port 18
 run_target "fasthttp" 18087 ./bench/fasthttp/bolt-bench-fasthttp --port 18087
 run_target "fastify" 18081 node bench/fastify/server.mjs --port 18081
 run_target "mochiweb" 18099 ./bench/mochiweb/server.sh --port 18099
+run_target "httpx" 18102 ./bench/httpx/zig-out/bin/bolt-bench-httpx --port 18102
 
 echo
 python3 bench/h2table.py "$rows"

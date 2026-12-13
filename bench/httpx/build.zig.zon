@@ -1,0 +1,17 @@
+.{
+    .name = .bolt_bench_httpx,
+    .fingerprint = 0x952469458a776b9,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .httpx = .{
+            .url = "https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.5.tar.gz",
+            .hash = "httpx-0.2.5-8qj2eg-NWgGyFlPxKX-9kFYb3A4W_JuVhKGWr84q0ORF",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

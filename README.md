@@ -60,11 +60,12 @@ Requests per second for a 200 `Hello, World!` on loopback. 64 connections, 1 s w
 | **bolt** | **187,800** | **181,281** | **1,476,787** | **1,484,424** |
 | axum 0.8.9 | 163,163 | 165,560 | 760,237 | 764,259 |
 | actix-web 4.22.0 | 154,242 | 148,814 | 1,197,432 | 1,207,640 |
+| httpx.zig 0.2.5 | 149,367 | 122,060 | 0 | 0 |
 | fasthttp 1.82.0 | 142,072 | 146,843 | 1,172,120 | 1,147,869 |
 | mochiweb 3.6.1 | 129,218 | 135,296 | 284,192 | 289,349 |
 | fastify 5.12.8 | 99,379 | 93,805 | 151,333 | 138,013 |
 
-`keep` is one request at a time. `pipe` is eight pipelined. `plain` is text and `doc` is JSON.
+`keep` is one request at a time. `pipe` is eight pipelined. `plain` is text and `doc` is JSON. httpx.zig closes a connection that already holds another request, so both pipeline columns are 0 and each records 64 errors.
 
 </details>
 <details name="proto">

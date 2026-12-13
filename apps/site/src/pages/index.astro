@@ -29,6 +29,7 @@ const h1Rows: { name: string; logo: Logo; times: string[] }[] = [
   { name: "bolt", logo: "zig", times: ["187,800", "181,281", "1,476,787", "1,484,424"] },
   { name: "axum 0.8.9", logo: "rust", times: ["163,163", "165,560", "760,237", "764,259"] },
   { name: "actix-web 4.22.0", logo: "rust", times: ["154,242", "148,814", "1,197,432", "1,207,640"] },
+  { name: "httpx.zig 0.2.5", logo: "zig", times: ["149,367", "122,060", "0", "0"] },
   { name: "fasthttp 1.82.0", logo: "go", times: ["142,072", "146,843", "1,172,120", "1,147,869"] },
   { name: "mochiweb 3.6.1", logo: "erlang", times: ["129,218", "135,296", "284,192", "289,349"] },
   { name: "fastify 5.12.8", logo: "javascript", times: ["99,379", "93,805", "151,333", "138,013"] },
@@ -214,7 +215,7 @@ const highlights = [
       <ProtocolSwitch name="bolt-protocol-bench" />
       <div class="for-proto for-proto-h1">
         <BenchTable rows={h1Rows} columns={["Plain keep", "Doc keep", "Plain pipe", "Doc pipe"]} wide />
-        <p class="note">Keep is one request at a time. Pipe is eight pipelined. Plain is text and doc is JSON. <code>moon run bolt:bench</code></p>
+        <p class="note">Keep is one request at a time. Pipe is eight pipelined. Plain is text and doc is JSON. httpx.zig closes a connection that already holds another request, so its pipeline columns are 0 and each records 64 errors. <code>moon run bolt:bench</code></p>
       </div>
       <div class="for-proto for-proto-h2">
         <BenchTable rows={h2Rows} columns={["Keep", "8 streams"]} />
