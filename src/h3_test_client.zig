@@ -191,12 +191,26 @@ fn takeBodies(payload: []const u8, have: *[3]bool) !void {
 
 /// One GET against an HTTP/3 server already listening on `127.0.0.1:port`.
 pub fn fetch(port: u16, path: []const u8, authority: []const u8, body_buf: []u8) !Fetch {
-    return fetchWith(port, path, authority, body_buf, true);
+    return fetchWith(port, path, authority, body_buf, true, null, null);
+}
+
+/// Handshake with `alpn`, send `frames` as one 1-RTT packet, and return the server's 1-RTT payload.
+pub fn fetchFrames(port: u16, alpn: []const u8, frames: []const u8, out: []u8) ![]const u8 {
+    const got = try fetchWith(port, "/", "localhost", out, false, alpn, frames);
+    return got.body;
 }
 
 /// `fetch`, with the choice of checking the certificate's own signature. Load generators turn it off
 /// so the measurement is the server's handshake and not a second P-256 verification in the client.
-fn fetchWith(port: u16, path: []const u8, authority: []const u8, body_buf: []u8, verify_cert: bool) !Fetch {
+fn fetchWith(
+    port: u16,
+    path: []const u8,
+    authority: []const u8,
+    body_buf: []u8,
+    verify_cert: bool,
+    alpn: ?[]const u8,
+    raw: ?[]const u8,
+) !Fetch {
     const fd = try udpSocket();
     defer _ = posix.system.close(fd);
 
@@ -210,6 +224,7 @@ fn fetchWith(port: u16, path: []const u8, authority: []const u8, body_buf: []u8,
     quic.randomBytes(&original);
     var client = try quic_tls.Handshake.initClient(seed, random_bytes, local, original);
     client.verify_cert_signature = verify_cert;
+    if (alpn) |name| try client.setAlpn(&.{name});
     try client.writeClientHello();
 
     var frame: [1200]u8 = undefined;
@@ -249,9 +264,12 @@ fn fetchWith(port: u16, path: []const u8, authority: []const u8, body_buf: []u8,
             }
             if (sent_fin and !sent_get) {
                 var req: [512]u8 = undefined;
-                const req_n = try h3.writeGet(&req, path, authority);
+                const req_bytes = if (raw) |frames| frames else blk: {
+                    const req_n = try h3.writeGet(&req, path, authority);
+                    break :blk req[0..req_n];
+                };
                 const app_c = quic_tls.quicKeys(client.client_app_secret, client.suite);
-                const app_n = try quic.writeShortPacket(&packet, &server_cid, req[0..req_n], app_c, 0);
+                const app_n = try quic.writeShortPacket(&packet, &server_cid, req_bytes, app_c, 0);
                 try sendUdp(fd, port, packet[0..app_n]);
                 sent_get = true;
             }
@@ -260,6 +278,11 @@ fn fetchWith(port: u16, path: []const u8, authority: []const u8, body_buf: []u8,
         if (!sent_get or !client.app_keys_ready) return error.Packet;
         const app_s = quic_tls.quicKeys(client.server_app_secret, client.suite);
         const opened = try quic.openShortPayload(got, 8, app_s, &plain);
+        if (raw != null) {
+            if (opened.payload_len > body_buf.len) return error.NoSpace;
+            @memcpy(body_buf[0..opened.payload_len], plain[0..opened.payload_len]);
+            return .{ .status = 200, .body = body_buf[0..opened.payload_len] };
+        }
         if (!try pushStream0(&resp_re, plain[0..opened.payload_len])) continue;
         var wrapped: [4096]u8 = undefined;
         const wn = try wrapStream(&wrapped, resp_re.buf[0..resp_re.have]);
@@ -367,7 +390,7 @@ fn loadWorker(w: *LoadWorker) void {
     var body: [64]u8 = undefined;
     while (monoNs() < w.end_ns) {
         const t0 = monoNs();
-        const got = fetchWith(w.port, "/plaintext", "localhost", &body, false) catch |err| {
+        const got = fetchWith(w.port, "/plaintext", "localhost", &body, false, null, null) catch |err| {
             if (monoNs() >= w.warmup_ns) {
                 if (w.errors == 0) std.log.err("h3 fetch: {s}", .{@errorName(err)});
                 w.errors += 1;

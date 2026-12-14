@@ -178,11 +178,19 @@ pub const ConnSlab = struct {
     }
 };
 
+/// 1-RTT payload for a connection whose ALPN is not `h3`. Write QUIC frames into `out` and return how many bytes.
+/// Other connections are reached with `quic.queueFrames`; the worker sends those after this returns.
+pub const QuicApp = *const fn (conn: *quic.QuicConn, payload: []const u8, out: []u8) usize;
+
 pub const Server = struct {
     address_text: []const u8,
     port: u16,
     handler: conn_mod.Handler,
     limits: conn_mod.Limits = .{},
+    /// ALPNs selected in addition to `h3`. A client that offers only `h3` still gets HTTP/3.
+    quic_alpn: []const []const u8 = &.{},
+    /// Used when the negotiated ALPN is not `h3`. Null closes that connection.
+    quic_app: ?QuicApp = null,
     backend: Backend = .auto,
     stop_flag: std.atomic.Value(bool) = .init(false),
     bound_lfd: posix.fd_t = -1,
@@ -1090,6 +1098,7 @@ pub const UdpSlot = struct {
     /// Wiped connection objects kept for the next handshake so each one is not a fresh mapping.
     spare: [32]?*quic.QuicConn = [_]?*quic.QuicConn{null} ** 32,
     spare_len: usize = 0,
+    send_seen: u32 = 0,
     pub fn init(gpa: std.mem.Allocator, fd: posix.fd_t) !UdpSlot {
         const scratch = try gpa.alloc(u8, udp_scratch_len);
         errdefer gpa.free(scratch);
@@ -1192,7 +1201,7 @@ pub const UdpSlot = struct {
                 return;
             }
             if (!isNewInitial(dgram)) return;
-            conn = self.spawn(&srv.http3_identity, srv.limits.http3_retry) orelse return;
+            conn = self.spawn(srv) orelse return;
             _ = self.remember(conn.?, dcid);
         }
         self.finishConn(srv, conn.?, dgram, src, slen, reply, copy, plain);
@@ -1254,6 +1263,7 @@ pub const UdpSlot = struct {
         }
         self.unlock();
         if (total != 0) _ = posix.system.sendto(self.fd, reply.ptr, total, 0, @ptrCast(&src), slen);
+        if (srv.quic_app != null) self.flushQueued();
     }
 
     fn replyApplication(c: *quic.QuicConn, dgram: []const u8, srv: *Server, at: usize, reply: []u8, copy: []u8, plain: []u8) usize {
@@ -1269,13 +1279,47 @@ pub const UdpSlot = struct {
     fn replyPayload(c: *quic.QuicConn, payload: []const u8, srv: *Server, at: usize, reply: []u8) usize {
         if (!c.levels[2].installed or c.peer_cid_count == 0 or at >= reply.len) return 0;
         var frames: [8192]u8 = undefined;
-        const framed = h3.serve(c, srv.limits, payload, srv.handler, &frames) catch return 0;
+        const framed: usize = if (c.isHttp3()) blk: {
+            const n = h3.serve(c, srv.limits, payload, srv.handler, &frames) catch return 0;
+            if (n == 0) return 0;
+            h3.releaseAnswered(c);
+            break :blk n;
+        } else blk: {
+            c.request_done = true;
+            const app = srv.quic_app orelse {
+                c.discard = true;
+                return 0;
+            };
+            break :blk app(c, payload, &frames);
+        };
         if (framed == 0) return 0;
-        h3.releaseAnswered(c);
         const pn = c.spaces[2].next_send;
         const n = quic.writeShortPacket(reply[at..], c.peer_cids[0].slice(), frames[0..framed], c.levels[2].server, pn) catch return 0;
         c.spaces[2].next_send = pn + 1;
         return n;
+    }
+
+    fn flushQueued(self: *UdpSlot) void {
+        const epoch = quic.send_epoch.load(.acquire);
+        if (epoch == self.send_seen) return;
+        var i: usize = 0;
+        while (i < self.conn_count) : (i += 1) {
+            const c = self.conns[i] orelse continue;
+            if (!c.want_send or c.send_len == 0) continue;
+            if (!c.levels[2].installed or c.peer_cid_count == 0 or !c.path.verified) continue;
+            var pkt: [2048]u8 = undefined;
+            const pn = c.spaces[2].next_send;
+            const n = quic.writeShortPacket(&pkt, c.peer_cids[0].slice(), c.send_buf[0..c.send_len], c.levels[2].server, pn) catch continue;
+            c.spaces[2].next_send = pn + 1;
+            c.send_len = 0;
+            c.want_send = false;
+            const dst = posix.sockaddr.in{
+                .port = c.path.port,
+                .addr = @bitCast(c.path.addr),
+            };
+            _ = posix.system.sendto(self.fd, &pkt, n, 0, @ptrCast(&dst), @sizeOf(posix.sockaddr.in));
+        }
+        self.send_seen = quic.send_epoch.load(.acquire);
     }
 
     /// Free connections whose idle timer ran out. Runs at most once per `sweep_interval_ms`, and only
@@ -1302,7 +1346,7 @@ pub const UdpSlot = struct {
         }
     }
 
-    fn spawn(self: *UdpSlot, identity: *const quic_tls.Identity, retry: bool) ?*quic.QuicConn {
+    fn spawn(self: *UdpSlot, srv: *Server) ?*quic.QuicConn {
         const idx = self.freeSlot() orelse blk: {
             // Full: a sweep may free the slots of clients that left without a CONNECTION_CLOSE.
             self.sweepIdle(monotonicMs());
@@ -1321,12 +1365,22 @@ pub const UdpSlot = struct {
         // One draw covers the connection id, the key-share seed, and the ServerHello random.
         var rnd: [72]u8 = undefined;
         quic.randomBytes(&rnd);
-        quic.startServer(conn, identity, rnd[0..8].*, rnd[8..40].*, rnd[40..72].*) catch {
+        quic.startServer(conn, &srv.http3_identity, rnd[0..8].*, rnd[8..40].*, rnd[40..72].*) catch {
             quic.destroy(self.gpa, conn);
             self.returnSlot(idx);
             return null;
         };
-        conn.want_retry = retry;
+        var names: [quic_tls.max_alpn][]const u8 = undefined;
+        names[0] = "h3";
+        var name_count: usize = 1;
+        for (srv.quic_alpn) |name| {
+            if (name_count == names.len) break;
+            if (name.len == 0 or name.len > quic_tls.max_alpn_len) continue;
+            names[name_count] = name;
+            name_count += 1;
+        }
+        conn.hs.setAlpn(names[0..name_count]) catch {};
+        conn.want_retry = srv.limits.http3_retry;
         conn.slot = idx;
         self.conns[idx] = conn;
         _ = self.remember(conn, rnd[0..8]);
@@ -1553,7 +1607,7 @@ fn dispatch(self: *UdpSlot, srv: *Server, dgram: []const u8, src: posix.sockaddr
                 _ = std.c.pthread_mutex_unlock(&self.map_mu);
                 return;
             }
-            conn = self.spawn(&srv.http3_identity, srv.limits.http3_retry) orelse {
+            conn = self.spawn(srv) orelse {
                 _ = std.c.pthread_mutex_unlock(&self.map_mu);
                 return;
             };

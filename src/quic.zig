@@ -108,6 +108,13 @@ pub const QuicConn = struct {
     want_retry: bool = false,
     retry_done: bool = false,
     retry_sent: bool = false,
+    /// Selected ALPN. Empty means the peer has not finished the handshake; HTTP/3 treats that as `h3`.
+    alpn: [quic_tls.max_alpn_len]u8 = [_]u8{0} ** quic_tls.max_alpn_len,
+    alpn_len: u8 = 0,
+    /// Frames an application queued for the next 1-RTT packet. `queueFrames` sets `want_send`.
+    send_buf: [1200]u8 = undefined,
+    send_len: u16 = 0,
+    want_send: bool = false,
 
     pub fn wipe(self: *QuicConn) void {
         self.levels = [_]quic_tls.LevelKeys{.{}} ** 3;
@@ -145,6 +152,18 @@ pub const QuicConn = struct {
         self.want_retry = false;
         self.retry_done = false;
         self.retry_sent = false;
+        self.alpn_len = 0;
+        self.send_len = 0;
+        self.want_send = false;
+    }
+
+    pub fn negotiatedAlpn(self: *const QuicConn) []const u8 {
+        return self.alpn[0..self.alpn_len];
+    }
+
+    pub fn isHttp3(self: *const QuicConn) bool {
+        const name = self.negotiatedAlpn();
+        return name.len == 0 or std.mem.eql(u8, name, "h3");
     }
 };
 
@@ -415,6 +434,11 @@ fn ingestLong(conn: *QuicConn, source: Source, hdr: Header, packet: []const u8) 
         if (conn.hs.done) {
             conn.handshake_done = true;
             conn.path = .{ .addr = source.addr, .port = source.port, .verified = true };
+            conn.alpn_len = conn.hs.chosen_len;
+            if (conn.hs.chosen_len != 0) {
+                @memcpy(conn.alpn[0..conn.hs.chosen_len], conn.hs.chosen[0..conn.hs.chosen_len]);
+            }
+            if (!conn.isHttp3()) conn.request_done = true;
         }
     }
     installConnKeys(conn);
@@ -1092,6 +1116,67 @@ pub fn skipAuxFrame(buf: []const u8, pos: *usize) Error!bool {
         0x1c, 0x1d => pos.* = buf.len,
         else => return error.Packet,
     }
+    return true;
+}
+
+pub const StreamSlice = struct {
+    id: u64,
+    offset: u64,
+    data: []const u8,
+    fin: bool,
+};
+
+/// Visit each STREAM frame. Other frames are skipped. A malformed frame stops the walk.
+pub fn readStreams(payload: []const u8, ctx: *anyopaque, visit: *const fn (*anyopaque, StreamSlice) void) void {
+    var pos: usize = 0;
+    while (pos < payload.len) {
+        const b = payload[pos];
+        if (b & 0xf8 == 0x08) {
+            pos += 1;
+            const id = readVarint(payload, &pos) catch return;
+            var off: u64 = 0;
+            if (b & 0x04 != 0) off = readVarint(payload, &pos) catch return;
+            const len: u64 = if (b & 0x02 != 0) readVarint(payload, &pos) catch return else payload.len - pos;
+            if (pos + len > payload.len) return;
+            const n: usize = @intCast(len);
+            visit(ctx, .{
+                .id = id,
+                .offset = off,
+                .data = payload[pos..][0..n],
+                .fin = b & 0x01 != 0,
+            });
+            pos += n;
+            continue;
+        }
+        if (!(skipAuxFrame(payload, &pos) catch return)) return;
+    }
+}
+
+/// One STREAM frame with an explicit length, so several fit in one packet.
+pub fn writeStream(dst: []u8, id: u64, offset: u64, data: []const u8, fin: bool) Error!usize {
+    var ty: u8 = 0x0a;
+    if (fin) ty |= 0x01;
+    if (offset != 0) ty |= 0x04;
+    if (dst.len < 1) return error.NoSpace;
+    dst[0] = ty;
+    var n: usize = 1;
+    n += try writeVarint(dst[n..], id);
+    if (offset != 0) n += try writeVarint(dst[n..], offset);
+    n += try writeVarint(dst[n..], data.len);
+    if (dst.len - n < data.len) return error.NoSpace;
+    @memcpy(dst[n..][0..data.len], data);
+    return n + data.len;
+}
+
+/// Bumped when `queueFrames` stores bytes. The UDP worker flushes connections whose `want_send` is set.
+pub var send_epoch: std.atomic.Value(u32) = .init(0);
+
+pub fn queueFrames(conn: *QuicConn, frames: []const u8) bool {
+    if (conn.send_len + frames.len > conn.send_buf.len) return false;
+    @memcpy(conn.send_buf[conn.send_len..][0..frames.len], frames);
+    conn.send_len += @intCast(frames.len);
+    conn.want_send = true;
+    _ = send_epoch.fetchAdd(1, .release);
     return true;
 }
 

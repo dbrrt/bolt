@@ -436,6 +436,9 @@ test "rfc9001 client initial packet" {
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 
+pub const max_alpn = 4;
+pub const max_alpn_len = 16;
+
 pub const Handshake = struct {
     server: bool = false,
     identity: ?*const Identity = null,
@@ -473,6 +476,13 @@ pub const Handshake = struct {
     cert_pub: [65]u8 = [_]u8{0} ** 65,
     /// Offered cipher suites. AES-128-GCM is preferred when both are present.
     client_suites: [2]u16 = .{ 0x1301, 0x1303 },
+    /// Protocols this endpoint will select, in the order it offers them. Empty means `h3` only.
+    alpn_name: [max_alpn][max_alpn_len]u8 = [_][max_alpn_len]u8{[_]u8{0} ** max_alpn_len} ** max_alpn,
+    alpn_nlen: [max_alpn]u8 = [_]u8{0} ** max_alpn,
+    alpn_count: u8 = 0,
+    /// The protocol both peers settled on. Empty until the ClientHello or EncryptedExtensions is read.
+    chosen: [max_alpn_len]u8 = [_]u8{0} ** max_alpn_len,
+    chosen_len: u8 = 0,
     /// Client only. Check the server certificate's own signature. This client has no trust anchor, so
     /// the check only confirms the certificate is well formed; CertificateVerify still proves the server
     /// holds the key. It costs one P-256 verification (about 0.7 ms), which a load generator can skip.
@@ -500,6 +510,73 @@ pub const Handshake = struct {
             .random = random_bytes,
             .local_cid = local_cid,
         };
+    }
+
+    /// Replace the offered protocols. The peer's list is walked in order and the first name in both sets wins.
+    pub fn setAlpn(self: *Handshake, names: []const []const u8) Error!void {
+        if (names.len == 0 or names.len > max_alpn) return error.Crypto;
+        for (names, 0..) |name, i| {
+            if (name.len == 0 or name.len > max_alpn_len) return error.Crypto;
+            @memcpy(self.alpn_name[i][0..name.len], name);
+            self.alpn_nlen[i] = @intCast(name.len);
+        }
+        self.alpn_count = @intCast(names.len);
+    }
+
+    pub fn chosenAlpn(self: *const Handshake) []const u8 {
+        return self.chosen[0..self.chosen_len];
+    }
+
+    fn ensureAlpn(self: *Handshake) void {
+        if (self.alpn_count != 0) return;
+        self.alpn_count = 1;
+        self.alpn_nlen[0] = 2;
+        self.alpn_name[0][0] = 'h';
+        self.alpn_name[0][1] = '3';
+    }
+
+    fn writeOfferedAlpn(self: *Handshake, dst: []u8) usize {
+        self.ensureAlpn();
+        var names: usize = 0;
+        var i: u8 = 0;
+        while (i < self.alpn_count) : (i += 1) names += 1 + self.alpn_nlen[i];
+        std.mem.writeInt(u16, dst[0..2], @intCast(names), .big);
+        var p: usize = 2;
+        i = 0;
+        while (i < self.alpn_count) : (i += 1) {
+            const n = self.alpn_nlen[i];
+            dst[p] = n;
+            p += 1;
+            @memcpy(dst[p..][0..n], self.alpn_name[i][0..n]);
+            p += n;
+        }
+        return p;
+    }
+
+    /// `ext` is the ALPN extension body. The first peer name this endpoint also offers is selected.
+    fn selectAlpn(self: *Handshake, ext: []const u8) bool {
+        self.ensureAlpn();
+        if (ext.len < 2) return false;
+        const list_len = readU16(ext[0..2]);
+        if (list_len + 2 != ext.len) return false;
+        var p: usize = 2;
+        while (p < ext.len) {
+            if (p >= ext.len) return false;
+            const n = ext[p];
+            p += 1;
+            if (n == 0 or p + n > ext.len) return false;
+            const name = ext[p..][0..n];
+            p += n;
+            var i: u8 = 0;
+            while (i < self.alpn_count) : (i += 1) {
+                if (self.alpn_nlen[i] == n and std.mem.eql(u8, self.alpn_name[i][0..n], name)) {
+                    @memcpy(self.chosen[0..n], name);
+                    self.chosen_len = n;
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     pub fn writeClientHello(self: *Handshake) Error!void {
@@ -532,7 +609,9 @@ pub const Handshake = struct {
         std.mem.writeInt(u16, share[4..6], 32, .big);
         @memcpy(share[6..38], &self.x_public);
         try putExt(&b, 0x0033, &share);
-        try putExt(&b, 0x0010, &[_]u8{ 0x00, 0x03, 0x02, 'h', '3' });
+        var alpn_buf: [80]u8 = undefined;
+        const alpn_n = self.writeOfferedAlpn(&alpn_buf);
+        try putExt(&b, 0x0010, alpn_buf[0..alpn_n]);
         try putExt(&b, 0x0039, pc.written());
         b.patch16(ext_at);
         try b.endMsg(at);
@@ -625,7 +704,7 @@ pub const Handshake = struct {
         const share = findExt(exts, 0x0033) orelse return error.Crypto;
         const alpn = findExt(exts, 0x0010) orelse return error.Crypto;
         const tp = findExt(exts, 0x0039) orelse return error.Crypto;
-        if (!alpnHasH3(alpn)) return error.Crypto;
+        if (!self.selectAlpn(alpn)) return error.Crypto;
         try self.takeX25519Share(share, true);
         try self.checkParams(tp, false);
         self.append(msg);
@@ -672,7 +751,9 @@ pub const Handshake = struct {
             const at = try b.startMsg(8);
             const ext_at = b.n;
             try b.putU16(0);
-            try putExt(&b, 0x0010, &[_]u8{ 0x00, 0x03, 0x02, 'h', '3' });
+            var alpn_buf: [32]u8 = undefined;
+            const alpn_n = writeOneAlpn(&alpn_buf, self.chosenAlpn());
+            try putExt(&b, 0x0010, alpn_buf[0..alpn_n]);
             try putExt(&b, 0x0039, pc.written());
             b.patch16(ext_at);
             try b.endMsg(at);
@@ -761,7 +842,7 @@ pub const Handshake = struct {
         const exts = body[2..];
         const alpn = findExt(exts, 0x0010) orelse return error.Crypto;
         const tp = findExt(exts, 0x0039) orelse return error.Crypto;
-        if (!alpnHasH3(alpn)) return error.Crypto;
+        if (!self.selectAlpn(alpn)) return error.Crypto;
         try self.checkParams(tp, true);
     }
 
@@ -969,19 +1050,12 @@ fn findExt(exts: []const u8, kind: u16) ?[]const u8 {
     return null;
 }
 
-fn alpnHasH3(data: []const u8) bool {
-    if (data.len < 2) return false;
-    const list_len = readU16(data[0..2]);
-    if (list_len + 2 != data.len) return false;
-    var p: usize = 2;
-    while (p < data.len) {
-        const n = data[p];
-        p += 1;
-        if (p + n > data.len) return false;
-        if (n == 2 and std.mem.eql(u8, data[p .. p + 2], "h3")) return true;
-        p += n;
-    }
-    return false;
+fn writeOneAlpn(dst: []u8, name: []const u8) usize {
+    const list: u16 = @intCast(1 + name.len);
+    std.mem.writeInt(u16, dst[0..2], list, .big);
+    dst[2] = @intCast(name.len);
+    @memcpy(dst[3..][0..name.len], name);
+    return 3 + name.len;
 }
 
 fn readU16(b: *const [2]u8) u16 {
@@ -1153,6 +1227,28 @@ test "server accepts ChaCha20-Poly1305 when AES-128-GCM is not offered" {
     try std.testing.expectEqual(Suite.chacha20_poly1305, server.suite);
     try std.testing.expectEqual(Suite.chacha20_poly1305, client.suite);
     try std.testing.expectEqualSlices(u8, &client.client_app_secret, &server.client_app_secret);
+}
+
+test "server selects moqt-23 when that is the only protocol the client offers" {
+    const cert_pem = @import("h3_fixture.zig").cert_pem;
+    const key_pem = @import("h3_fixture.zig").key_pem;
+    const id = try loadIdentity(cert_pem, key_pem);
+    const local = [_]u8{0x41} ** 8;
+    const original = [_]u8{0x51} ** 8;
+    var client = try Handshake.initClient([_]u8{0x61} ** 32, [_]u8{0x71} ** 32, local, original);
+    client.peer_cid = [_]u8{0x42} ** 8;
+    try client.setAlpn(&.{"moqt-23"});
+    try client.writeClientHello();
+    var server = try Handshake.initServer(&id, [_]u8{0x62} ** 32, [_]u8{0x72} ** 32, [_]u8{0x42} ** 8);
+    server.peer_cid = local;
+    server.original_dcid = original;
+    try server.setAlpn(&.{ "h3", "moqt-23" });
+    try server.acceptInitial(client.initial_send[0..client.initial_send_len]);
+    try std.testing.expectEqualStrings("moqt-23", server.chosenAlpn());
+    try std.testing.expect(std.mem.indexOf(u8, server.handshake_send[0..server.handshake_send_len], "moqt-23") != null);
+    try client.acceptInitial(server.initial_send[0..server.initial_send_len]);
+    try client.acceptHandshake(server.handshake_send[0..server.handshake_send_len]);
+    try std.testing.expectEqualStrings("moqt-23", client.chosenAlpn());
 }
 
 test "server rejects a non-h3 ALPN, an unknown suite, and a non-X25519 share" {

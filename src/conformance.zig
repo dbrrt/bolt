@@ -1392,6 +1392,58 @@ test "HTTP/3 UDP retrieval and TCP on the same port stays HTTP/1.1" {
     try std.testing.expect(std.mem.endsWith(u8, buf[0..n], conn.plaintext_body));
 }
 
+fn moqEcho(_: *quic.QuicConn, payload: []const u8, out: []u8) usize {
+    const Box = struct {
+        var bytes: [32]u8 = undefined;
+        var len: usize = 0;
+        fn see(_: *anyopaque, slice: quic.StreamSlice) void {
+            const n = @min(slice.data.len, bytes.len);
+            @memcpy(bytes[0..n], slice.data);
+            len = n;
+        }
+    };
+    Box.len = 0;
+    quic.readStreams(payload, undefined, Box.see);
+    if (Box.len == 0) return 0;
+    return quic.writeStream(out, 3, 0, Box.bytes[0..Box.len], false) catch 0;
+}
+
+test "moqt-23 reaches quic_app and h3 on the same socket still answers HTTP/3" {
+    var srv = server.Server.init("127.0.0.1", 0, h3Capture, .{
+        .workers = 1,
+        .http3 = true,
+        .http3_cert_pem = h3_fixture.cert_pem,
+        .http3_key_pem = h3_fixture.key_pem,
+    });
+    srv.quic_alpn = &.{"moqt-23"};
+    srv.quic_app = moqEcho;
+    try srv.listen();
+    const port = std.mem.bigToNative(u16, srv.bound_addr.port);
+    const th = try std.Thread.spawn(.{}, runTestServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    var req: [32]u8 = undefined;
+    const req_n = try quic.writeStream(&req, 2, 0, "ping", false);
+    var reply: [128]u8 = undefined;
+    const payload = try h3_test_client.fetchFrames(port, "moqt-23", req[0..req_n], &reply);
+    const Box = struct {
+        var text: []const u8 = "";
+        fn see(_: *anyopaque, slice: quic.StreamSlice) void {
+            text = slice.data;
+        }
+    };
+    quic.readStreams(payload, undefined, Box.see);
+    try std.testing.expectEqualStrings("ping", Box.text);
+
+    var body: [64]u8 = undefined;
+    const http = try h3_test_client.fetch(port, "/plaintext", "localhost", &body);
+    try std.testing.expectEqual(@as(u16, 200), http.status);
+    try std.testing.expectEqualStrings(conn.plaintext_body, http.body);
+}
+
 test "HTTP/3 enabled leaves cleartext HTTP/2 and HTTP/1.1 on TCP" {
     var srv = server.Server.init("127.0.0.1", 0, testHandler, .{
         .workers = 1,
