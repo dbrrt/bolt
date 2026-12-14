@@ -1245,7 +1245,7 @@ test "server selects moqt-23 when that is the only protocol the client offers" {
     try server.setAlpn(&.{ "h3", "moqt-23" });
     try server.acceptInitial(client.initial_send[0..client.initial_send_len]);
     try std.testing.expectEqualStrings("moqt-23", server.chosenAlpn());
-    try std.testing.expect(std.mem.indexOf(u8, server.handshake_send[0..server.handshake_send_len], "moqt-23") != null);
+    try std.testing.expect(std.mem.find(u8, server.handshake_send[0..server.handshake_send_len], "moqt-23") != null);
     try client.acceptInitial(server.initial_send[0..server.initial_send_len]);
     try client.acceptHandshake(server.handshake_send[0..server.handshake_send_len]);
     try std.testing.expectEqualStrings("moqt-23", client.chosenAlpn());
