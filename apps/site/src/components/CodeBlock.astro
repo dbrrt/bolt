@@ -11,6 +11,7 @@ interface Props {
 const { label, copy, code, night = false } = Astro.props;
 ---
 
+<div class="pane-rim">
 <div class:list={["block", { night }]}>
   {
     (label || copy) && (
@@ -30,4 +31,5 @@ const { label, copy, code, night = false } = Astro.props;
     )
   }
   <pre><code set:html={code} /></pre>
+</div>
 </div>

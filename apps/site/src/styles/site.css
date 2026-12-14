@@ -27,6 +27,11 @@
   --glow-1: rgba(84, 104, 255, 0.16);
   --glow-2: rgba(84, 104, 255, 0.1);
   --shadow-proof: 0 1px 0 rgba(255, 255, 255, 0.9) inset, 0 30px 70px -30px rgba(84, 104, 255, 0.28), 0 14px 40px -24px rgba(28, 30, 33, 0.18);
+  --rim: rgb(255 255 255 / 0.25);
+  --pane-line: rgb(0 0 0 / 0.04);
+  --pane: rgb(255 255 255 / 0.95);
+  --pane-lip: inset 0 1px 0 rgb(255 255 255 / 0.6);
+  --rim-shadow: 0 24px 48px -32px rgba(28, 40, 64, 0.28);
   --ours: rgba(84, 104, 255, 0.12);
   --syn-kw: #5468ff;
   --syn-fn: #6d28d9;
@@ -65,6 +70,11 @@ html[data-theme="dark"] {
   --glow-1: rgba(84, 104, 255, 0.18);
   --glow-2: rgba(84, 104, 255, 0.12);
   --shadow-proof: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 18px 44px -26px rgba(0, 0, 0, 0.55);
+  --rim: rgb(255 255 255 / 0.1);
+  --pane-line: rgb(255 255 255 / 0.1);
+  --pane: color-mix(in srgb, var(--panel) 95%, transparent);
+  --pane-lip: inset 0 1px 0 rgb(255 255 255 / 0.1);
+  --rim-shadow: 0 24px 48px -28px rgba(0, 0, 0, 0.45);
   --ours: rgba(84, 104, 255, 0.16);
   --label: #9aa6ff;
   --syn-kw: #8b97ff;
@@ -476,23 +486,30 @@ html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
 .button-small { min-height: 2.15rem; padding: 0.25rem 0.9rem; font-size: 0.875rem; }
 
 .hero-grid { display: grid; justify-items: center; margin-top: 2rem; }
+.proof-wrap,
+.pane-rim {
+  border-radius: 28px;
+  padding: 8px;
+  background: var(--rim);
+  box-shadow: var(--rim-shadow);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  backdrop-filter: blur(24px) saturate(1.4);
+}
 .proof-wrap { width: 100%; max-width: min(880px, 75vw); min-width: 0; }
 .proof {
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(16.5rem, 0.9fr);
   margin: 0;
-  border: 1px solid color-mix(in srgb, var(--line-strong) 80%, transparent);
-  border-radius: 18px;
-  --proof-glass: color-mix(in srgb, #ffffff 78%, transparent);
-  --proof-glass-end: color-mix(in srgb, #f5f6f7 62%, transparent);
-  background: linear-gradient(180deg, var(--proof-glass), var(--proof-glass-end));
-  -webkit-backdrop-filter: blur(18px) saturate(1.4);
-  backdrop-filter: blur(18px) saturate(1.4);
-  box-shadow: var(--shadow-proof);
+  border: 0.5px solid var(--pane-line);
+  border-radius: 24px;
+  --proof-glass: var(--pane);
+  --proof-glass-end: var(--pane);
+  background: var(--pane);
+  box-shadow: var(--pane-lip);
   overflow: hidden;
   text-align: left;
 }
-.proof .block { border: 0; background: transparent; border-radius: 0; }
+.proof .block { border: 0; outline: none; background: transparent; border-radius: 0; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 .proof > .proto-tabs { grid-column: 1 / -1; }
 .proof > .for-proto { grid-column: 1 / -1; min-width: 0; }
 .proof-body {
@@ -570,9 +587,10 @@ html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
   color: var(--muted);
 }
 .block {
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--block);
+  border: 0.5px solid var(--pane-line);
+  border-radius: 24px;
+  background: var(--pane);
+  box-shadow: var(--pane-lip);
   min-width: 0;
   overflow: hidden;
 }
@@ -617,36 +635,28 @@ code, .mono { font-family: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monos
 .cm { color: var(--muted); font-style: italic; }
 
 .highlights { position: relative; padding: 3.25rem 0 4.5rem; }
+.stat-rim { width: min(880px, 75vw); margin-inline: auto; }
 .stat-cards {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  width: min(880px, 75vw);
-  margin: 0 auto;
+  width: 100%;
+  margin: 0;
   padding: 0;
   list-style: none;
   overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
-  border-radius: 16px;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--panel) 78%, transparent), color-mix(in srgb, var(--panel) 58%, transparent));
-  -webkit-backdrop-filter: blur(18px) saturate(1.45);
-  backdrop-filter: blur(18px) saturate(1.45);
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, #fff 85%, transparent),
-    0 16px 40px -28px rgba(28, 30, 33, 0.45);
-}
-html[data-theme="dark"] .stat-cards {
-  border-color: color-mix(in srgb, #fff 14%, transparent);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--panel) 66%, transparent), color-mix(in srgb, var(--panel) 42%, transparent));
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.1),
-    0 16px 40px -24px rgba(0, 0, 0, 0.55);
+  border: 0.5px solid var(--pane-line);
+  border-radius: 24px;
+  background: var(--pane);
+  box-shadow: var(--pane-lip);
 }
 html[data-theme="dark"] .stat-cards strong { color: var(--label); }
 @media (prefers-reduced-transparency: reduce) {
-  .stat-cards {
+  .stat-cards,
+  .matrix,
+  .block,
+  .table-scroll,
+  .table-x {
     background: var(--panel);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
     box-shadow: none;
   }
 }
@@ -784,10 +794,12 @@ h2 {
   font-size: 0.9em;
   white-space: nowrap;
 }
-.table-scroll {
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  background: var(--panel);
+.table-scroll,
+.table-x {
+  border: 0.5px solid var(--pane-line);
+  border-radius: 24px;
+  background: var(--pane);
+  box-shadow: var(--pane-lip);
   overflow-x: auto;
 }
 table { width: 100%; border-collapse: collapse; font-size: 0.95rem; }
@@ -953,18 +965,18 @@ html:not([data-protocol]) .proto.proto-ready .proto-opt { background: transparen
   height: 2px;
   background: var(--proof-glass, var(--panel));
 }
-html[data-theme="dark"] .proof {
-  --proof-glass: color-mix(in srgb, #181a2e 66%, transparent);
-  --proof-glass-end: color-mix(in srgb, #10121c 48%, transparent);
-  border-color: color-mix(in srgb, #fff 14%, transparent);
-}
 @media (prefers-reduced-transparency: reduce) {
+  .proof-wrap,
+  .pane-rim {
+    background: color-mix(in srgb, var(--panel) 88%, transparent);
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
   .proof {
     --proof-glass: var(--panel);
     --proof-glass-end: var(--panel);
-    background: var(--card-strong);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
+    background: var(--panel);
   }
   .proto-tabs,
   .proof-files { background: var(--surface-2); }
@@ -996,36 +1008,18 @@ html[data-theme="dark"] .proof {
 }
 .decl-tab:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
+#contract .pane-rim { margin-top: 1.15rem; }
 .matrix {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  margin: 1.15rem 0 0;
+  margin: 0;
   padding: 0;
   list-style: none;
   overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
-  border-radius: 16px;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--panel) 78%, transparent), color-mix(in srgb, var(--panel) 58%, transparent));
-  -webkit-backdrop-filter: blur(18px) saturate(1.45);
-  backdrop-filter: blur(18px) saturate(1.45);
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, #fff 85%, transparent),
-    0 16px 40px -28px rgba(28, 30, 33, 0.45);
-}
-html[data-theme="dark"] .matrix {
-  border-color: color-mix(in srgb, #fff 14%, transparent);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--panel) 66%, transparent), color-mix(in srgb, var(--panel) 42%, transparent));
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.1),
-    0 16px 40px -24px rgba(0, 0, 0, 0.55);
-}
-@media (prefers-reduced-transparency: reduce) {
-  .matrix {
-    background: var(--panel);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-    box-shadow: none;
-  }
+  border: 0.5px solid var(--pane-line);
+  border-radius: 24px;
+  background: var(--pane);
+  box-shadow: var(--pane-lip);
 }
 .matrix li {
   display: flex;
@@ -1107,9 +1101,12 @@ html[data-theme="dark"] .matrix {
   background: var(--surface-2);
   border: 1px solid var(--line);
 }
-.prose .block { margin: 0.7rem 0; }
+.prose .pane-rim { margin: 0.7rem 0; }
+.prose .block { margin: 0; }
 .prose table { margin: 0.2rem 0 0.4rem; }
-.prose .table-x { max-width: 100%; overflow-x: auto; }
+.prose .pane-rim:has(.table-x) { margin: 0.7rem 0 1rem; }
+.prose .table-x { max-width: 100%; }
+.prose .table-x table { margin: 0; }
 @media (max-width: 760px) {
   .prose .table-x th, .prose .table-x td { padding-inline: 0.4rem; }
   .prose .table-x table { table-layout: fixed; width: 100%; }
@@ -1193,7 +1190,13 @@ html[data-theme="dark"] .matrix {
   .hero h1 { max-width: none; font-size: clamp(1.15rem, 5.4vw, 2.05rem); line-height: 1.08; }
   .lede { margin-top: 0.7rem; font-size: 0.95rem; }
   .highlights { padding: 1.75rem 0 2.75rem; }
-  .stat-cards { width: 100%; grid-template-columns: minmax(0, 1fr); }
+  .stat-rim { width: 100%; }
+  .stat-cards { grid-template-columns: minmax(0, 1fr); }
+  .proof-wrap,
+  .pane-rim {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
   .stat-cards a { border-right: 0; border-bottom: 1px solid var(--line); padding: 1.05rem 1.15rem 1.15rem; }
   .stat-cards li:last-child a { border-bottom: 0; }
   .h1-break { display: block; }
@@ -1236,12 +1239,14 @@ html[data-theme="dark"] .matrix {
   .section { padding: 2.75rem 0; }
   #contract .wrap { width: 100%; }
   #contract .wrap > h2 { padding-inline: 0.9rem; }
-  .matrix { margin-top: 0.35rem; border-radius: 0; border-inline: 0; grid-template-columns: minmax(0, 1fr); }
+  #contract .pane-rim { margin-top: 0.35rem; padding: 0; background: transparent; border-radius: 0; box-shadow: none; }
+  .matrix { border-radius: 0; border-inline: 0; grid-template-columns: minmax(0, 1fr); }
   .matrix li { border-right: 0; padding: 1.15rem 1.15rem 1.25rem; grid-column: auto; }
   .matrix li:nth-last-child(2):nth-child(odd) { border-bottom: 1px solid var(--line); }
   .matrix li:last-child { border-bottom: 0; }
   #benchmarks .wrap { width: 100%; }
   #benchmarks .label, #benchmarks h2, #benchmarks .section-lead, #benchmarks .note { padding-inline: 0.9rem; }
+  #benchmarks .pane-rim { padding: 0; background: transparent; border-radius: 0; box-shadow: none; }
   #benchmarks .table-scroll { border-radius: 0; border-inline: 0; overflow: hidden; }
   #benchmarks .bench { table-layout: fixed; }
   #benchmarks .bench-wide .desk { display: none; }

@@ -40,6 +40,7 @@ import { protoDefine } from "../lib/samples";
     <p>The first middleware runs first. Call <span class="mono">next</span> to continue. Return without it to answer now. After the last middleware, the router runs. The benchmark handler does not use this path.</p>
 
     <h2 id="limits">Limits</h2>
+    <div class="pane-rim">
     <div class="table-x">
     <table>
       <thead>
@@ -58,6 +59,7 @@ import { protoDefine } from "../lib/samples";
         <tr><td><code>grpc</code></td><td><code>false</code></td><td>Decode one unary message on HTTP/2, and on HTTP/3 when that listener is on</td></tr>
       </tbody>
     </table>
+    </div>
     </div>
     <p><code>Backend</code> is <code>auto</code>, <code>poll</code>, <code>kqueue</code>, or <code>io_uring</code>. <code>auto</code> picks <code>kqueue</code> on macOS, <code>io_uring</code> on Linux, and <code>poll</code> elsewhere.</p>
 
