@@ -510,6 +510,20 @@ html[data-theme="dark"] .zig-logo-dark { display: inline-block; }
   text-align: left;
 }
 .proof .block { border: 0; outline: none; background: transparent; border-radius: 0; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+.proof .pane-rim {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  width: 100%;
+  min-height: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.proof .pane-rim > .block { flex: 1 1 auto; height: auto; min-height: 0; }
 .proof > .proto-tabs { grid-column: 1 / -1; }
 .proof > .for-proto { grid-column: 1 / -1; min-width: 0; }
 .proof-body {
