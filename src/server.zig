@@ -182,6 +182,10 @@ pub const ConnSlab = struct {
 /// Other connections are reached with `quic.queueFrames`; the worker sends those after this returns.
 pub const QuicApp = *const fn (conn: *quic.QuicConn, payload: []const u8, out: []u8) usize;
 
+/// Fired from connection release, before the connection is wiped or freed.
+/// The map lock may be held. The callback must not re-enter the UDP slot.
+pub const QuicClose = *const fn (conn: *quic.QuicConn) void;
+
 pub const Server = struct {
     address_text: []const u8,
     port: u16,
@@ -191,6 +195,8 @@ pub const Server = struct {
     quic_alpn: []const []const u8 = &.{},
     /// Used when the negotiated ALPN is not `h3`. Null closes that connection.
     quic_app: ?QuicApp = null,
+    /// Invoked when a QUIC connection leaves the table, while `conn` is still intact.
+    quic_close: ?QuicClose = null,
     backend: Backend = .auto,
     stop_flag: std.atomic.Value(bool) = .init(false),
     bound_lfd: posix.fd_t = -1,
@@ -1099,6 +1105,7 @@ pub const UdpSlot = struct {
     spare: [32]?*quic.QuicConn = [_]?*quic.QuicConn{null} ** 32,
     spare_len: usize = 0,
     send_seen: u32 = 0,
+    on_close: ?QuicClose = null,
     pub fn init(gpa: std.mem.Allocator, fd: posix.fd_t) !UdpSlot {
         const scratch = try gpa.alloc(u8, udp_scratch_len);
         errdefer gpa.free(scratch);
@@ -1134,8 +1141,10 @@ pub const UdpSlot = struct {
         if (self.scratch.len == 0) return;
         var i: usize = 0;
         while (i < self.conn_count) : (i += 1) {
-            if (self.conns[i]) |conn| quic.destroy(self.gpa, conn);
+            const conn = self.conns[i] orelse continue;
             self.conns[i] = null;
+            if (self.on_close) |hook| hook(conn);
+            quic.destroy(self.gpa, conn);
         }
         while (self.spare_len > 0) {
             self.spare_len -= 1;
@@ -1164,6 +1173,7 @@ pub const UdpSlot = struct {
 
     /// Drain every datagram already queued, then demux on the destination connection id.
     pub fn pump(self: *UdpSlot, srv: *Server) void {
+        self.on_close = srv.quic_close;
         if (self.fd < 0 or self.scratch.len == 0 or !srv.limits.http3) return;
         ensureFans(self, srv);
         self.maybeSweep(monotonicMs());
@@ -1416,6 +1426,7 @@ pub const UdpSlot = struct {
         self.closing[idx] = false;
         conn.slot = quic.no_slot;
         self.returnSlot(idx);
+        if (self.on_close) |hook| hook(conn);
         if (self.spare_len < self.spare.len) {
             conn.wipe();
             self.spare[self.spare_len] = conn;
@@ -1670,4 +1681,28 @@ fn isNewInitial(dgram: []const u8) bool {
 
 fn addrBits(src: posix.sockaddr.in) u32 {
     return @bitCast(src.addr);
+}
+
+test "release notifies quic_close before the connection is wiped" {
+    const gpa = std.testing.allocator;
+    var slot = try UdpSlot.init(gpa, -1);
+    defer slot.deinit();
+    const conn = try quic.create(gpa);
+    conn.used = true;
+    conn.local_cid = .{ 9, 9, 9, 9, 9, 9, 9, 9 };
+    conn.slot = 0;
+    slot.conn_count = 1;
+    slot.conns[0] = conn;
+    const Seen = struct {
+        var cid_ok = false;
+        fn see(c: *quic.QuicConn) void {
+            cid_ok = c.used and c.local_cid[0] == 9;
+        }
+    };
+    Seen.cid_ok = false;
+    slot.on_close = Seen.see;
+    slot.release(conn);
+    try std.testing.expect(Seen.cid_ok);
+    try std.testing.expect(slot.conns[0] == null);
+    try std.testing.expect(!conn.used);
 }
