@@ -8,6 +8,10 @@ import { product } from "../lib/seo";
 import { url } from "../lib/url";
 
 const repo = "https://github.com/dbrrt/bolt";
+const installCode =
+  highlight("zig fetch --save", "shell") +
+  "\n" +
+  highlight("git+https://github.com/dbrrt/bolt.git", "shell");
 
 const handlerOnce = `fn handler(_: *const bolt.Request, resp: *bolt.Response) void {
     resp.body = "Hello, World!";
@@ -280,7 +284,7 @@ const facts = [
       <div class="glass">
         <div class="glass-pane terminal">
           <span class="prompt">$</span>
-          <code>{fetchCommand}</code>
+          <code set:html={installCode} />
           <button class="copy" type="button" data-copy={fetchCommand}>Copy</button>
         </div>
       </div>
