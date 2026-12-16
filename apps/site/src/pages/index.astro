@@ -3,7 +3,7 @@ import ProtocolSwitch from "../components/ProtocolSwitch.astro";
 import StackArt from "../components/StackArt.astro";
 import Base from "../layouts/Base.astro";
 import { highlight } from "../lib/highlight";
-import { fetchCommand, heroGrpcMain, heroH2Client, heroH3Limits } from "../lib/samples";
+import { fetchCommand, heroGrpcMain, heroH3Limits } from "../lib/samples";
 import { product } from "../lib/seo";
 import { url } from "../lib/url";
 
@@ -144,10 +144,10 @@ const facts = [
               <div class="hatch"></div>
             </div>
             <div class="term">
-              <div class="pane-bar" data-panel="h1"><code>bolt.Server.init("127.0.0.1", 8080, &handler, .{"{}"})</code></div>
-              <div class="pane-bar" data-panel="h2" hidden><code>{heroH2Client}</code></div>
-              <div class="pane-bar" data-panel="h3" hidden><code>.http3 = true, .http3_cert_pem, .http3_key_pem</code></div>
-              <div class="pane-bar" data-panel="grpc" hidden><code>.grpc = true</code></div>
+              <div class="pane-bar" data-panel="h1"><span class="file">handler.zig</span></div>
+              <div class="pane-bar" data-panel="h2" hidden><span class="file">handler.zig</span></div>
+              <div class="pane-bar" data-panel="h3" hidden><span class="file">main.zig</span></div>
+              <div class="pane-bar" data-panel="grpc" hidden><span class="file">main.zig</span></div>
               <pre class="sample" data-panel="h1" set:html={h1Code} />
               <pre class="sample" data-panel="h2" hidden set:html={h2Code} />
               <pre class="sample" data-panel="h3" hidden set:html={h3Code} />
@@ -274,8 +274,8 @@ const facts = [
     <div class="wrap split">
       <div>
         <p class="eyebrow">Install</p>
-        <h2>Fetch it from the repo.</h2>
-        <p class="sub">Zig 0.16.0.</p>
+        <h2>Install from GitHub.</h2>
+        <a class="req" href="https://ziglang.org/download/">Zig 0.16.0+ required</a>
       </div>
       <div class="glass">
         <div class="glass-pane terminal">
