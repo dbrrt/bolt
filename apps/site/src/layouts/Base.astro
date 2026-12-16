@@ -1,5 +1,11 @@
 ---
+import "@fontsource/instrument-sans/400.css";
+import "@fontsource/instrument-sans/500.css";
+import "@fontsource/instrument-sans/600.css";
+import "@fontsource/jetbrains-mono/400.css";
+import "@fontsource/jetbrains-mono/600.css";
 import "../styles/site.css";
+import "../styles/product.css";
 import Footer from "../components/Footer.astro";
 import Header from "../components/Header.astro";
 import { absolutePage, homeUrl, sitemapUrl, structuredData } from "../lib/seo";
@@ -9,9 +15,10 @@ interface Props {
   title: string;
   description: string;
   mainClass?: string;
+  product?: boolean;
 }
 
-const { title, description, mainClass } = Astro.props;
+const { title, description, mainClass, product = false } = Astro.props;
 const favicon = url("favicon.svg");
 const faviconPng = url("favicon.png");
 const touchIcon = url("apple-touch-icon.png");
@@ -27,13 +34,15 @@ const jsonLd = structuredData({
 ---
 
 <!doctype html>
-<html lang="en">
+<html lang="en" data-product={product ? "" : undefined}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <script is:inline>
       try {
-        document.documentElement.dataset.theme = localStorage.getItem("bolt-theme") === "dark" ? "dark" : "light";
+        if (!document.documentElement.hasAttribute("data-product")) {
+          document.documentElement.dataset.theme = localStorage.getItem("bolt-theme") === "dark" ? "dark" : "light";
+        }
         const protocol = localStorage.getItem("bolt-protocol");
         document.documentElement.dataset.protocol = protocol === "h2" || protocol === "h3" || protocol === "grpc" ? protocol : "h1";
       } catch {
@@ -60,26 +69,33 @@ const jsonLd = structuredData({
     <meta name="twitter:image" content={preview} />
     <meta name="twitter:title" content={title} />
     <meta name="twitter:description" content={description} />
-    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#090a11" media="(prefers-color-scheme: dark)" />
+    {product ? (
+      <meta name="theme-color" content="#1f5390" />
+    ) : (
+      <>
+        <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+        <meta name="theme-color" content="#090a11" media="(prefers-color-scheme: dark)" />
+      </>
+    )}
     <link rel="icon" href={faviconPng} type="image/png" sizes="256x256" />
     <link rel="icon" href={favicon} type="image/svg+xml" />
     <link rel="apple-touch-icon" href={touchIcon} />
     <script type="application/ld+json" set:html={jsonLd} />
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@docsearch/css@3" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700;800&display=swap"
-      rel="stylesheet"
-    />
     <slot name="head" />
   </head>
-  <body>
+  <body class={product ? "product" : undefined}>
     <a class="skip" href="#content">Skip to content</a>
-    <Header />
+    {product ? (
+      <div class="sky" id="content">
+        <Header />
+        <slot name="sky" />
+      </div>
+    ) : (
+      <Header />
+    )}
     <div class="nav-backdrop" data-nav-backdrop aria-hidden="true"></div>
-    <main id="content" class={mainClass}>
+    <main id={product ? undefined : "content"} class={mainClass}>
       <slot />
     </main>
     <Footer />

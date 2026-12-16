@@ -1,0 +1,71 @@
+---
+const cx = 250;
+const slabs = [
+  { id: "handler", label: "handler" },
+  { id: "http", label: "http" },
+  { id: "quic", label: "quic" },
+  { id: "grpc", label: "grpc" },
+];
+
+function pts(pairs: number[][]): string {
+  return pairs.map(([x, y]) => `${x},${y}`).join(" ");
+}
+
+const drawn = slabs.map((slab, index) => {
+  const y = 12 + index * 104;
+  return {
+    ...slab,
+    top: pts([
+      [cx, y],
+      [cx + 150, y + 72],
+      [cx, y + 144],
+      [cx - 150, y + 72],
+    ]),
+    left: pts([
+      [cx - 150, y + 72],
+      [cx, y + 144],
+      [cx, y + 178],
+      [cx - 150, y + 106],
+    ]),
+    right: pts([
+      [cx + 150, y + 72],
+      [cx, y + 144],
+      [cx, y + 178],
+      [cx + 150, y + 106],
+    ]),
+    edge: pts([
+      [cx - 150, y + 88],
+      [cx, y + 160],
+      [cx + 150, y + 88],
+    ]),
+    labelX: cx + 78,
+    labelY: y + 118,
+  };
+}).reverse();
+---
+
+<svg viewBox="70 0 360 530" fill="none" aria-hidden="true">
+  <defs>
+    <filter id="bolt-neon" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="3.5"></feGaussianBlur>
+    </filter>
+  </defs>
+  <g stroke="#242424" stroke-width="1">
+    <line x1="70" y1="470" x2="250" y2="380"></line>
+    <line x1="140" y1="505" x2="320" y2="415"></line>
+    <line x1="250" y1="380" x2="430" y2="470"></line>
+    <line x1="180" y1="415" x2="360" y2="505"></line>
+  </g>
+  {drawn.map((slab) => (
+    <g data-slab={slab.id}>
+      <polygon points={slab.top} stroke="#3a3a3a" fill="#161616"></polygon>
+      <polygon points={slab.left} stroke="#3a3a3a" fill="#111111"></polygon>
+      <polygon points={slab.right} stroke="#3a3a3a" fill="#0e0e0e"></polygon>
+      <text class="label" x={slab.labelX} y={slab.labelY} fill="#5a5a5a" font-family="JetBrains Mono, monospace" font-size="11" transform={`rotate(26 ${slab.labelX} ${slab.labelY})`}>{slab.label}</text>
+      <g class="neon">
+        <polyline points={slab.edge} stroke="#ffffff" stroke-width="5" opacity=".55" filter="url(#bolt-neon)"></polyline>
+        <polyline points={slab.edge} stroke="#ffffff" stroke-width="1.75"></polyline>
+      </g>
+    </g>
+  ))}
+</svg>
