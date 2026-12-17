@@ -1,107 +1,92 @@
 ---
+import BenchTable from "../components/BenchTable.astro";
+import BrushArt from "../components/BrushArt.astro";
+import ProofFiles from "../components/ProofFiles.astro";
 import ProtocolSwitch from "../components/ProtocolSwitch.astro";
-import StackArt from "../components/StackArt.astro";
+import ProtocolTabs from "../components/ProtocolTabs.astro";
 import Base from "../layouts/Base.astro";
+import art from "../lib/art.json";
 import { highlight } from "../lib/highlight";
-import { fetchCommand, heroGrpcMain, heroH3Limits } from "../lib/samples";
+import { logos, type Logo } from "../lib/logos";
+import {
+  fetchCommand,
+  grpcWire,
+  h3Wire,
+  heroGrpc,
+  heroHello,
+  heroProto,
+  heroGrpcMain,
+  heroH2Client,
+  heroH2Server,
+  heroH3Limits,
+  heroHandler,
+  plaintextWire,
+} from "../lib/samples";
 import { product } from "../lib/seo";
 import { url } from "../lib/url";
 
-const repo = "https://github.com/dbrrt/bolt";
-const installCode =
-  highlight("zig fetch --save", "shell") +
-  "\n" +
-  highlight("git+https://github.com/dbrrt/bolt.git", "shell");
-
-const handlerOnce = `fn handler(_: *const bolt.Request, resp: *bolt.Response) void {
-    resp.body = "Hello, World!";
-}`;
-
-const tail = (html: string) => `\n${html}`;
-const h1Code = highlight(handlerOnce, "zig") + tail(`<span class="c-out">Hello, World!</span>`);
-const h2Code =
-  highlight(handlerOnce, "zig") +
-  tail(`<span class="c-comment">// The same server answers HTTP/2. There is no extra flag.</span>\n<span class="c-out">Hello, World!</span>`);
-const h3Code =
-  highlight(heroH3Limits, "zig") +
-  tail(`<span class="c-comment">// Pass a certificate and a key, and HTTP/3 answers on that port.</span>`);
-const grpcCode =
-  highlight(heroGrpcMain, "zig") +
-  tail(`<span class="c-out">Hello, bolt!</span>\n<span class="c-comment">// grpc-status: 0</span>`);
-
-const h1Rows = [
-  { name: "bolt", times: ["187,800", "181,281", "1,476,787", "1,484,424"] },
-  { name: "axum 0.8.9", times: ["163,163", "165,560", "760,237", "764,259"] },
-  { name: "actix-web 4.22.0", times: ["154,242", "148,814", "1,197,432", "1,207,640"] },
-  { name: "httpx.zig 0.2.5", times: ["149,367", "122,060", "0", "0"] },
-  { name: "fasthttp 1.82.0", times: ["142,072", "146,843", "1,172,120", "1,147,869"] },
-  { name: "mochiweb 3.6.1", times: ["129,218", "135,296", "284,192", "289,349"] },
-  { name: "fastify 5.12.8", times: ["99,379", "93,805", "151,333", "138,013"] },
+const h1Rows: { name: string; logo: Logo; times: string[] }[] = [
+  { name: "bolt", logo: "zig", times: ["187,800", "181,281", "1,476,787", "1,484,424"] },
+  { name: "axum 0.8.9", logo: "rust", times: ["163,163", "165,560", "760,237", "764,259"] },
+  { name: "actix-web 4.22.0", logo: "rust", times: ["154,242", "148,814", "1,197,432", "1,207,640"] },
+  { name: "httpx.zig 0.2.5", logo: "zig", times: ["149,367", "122,060", "0", "0"] },
+  { name: "fasthttp 1.82.0", logo: "go", times: ["142,072", "146,843", "1,172,120", "1,147,869"] },
+  { name: "mochiweb 3.6.1", logo: "erlang", times: ["129,218", "135,296", "284,192", "289,349"] },
+  { name: "fastify 5.12.8", logo: "javascript", times: ["99,379", "93,805", "151,333", "138,013"] },
 ];
 
-const h2Rows = [
-  { name: "bolt", times: ["177,586", "1,408,565"] },
-  { name: "actix-web 4.22.0", times: ["158,215", "1,303,275"] },
-  { name: "axum 0.8.9", times: ["149,052", "703,472"] },
-  { name: "x/net/http2 0.64.0", times: ["102,431", "186,461"] },
-  { name: "fastify 5.12.8", times: ["53,632", "102,571"] },
+const h2Rows: { name: string; logo: Logo; times: string[] }[] = [
+  { name: "bolt", logo: "zig", times: ["177,586", "1,408,565"] },
+  { name: "actix-web 4.22.0", logo: "rust", times: ["158,215", "1,303,275"] },
+  { name: "axum 0.8.9", logo: "rust", times: ["149,052", "703,472"] },
+  { name: "x/net/http2 0.64.0", logo: "go", times: ["102,431", "186,461"] },
+  { name: "fastify 5.12.8", logo: "javascript", times: ["53,632", "102,571"] },
 ];
 
-const h3Rows = [
-  { name: "bolt", times: ["3,080"] },
-  { name: "quic-go 0.59.1", times: ["1,032"] },
-  { name: "quinn 0.11.12", times: ["683"] },
-  { name: "aioquic 1.9.3", times: ["318"] },
+const h3Rows: { name: string; logo: Logo; times: string[] }[] = [
+  { name: "bolt", logo: "zig", times: ["3,080"] },
+  { name: "quic-go 0.59.1", logo: "go", times: ["1,032"] },
+  { name: "quinn 0.11.12", logo: "rust", times: ["683"] },
+  { name: "aioquic 1.9.3", logo: "python", times: ["318"] },
 ];
 
-const grpcRows = [
-  { name: "bolt", times: ["182,223", "1,480,733"] },
-  { name: "tonic 0.14.9", times: ["160,698", "369,213"] },
-  { name: "grpc-go 1.85.0", times: ["139,181", "432,483"] },
-  { name: "grpc-java 1.81.0", times: ["90,835", "92,232"] },
-  { name: "kotlinx-rpc 0.11.0-grpc-190", times: ["53,282", "52,144"] },
-  { name: "@grpc/grpc-js 1.14.7", times: ["40,616", "76,288"] },
-  { name: "grpcio 1.86.0", times: ["12,552", "13,595"] },
+const grpcRows: { name: string; logo: Logo; times: string[] }[] = [
+  { name: "bolt", logo: "zig", times: ["182,223", "1,480,733"] },
+  { name: "tonic 0.14.9", logo: "rust", times: ["160,698", "369,213"] },
+  { name: "grpc-go 1.85.0", logo: "go", times: ["139,181", "432,483"] },
+  { name: "grpc-java 1.81.0", logo: "java", times: ["90,835", "92,232"] },
+  { name: "kotlinx-rpc 0.11.0-grpc-190", logo: "kotlin", times: ["53,282", "52,144"] },
+  { name: "@grpc/grpc-js 1.14.7", logo: "javascript", times: ["40,616", "76,288"] },
+  { name: "grpcio 1.86.0", logo: "python", times: ["12,552", "13,595"] },
 ];
 
-const tables = [
-  {
-    id: "h1",
-    columns: ["Plain keep", "Doc keep", "Plain pipe", "Doc pipe"],
-    rows: h1Rows,
-    note: "Keep is one request at a time. Pipe is eight pipelined. Plain is text and doc is JSON. httpx.zig closes a connection that already holds another request, so its pipeline columns are 0 and each records 64 errors.",
-    command: "moon run bolt:bench",
-  },
-  {
-    id: "h2",
-    columns: ["Keep", "8 streams"],
-    rows: h2Rows,
-    note: "Cleartext HTTP/2. 8 streams is eight concurrent streams on each connection.",
-    command: "moon run bolt:bench-h2",
-  },
-  {
-    id: "h3",
-    columns: ["Handshake"],
-    rows: h3Rows,
-    note: "Each request is a new QUIC connection and one GET. Each stack runs its own client. quic-go recorded 1 error.",
-    command: "moon run bolt:bench-h3",
-  },
-  {
-    id: "grpc",
-    columns: ["Keep", "8 calls"],
-    rows: grpcRows,
-    note: "Cleartext unary calls. 8 calls is eight concurrent calls on each connection.",
-    command: "moon run bolt:bench-grpc",
-  },
-];
+const file = (name: string, source: string, lang: "zig" | "proto" = "zig") => ({
+  id: name,
+  label: name,
+  copy: source,
+  code: highlight(source, lang),
+});
+const { hero, bands } = art;
+const runner = hero.antelope;
+const handlerFile = file("handler.zig", heroHandler);
+const mainFile = file("main.zig", heroH2Server);
+const h3MainFile = file("main.zig", heroH3Limits);
+const grpcProtoFile = file("hello.proto", heroProto, "proto");
+const grpcHelloFile = file("hello.zig", heroHello);
+const grpcHandlerFile = file("handler.zig", heroGrpc);
+const grpcMainFile = file("main.zig", heroGrpcMain);
 
-const facts = [
-  ["One handler", "HTTP/1.1 and HTTP/2 share the TCP port. HTTP/3 takes the same port over UDP. gRPC rides on HTTP/2 and HTTP/3."],
-  ["QUIC and TLS 1.3", "HTTP/3 and TLS on TCP run on std.crypto. No OpenSSL, and nothing to link but libc."],
-  ["Fast", "1.5 M requests per second on pipelined HTTP/1.1 and 1.4 M on multiplexed HTTP/2."],
-  ["Strict", "Smuggled and ambiguous requests are rejected before the handler runs."],
-  ["Preallocated", "Each worker allocates its connections and buffers up front. A request that fits them allocates nothing."],
-  ["Small", "HPACK, QPACK, QUIC, TLS 1.3, and protobuf in Zig."],
+// Each highlight is computed from the table rows above, so it cannot drift from them.
+const rate = (value: string) => Number(value.replace(/[^\d]/g, ""));
+const cell = (rows: typeof h1Rows, name: string, column: number) =>
+  rate(rows.find((row) => row.name.startsWith(name))?.times[column] ?? "0");
+const times = (value: number) => `${value >= 3.25 ? value.toFixed(1) : Math.round(value)}×`;
+const lib = (rows: typeof h1Rows, name: string) =>
+  (rows.find((row) => row.name.startsWith(name))?.name ?? name).replace(/\s+\d.*$/, "");
+const highlights = [
+  { protocol: "h1", against: "", figure: `${(cell(h1Rows, "bolt", 2) / 1e6).toFixed(1)} M`, word: "HTTP/1.1 req/s", text: "req/s on pipelined HTTP/1.1" },
+  { protocol: "grpc", against: lib(grpcRows, "grpc-go"), figure: times(cell(grpcRows, "bolt", 1) / cell(grpcRows, "grpc-go", 1)), word: "gRPC (Go)", text: "grpc-go on multiplexed gRPC" },
+  { protocol: "h3", against: lib(h3Rows, "quic-go"), figure: times(cell(h3Rows, "bolt", 0) / cell(h3Rows, "quic-go", 0)), word: "QUIC (Go)", text: "quic-go on QUIC handshakes" },
 ];
 ---
 
@@ -109,200 +94,205 @@ const facts = [
   title="bolt — fast HTTP/1.1, HTTP/2, HTTP/3, and gRPC framework for Zig"
   description={product}
   mainClass="landing"
-  product
 >
-  <section slot="sky" class="hero">
-    <div class="wrap hero-copy">
-      <h1>Blazing fast HTTP and gRPC<br />framework <span class="h1-for">for <span class="zig-name"><img class="zig-logo" src={url("zig-dark.svg")} alt="" width="301" height="140" /><span class="sr-only">Zig</span></span></span></h1>
+  <Fragment slot="head">
+    {[...hero.layers, runner].map((layer) => <link rel="preload" as="image" type="image/webp" href={url(`art/${layer.src}`)} />)}
+  </Fragment>
+  <section class="hero">
+    <BrushArt name="hero" class="hero-art" box={hero.box} layers={hero.layers}>
+      <g class="art-runner" style={`transform-origin:${runner.x + runner.width / 2}px ${runner.y + runner.height / 2}px`}>
+        <svg x={runner.x} y={runner.y} width={runner.width} height={runner.height} viewBox={`0 0 ${runner.width} ${runner.height}`}>
+          <image
+            class="art-stride"
+            href={url(`art/${runner.src}`)}
+            width={runner.width * runner.frames}
+            height={runner.height}
+            preserveAspectRatio="none"
+            style={`--art-frames:${runner.frames};--art-pace:${runner.time}ms`}
+          />
+        </svg>
+      </g>
+    </BrushArt>
+    <div class="wrap">
+      <h1>Blazing fast HTTP and gRPC<br class="h1-break" /> framework <span class="h1-for">for <span class="zig-name"><img class="zig-logo zig-logo-light" src={url("zig-light.svg")} alt="" width="301" height="140" /><img class="zig-logo zig-logo-dark" src={url("zig-dark.svg")} alt="" width="301" height="140" /><span class="sr-only">Zig</span></span></span></h1>
       <p class="lede">Write the handler once. bolt serves every client, and you install nothing else.</p>
       <div class="actions">
-        <a class="btn solid" href="#install">Install</a>
-        <a class="btn" href={repo}>View on GitHub</a>
+        <a class="button" href="https://github.com/dbrrt/bolt">View on GitHub</a>
+        <a class="button button-quiet" href={url("docs/")}>Read the guide</a>
       </div>
-      <div class="pills">
-        <span>No OpenSSL</span>
-        <span>QUIC and TLS 1.3</span>
-      </div>
-    </div>
-    <div class="wrap">
-      <div class="glass">
-        <div class="glass-pane">
-          <div class="sdk">
-            <div class="rail" role="group" aria-label="Protocol">
-              <button class="choice" type="button" data-example="h1" aria-pressed="true">
-                <strong>HTTP/1.1</strong>
-                <span>The handler sets the body</span>
-              </button>
-              <button class="choice" type="button" data-example="h2" aria-pressed="false">
-                <strong>HTTP/2</strong>
-                <span>The same server, no extra flag</span>
-              </button>
-              <button class="choice" type="button" data-example="h3" aria-pressed="false">
-                <strong>HTTP/3</strong>
-                <span>A certificate and a key</span>
-              </button>
-              <button class="choice" type="button" data-example="grpc" aria-pressed="false">
-                <strong>gRPC</strong>
-                <span>One flag on the server</span>
-              </button>
-              <div class="hatch"></div>
+      <div class="hero-grid">
+        <div class="proof-wrap">
+          <figure class="proof">
+            <ProtocolTabs />
+            <div class="for-proto for-proto-h1">
+              <div class="proof-body">
+                <ProofFiles group="h1" files={[mainFile, handlerFile]} />
+                <div class="pane night">
+                  <div class="block-head">
+                    <p class="pane-label">GET /plaintext</p>
+                    <button class="copy" type="button" data-copy={plaintextWire}>Copy</button>
+                  </div>
+                  <pre><code set:html={highlight(plaintextWire, "shell")} /></pre>
+                </div>
+              </div>
             </div>
-            <div class="term">
-              <div class="pane-bar" data-panel="h1"><span class="file">handler.zig</span></div>
-              <div class="pane-bar" data-panel="h2" hidden><span class="file">handler.zig</span></div>
-              <div class="pane-bar" data-panel="h3" hidden><span class="file">main.zig</span></div>
-              <div class="pane-bar" data-panel="grpc" hidden><span class="file">main.zig</span></div>
-              <pre class="sample" data-panel="h1" set:html={h1Code} />
-              <pre class="sample" data-panel="h2" hidden set:html={h2Code} />
-              <pre class="sample" data-panel="h3" hidden set:html={h3Code} />
-              <pre class="sample" data-panel="grpc" hidden set:html={grpcCode} />
+            <div class="for-proto for-proto-h2">
+              <div class="proof-body">
+                <ProofFiles group="h2" files={[mainFile, handlerFile]} />
+                <div class="pane night">
+                  <div class="block-head">
+                    <p class="pane-label">Client</p>
+                    <button class="copy" type="button" data-copy={heroH2Client}>Copy</button>
+                  </div>
+                  <pre><code set:html={highlight(heroH2Client, "shell")} /></pre>
+                </div>
+              </div>
             </div>
-          </div>
-          <p class="caption">That server answers HTTP/1.1 and HTTP/2. A certificate adds HTTP/3. <code>.grpc = true</code> adds gRPC.</p>
+            <div class="for-proto for-proto-h3">
+              <div class="proof-body">
+                <ProofFiles group="h3" files={[h3MainFile, handlerFile]} />
+                <div class="pane night">
+                  <div class="block-head">
+                    <p class="pane-label">GET /plaintext</p>
+                    <button class="copy" type="button" data-copy={h3Wire}>Copy</button>
+                  </div>
+                  <pre><code set:html={highlight(h3Wire, "shell")} /></pre>
+                </div>
+              </div>
+            </div>
+            <div class="for-proto for-proto-grpc">
+              <div class="proof-body">
+                <ProofFiles group="grpc" files={[grpcMainFile, grpcProtoFile, grpcHelloFile, grpcHandlerFile]} />
+                <div class="pane night">
+                  <div class="block-head">
+                    <p class="pane-label">Call</p>
+                    <button class="copy" type="button" data-copy={grpcWire}>Copy</button>
+                  </div>
+                  <pre><code set:html={highlight(grpcWire, "shell")} /></pre>
+                </div>
+              </div>
+            </div>
+          </figure>
         </div>
       </div>
     </div>
   </section>
 
-  <section class="strip">
-    <div class="wrap strip-row">
-      <span class="strip-label">Serves</span>
-      <span class="strip-item">HTTP/1.1</span>
-      <span class="strip-item">HTTP/2</span>
-      <span class="strip-item">HTTP/3</span>
-      <span class="strip-item">gRPC</span>
-    </div>
-  </section>
-
-  <section class="section">
+  <div class="highlights">
     <div class="wrap">
-      <p class="eyebrow">Why bolt</p>
-      <h2>One handler. Every client.</h2>
-      <p class="sub">Write the function once. The same server answers each protocol.</p>
-      <ul class="facts">
-        {facts.map(([title, text]) => (
+      <div class="pane-rim stat-rim">
+      <ul class="stat-cards" aria-label="Benchmark highlights">
+        {highlights.map((item) => (
           <li>
-            <strong>{title}</strong>
-            <span>{text}</span>
+            <a href="#benchmarks" data-proto-jump={item.protocol} aria-label={`${item.against ? `${item.against} ` : ""}${item.figure}, ${item.text}`}>
+              <strong>{item.against && <span class="stat-lib">{item.against}</span>}{item.figure}</strong>
+              <span>{item.word}</span>
+            </a>
           </li>
         ))}
       </ul>
-    </div>
-  </section>
-
-  <section class="section" id="benchmarks">
-    <div class="wrap split">
-      <div>
-        <p class="eyebrow">Benchmarks</p>
-        <h2>First in every column.</h2>
-        <p class="sub">Requests per second for a 200 <code>Hello, World!</code> on loopback. 64 connections, 1 s warm-up, 3 s measured.</p>
-        <p class="note">One run on one Mac is a sample, not a ranking.</p>
-      </div>
-      <div class="glass">
-        <div class="glass-pane bench-pane">
-          <ProtocolSwitch name="bolt-protocol-bench" />
-          {tables.map((table) => (
-            <div class:list={["for-proto", `for-proto-${table.id}`]}>
-              <div class="table-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th scope="col">Target</th>
-                      {table.columns.map((column) => <th scope="col">{column}</th>)}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {table.rows.map((row) => (
-                      <tr class={row.name === "bolt" ? "ours" : undefined}>
-                        <th scope="row">{row.name}</th>
-                        {row.times.map((time) => <td>{time}</td>)}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <p class="note">{table.note} <code>{table.command}</code></p>
-            </div>
-          ))}
-        </div>
       </div>
     </div>
-  </section>
+  </div>
 
-  <section class="section">
-    <div class="wrap split">
-      <div>
-        <p class="eyebrow">How it works</p>
-        <h2>Handler in, response out.</h2>
-        <p class="sub">Write the function. bolt serves the client.</p>
-        <div class="steps">
-          <button class="step" type="button" data-step="0" aria-pressed="true">
-            <span class="idx">01</span>
-            <span>
-              <strong>Write the handler</strong>
-              <p>The function sets the response body.</p>
-            </span>
-          </button>
-          <button class="step" type="button" data-step="1" aria-pressed="false">
-            <span class="idx">02</span>
-            <span>
-              <strong>Start the server</strong>
-              <p>HTTP/1.1 and HTTP/2 answer on that port.</p>
-            </span>
-          </button>
-          <button class="step" type="button" data-step="2" aria-pressed="false">
-            <span class="idx">03</span>
-            <span>
-              <strong>Pass a certificate</strong>
-              <p>HTTP/3 answers on the same port.</p>
-            </span>
-          </button>
-          <button class="step" type="button" data-step="3" aria-pressed="false">
-            <span class="idx">04</span>
-            <span>
-              <strong>Turn on gRPC</strong>
-              <p>The handler reads one message.</p>
-            </span>
-          </button>
-        </div>
-      </div>
-      <div class="glass">
-        <div class="glass-pane diagram" data-diagram data-step="0">
-          <StackArt />
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <section class="section" id="install">
-    <div class="wrap split">
-      <div>
-        <p class="eyebrow">Install</p>
-        <h2>Install from GitHub.</h2>
-        <a class="req" href="https://ziglang.org/download/">Zig 0.16.0+ required</a>
-      </div>
-      <div class="glass">
-        <div class="glass-pane terminal">
-          <span class="prompt">$</span>
-          <code set:html={installCode} />
+  <div class="install-section" id="install">
+    <BrushArt name="install" class="band" box={bands.install.box} layers={bands.install.layers} lazy />
+    <div class="wrap">
+      <div class="install-block">
+        <h2 class="install-title">Install</h2>
+        <div class="terminal">
+          <code set:html={highlight(fetchCommand, "shell")} />
           <button class="copy" type="button" data-copy={fetchCommand}>Copy</button>
         </div>
       </div>
     </div>
+  </div>
+
+  <section class="section" id="benchmarks">
+    <BrushArt name="bench" class="band" box={bands.bench.box} layers={bands.bench.layers} lazy />
+    <div class="wrap">
+      <p class="label">Benchmarks</p>
+      <h2>First in every column</h2>
+      <p class="section-lead">Requests per second for a 200 <code>Hello, World!</code> on loopback. 64&nbsp;connections, 1&nbsp;s warm-up, 3&nbsp;s measured.</p>
+      <ProtocolSwitch name="bolt-protocol-bench" />
+      <div class="for-proto for-proto-h1">
+        <BenchTable rows={h1Rows} columns={["Plain keep", "Doc keep", "Plain pipe", "Doc pipe"]} wide />
+        <p class="note">Keep is one request at a time. Pipe is eight pipelined. Plain is text and doc is JSON. httpx.zig closes a connection that already holds another request, so its pipeline columns are 0 and each records 64 errors. <code>moon run bolt:bench</code></p>
+      </div>
+      <div class="for-proto for-proto-h2">
+        <BenchTable rows={h2Rows} columns={["Keep", "8 streams"]} />
+        <p class="note">Cleartext HTTP/2. 8 streams is eight concurrent streams on each connection. <code>moon run bolt:bench-h2</code></p>
+      </div>
+      <div class="for-proto for-proto-h3">
+        <BenchTable rows={h3Rows} columns={["Handshake"]} />
+        <p class="note">Each request is a new QUIC connection and one GET. Each stack runs its own client. quic-go recorded 1 error. <code>moon run bolt:bench-h3</code></p>
+      </div>
+      <div class="for-proto for-proto-grpc">
+        <BenchTable rows={grpcRows} columns={["Keep", "8 calls"]} />
+        <p class="note">Cleartext unary calls. 8 calls is eight concurrent calls on each connection. <code>moon run bolt:bench-grpc</code></p>
+      </div>
+      <p class="note">One run on one Mac is a sample, not a ranking. Each command builds the servers and measures them on yours.</p>
+    </div>
   </section>
 
-  <section class="section cta">
-    <div class="wrap close">
-      <h2>Write the handler once.</h2>
-      <p class="sub">bolt serves every client. You install nothing else.</p>
-      <div class="actions">
-        <a class="btn solid" href="#install">Install</a>
-        <a class="btn" href={repo}>View on GitHub</a>
+  <section class="section" id="contract">
+    <BrushArt name="contract" class="band" box={bands.contract.box} layers={bands.contract.layers} lazy />
+    <div class="wrap">
+      <h2>Why bolt</h2>
+      <div class="pane-rim">
+      <ul class="matrix">
+        <li>
+          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h4.5l4 6H21" /><path d="M3 18h4.5l4-6" /><path d="M3 12h8.5" /><path d="m17.5 8.5 3.5 3.5-3.5 3.5" /></svg>
+          <strong>One handler, four protocols</strong>
+          <span>HTTP/1.1 and HTTP/2 share the TCP port. HTTP/3 takes the same port over UDP. One flag adds gRPC.</span>
+          <a class="matrix-start" href={url("docs/#protocols")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+        </li>
+        <li>
+          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>
+          <strong>QUIC and TLS 1.3 in Zig</strong>
+          <span>HTTP/3 runs on std.crypto. No OpenSSL, no quiche, nothing to link but libc.</span>
+          <a class="matrix-start" href={url("docs/#http3")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+        </li>
+        <li>
+          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 12 16.8 8" /><circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none" /></svg>
+          <strong>Performance</strong>
+          <span>2× axum on eight HTTP/2 streams. 4× tonic on eight gRPC calls.</span>
+          <a class="matrix-start" href={url("docs/#performance")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+        </li>
+        <li>
+          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5z" /><path d="m3 12 9 5 9-5" /><path d="m3 16 9 5 9-5" /></svg>
+          <strong>Middleware</strong>
+          <span>A small core, extended through middleware.</span>
+          <a class="matrix-start" href={url("docs/#middleware")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+        </li>
+        <li>
+          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="5" rx="1.25" /><path d="M5 8v11.25A1.75 1.75 0 0 0 6.75 21h10.5A1.75 1.75 0 0 0 19 19.25V8" /><path d="M9.5 14.2h5" /></svg>
+          <strong>Request caching</strong>
+          <span>Clients can keep the response, or get 304 when nothing changed.</span>
+          <a class="matrix-start" href={url("docs/#caching")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+        </li>
+        <li>
+          <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5.25" r="2.25" /><circle cx="18" cy="12" r="2.25" /><circle cx="7" cy="18.75" r="2.25" /><path d="M8.1 6.6c3.2.8 6.2 2.5 7.5 3.3M15.9 13.6c-2.3 1.7-5.2 3.4-6.5 4" /></svg>
+          <strong>Custom router</strong>
+          <span>A path can be fixed, take a parameter, or catch the rest.</span>
+          <a class="matrix-start" href={url("docs/#router")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+        </li>
+      </ul>
       </div>
     </div>
   </section>
 
-  <script>
-    import "../scripts/home.ts";
-  </script>
+  <section class="section close">
+    <div class="wrap">
+      <div class="actions">
+        <a class="button" href="https://github.com/dbrrt/bolt">View on GitHub</a>
+        <a class="button button-quiet" href="https://discord.gg/e3SpygCGJU">Join the Discord</a>
+      </div>
+    </div>
+  </section>
+
+  <div class="grain" style={`background-image:url(${url("art/grain.png")})`} aria-hidden="true"></div>
+  <svg class="logo-sprite" aria-hidden="true">
+    {Object.entries(logos).map(([name, path]) => <symbol id={`logo-${name}`} viewBox="0 0 24 24"><path d={path} fill="currentColor" /></symbol>)}
+  </svg>
 </Base>

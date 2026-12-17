@@ -5,28 +5,22 @@ import { isCurrent, url } from "../lib/url";
 const home = isCurrent(Astro.url.pathname);
 const docs = isCurrent(Astro.url.pathname, "docs/") || isCurrent(Astro.url.pathname, "reference/");
 const install = home ? "#install" : url("#install");
-const benchmarks = home ? "#benchmarks" : url("#benchmarks");
 const { repoUrl, release } = await githubMeta();
 ---
 
 <header class="top">
   <div class="wrap top-inner">
-    <nav class="crumb" aria-label="Breadcrumb">
-      <a href="https://dbrrt.github.io/">dbrrt</a>
-      <span class="crumb-sep" aria-hidden="true">&gt;</span>
-      <a class="mark" href={url()} aria-current={home ? "page" : undefined}>
+    <a class="mark" href={url()} aria-current={home ? "page" : undefined}>
       <svg class="brand-mark" viewBox="0 0 1850 714" aria-hidden="true">
         <path fill="currentColor" d="M0 598 105 0H237L187 285L272 216H446L537 328L485 620L376 714H94ZM319 602 364 563 398 367 367 328H269L163 418L138 563L169 602ZM589 602 640 312 752 216H1037L1129 328L1078 620L969 714H681ZM914 604 955 569 991 361 962 326H805L764 361L727 569L756 604ZM1303 0H1435L1308 714H1176ZM1497 604 1546 327H1456L1476 216H1568L1596 54H1726L1698 216H1850L1830 328H1678L1635 569L1664 602H1782L1762 714H1589Z" />
       </svg>
       <span class="sr-only">bolt</span>
     </a>
-    </nav>
     <div class="top-right">
       <div id="docsearch"></div>
       <nav class="nav" id="site-nav" aria-label="Primary">
-        <a href={install}>Install</a>
-        <a href={benchmarks}>Benchmarks</a>
         <a href={url("docs/")} aria-current={docs ? "page" : undefined}>Docs</a>
+        <a href={install}>Install</a>
         <a class="nav-discord" href="https://discord.gg/e3SpygCGJU" aria-label="Discord">
           <svg class="nav-discord-mark" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028 14.09 14.09 0 0 0 1.226-1.994.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z" /></svg>
           <span class="tip" aria-hidden="true">Discord</span>
