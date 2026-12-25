@@ -1,6 +1,7 @@
 ---
 title: Router
 description: Comptime routes with parameters and a wildcard.
+icon: route
 order: 130
 ---
 

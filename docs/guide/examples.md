@@ -1,6 +1,7 @@
 ---
 title: Examples
 description: Pages, JSON, benchmarks, middleware, caching, and a custom router.
+icon: layout-grid
 order: 40
 ---
 
@@ -8,7 +9,7 @@ order: 40
 
 `resp.html` sets the page. Keep that text alive until the response is copied.
 
-```zig
+```zig web.zig
 fn home(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt.Params) void {
     _ = req;
     _ = params;
@@ -26,7 +27,7 @@ var server = bolt.Server.init("127.0.0.1", 8080, &Web.handler, .{});
 
 `Route.post` reads the body. `resp.json` writes the value. A value that does not fit returns `error.NoSpaceLeft` and the body stays empty.
 
-```zig
+```zig api.zig
 fn note(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt.Params) void {
     _ = params;
     resp.json(.{ .len = req.body.len }) catch {
@@ -46,7 +47,7 @@ var server = bolt.Server.init("127.0.0.1", 8080, &Api.handler, .{});
 
 Pass this handler and the samples time it.
 
-```zig
+```zig handler.zig
 const std = @import("std");
 const bolt = @import("bolt");
 
@@ -68,7 +69,7 @@ moon run bolt:bench-grpc
 
 Middleware runs in the order you list it. Call `next` to reach the route. Return without calling it to answer now.
 
-```zig
+```zig middleware.zig
 fn auth(req: *const bolt.Request, resp: *bolt.Response, next: bolt.Next) void {
     if (req.header("authorization") == null) {
         resp.status = 401;
@@ -92,7 +93,7 @@ const Web = bolt.App(&.{auth}, &.{
 
 `cache` sets `cache-control`. `notModified` answers 304 when the tag matches.
 
-```zig
+```zig handler.zig
 fn handler(req: *const bolt.Request, resp: *bolt.Response) void {
     resp.cache("public, max-age=60") catch return;
     if (resp.notModified(req.header("if-none-match"), "\"v1\"") catch return) return;
@@ -104,7 +105,7 @@ fn handler(req: *const bolt.Request, resp: *bolt.Response) void {
 
 `Router` matches a static segment, then `:param`, then a trailing `*wildcard`. `HEAD` on a `GET` route runs the `GET` handler. An unknown path is 404. A known path with the wrong method is 405.
 
-```zig
+```zig routes.zig
 const Routes = bolt.Router(&.{
     bolt.Route.get("/users/:id", getUser),
     bolt.Route.get("/files/*path", getFile),

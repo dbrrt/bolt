@@ -1,6 +1,7 @@
 ---
 title: Server
 description: Server.init takes the address, the port, and the handler.
+icon: server
 order: 90
 ---
 

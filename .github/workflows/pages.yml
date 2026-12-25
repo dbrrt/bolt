@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - apps/site/**
+      - docs/**
       - .github/workflows/pages.yml
   workflow_dispatch:
 
@@ -24,11 +25,39 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Build and upload
-        uses: withastro/action@v6
+      - name: Set up Node
+        uses: actions/setup-node@v7
         with:
-          path: apps/site
-          package-manager: npm
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/site/package-lock.json
+
+      - name: Build the home page
+        working-directory: apps/site
+        run: |
+          npm ci
+          npm run build
+
+      # After the home page, because Astro empties dist.
+      - name: Build the docs
+        uses: dbrrt/openmint@v0.1.1
+        with:
+          directory: docs
+          checks: |
+            validate
+            broken-links --check-anchors
+          out: apps/site/dist/docs
+          base-path: /bolt/docs
+          version: latest
+
+      # Pages reads 404.html only at the top of the site.
+      - name: Use the docs not-found page
+        run: cp apps/site/dist/docs/404.html apps/site/dist/404.html
+
+      - name: Upload
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: apps/site/dist
 
   deploy:
     needs: build

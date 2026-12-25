@@ -1,6 +1,7 @@
 ---
 title: Install
 description: Zig 0.16.0, a fetch, and a build.zig import.
+icon: download
 order: 20
 ---
 
@@ -20,7 +21,7 @@ zig fetch --save git+https://github.com/dbrrt/bolt.git
 
 ## Add it to build.zig
 
-```zig
+```zig build.zig
 const bolt_dep = b.dependency("bolt", .{
     .target = target,
     .optimize = optimize,
@@ -32,6 +33,6 @@ exe.root_module.addImport("bolt", bolt_dep.module("bolt"));
 
 A checkout can point at a directory instead of a fetch.
 
-```zig
+```zig build.zig.zon
 .bolt = .{ .path = "../bolt" },
 ```

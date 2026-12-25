@@ -1,10 +1,9 @@
 ---
 title: Protocols
 description: HTTP/1.1 and HTTP/2 share the server. HTTP/3 and gRPC stay off until you turn them on.
+icon: network
 order: 70
 ---
-
-HTTP/1.1 and HTTP/2 share the same server. HTTP/3 and gRPC stay off until you turn them on.
 
 ## HTTP/1
 
@@ -77,7 +76,9 @@ The local sample is `moon run bolt:bench-grpc`. It answers `Hello, World!`.
 
 Name the message in a `.proto` file, or on the struct. The handler decodes the request, reads the fields, and encodes the reply.
 
-```proto
+<CodeGroup>
+
+```proto hello.proto
 syntax = "proto3";
 
 service Greeter {
@@ -89,7 +90,7 @@ message Hello {
 }
 ```
 
-```zig
+```zig hello.zig
 pub const Hello = struct {
     name: []const u8 = "",
     pub const proto = .{
@@ -98,7 +99,7 @@ pub const Hello = struct {
 };
 ```
 
-```zig
+```zig handler.zig
 const Hello = @import("hello.zig").Hello;
 
 fn handler(req: *const bolt.Request, resp: *bolt.Response) void {
@@ -126,9 +127,11 @@ fn handler(req: *const bolt.Request, resp: *bolt.Response) void {
 }
 ```
 
-The same message can live on the handler instead of in `hello.zig`.
+</CodeGroup>
 
-```zig
+The same message can live in `handler.zig` instead. Replace the import with the struct.
+
+```zig handler.zig
 const Hello = struct {
     name: []const u8 = "",
     pub const proto = .{
@@ -136,6 +139,8 @@ const Hello = struct {
     };
 };
 ```
+
+The request and the reply on the wire:
 
 ```text
 1: bolt

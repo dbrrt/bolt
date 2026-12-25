@@ -1,6 +1,7 @@
 ---
 title: Limits
 description: Defaults for headers, bodies, streams, HTTP/3, and gRPC.
+icon: gauge
 order: 150
 ---
 

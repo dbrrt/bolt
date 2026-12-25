@@ -1,12 +1,13 @@
 ---
 title: Handler
 description: run listens until stop. The handler writes the response.
+icon: file-code
 order: 30
 ---
 
 `run` listens until you stop it. A bad address, or a port already in use, keeps the server from starting. `stop`, from another thread, makes `run` return.
 
-```zig
+```zig main.zig
 const std = @import("std");
 const bolt = @import("bolt");
 

@@ -1,6 +1,7 @@
 ---
 title: Request
 description: Headers, the path, and the query.
+icon: arrow-down-to-line
 order: 100
 ---
 

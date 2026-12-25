@@ -245,37 +245,37 @@ const highlights = [
           <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h4.5l4 6H21" /><path d="M3 18h4.5l4-6" /><path d="M3 12h8.5" /><path d="m17.5 8.5 3.5 3.5-3.5 3.5" /></svg>
           <strong>One handler, four protocols</strong>
           <span>HTTP/1.1 and HTTP/2 share the TCP port. HTTP/3 takes the same port over UDP. One flag adds gRPC.</span>
-          <a class="matrix-start" href={url("docs/#protocols")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+          <a class="matrix-start" href={url("docs/guide/protocols/")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
         </li>
         <li>
           <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>
           <strong>QUIC and TLS 1.3 in Zig</strong>
           <span>HTTP/3 runs on std.crypto. No OpenSSL, no quiche, nothing to link but libc.</span>
-          <a class="matrix-start" href={url("docs/#http3")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+          <a class="matrix-start" href={url("docs/guide/protocols/#http-3")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
         </li>
         <li>
           <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 12 16.8 8" /><circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none" /></svg>
           <strong>Performance</strong>
           <span>2× axum on eight HTTP/2 streams. 4× tonic on eight gRPC calls.</span>
-          <a class="matrix-start" href={url("docs/#performance")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+          <a class="matrix-start" href={url("docs/guide/examples/#performance")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
         </li>
         <li>
           <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5z" /><path d="m3 12 9 5 9-5" /><path d="m3 16 9 5 9-5" /></svg>
           <strong>Middleware</strong>
           <span>A small core, extended through middleware.</span>
-          <a class="matrix-start" href={url("docs/#middleware")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+          <a class="matrix-start" href={url("docs/guide/examples/#middleware")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
         </li>
         <li>
           <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="5" rx="1.25" /><path d="M5 8v11.25A1.75 1.75 0 0 0 6.75 21h10.5A1.75 1.75 0 0 0 19 19.25V8" /><path d="M9.5 14.2h5" /></svg>
           <strong>Request caching</strong>
           <span>Clients can keep the response, or get 304 when nothing changed.</span>
-          <a class="matrix-start" href={url("docs/#caching")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+          <a class="matrix-start" href={url("docs/guide/examples/#request-caching")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
         </li>
         <li>
           <svg class="matrix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5.25" r="2.25" /><circle cx="18" cy="12" r="2.25" /><circle cx="7" cy="18.75" r="2.25" /><path d="M8.1 6.6c3.2.8 6.2 2.5 7.5 3.3M15.9 13.6c-2.3 1.7-5.2 3.4-6.5 4" /></svg>
           <strong>Custom router</strong>
           <span>A path can be fixed, take a parameter, or catch the rest.</span>
-          <a class="matrix-start" href={url("docs/#router")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
+          <a class="matrix-start" href={url("docs/guide/examples/#custom-router")}>Get started<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
         </li>
       </ul>
       </div>

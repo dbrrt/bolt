@@ -1,6 +1,7 @@
 ---
 title: Protobuf
 description: proto fields, decode, and encode.
+icon: binary
 order: 170
 ---
 

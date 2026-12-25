@@ -1,12 +1,13 @@
 ---
 title: Authentication
 description: Read a bearer token and ask the identity provider who it is.
+icon: lock
 order: 50
 ---
 
 Read `authorization` on the request. No header, a value that does not start with `Bearer `, or an empty token is 401.
 
-```zig
+```zig handler.zig
 fn handler(
     req: *const bolt.Request,
     resp: *bolt.Response,
@@ -32,7 +33,7 @@ fn handler(
 
 Start one runtime before the server. The identity provider call uses it.
 
-```zig
+```zig main.zig
 var io_state: std.Io.Threaded = undefined;
 
 pub fn main() !void {
@@ -45,7 +46,7 @@ pub fn main() !void {
 
 Send the token to your identity provider. A rejected token is 401. Any other failure is 502. The reply is `sub`, and `name` and `email` when the provider sends them.
 
-```zig
+```zig user.zig
 fn userInfo(resp: *bolt.Response, token: []const u8) void {
     const Profile = struct {
         sub: []const u8,

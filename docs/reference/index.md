@@ -6,12 +6,12 @@ order: 80
 
 The types the handler uses.
 
-- [Server](/bolt/reference/server/)
-- [Request](/bolt/reference/request/)
-- [Response](/bolt/reference/response/)
-- [Caching](/bolt/reference/caching/)
-- [Router](/bolt/reference/router/)
-- [App](/bolt/reference/app/)
-- [Limits](/bolt/reference/limits/)
-- [Status](/bolt/reference/status/)
-- [Protobuf](/bolt/reference/protobuf/)
+- [Server](https://dbrrt.github.io/bolt/docs/reference/server/)
+- [Request](https://dbrrt.github.io/bolt/docs/reference/request/)
+- [Response](https://dbrrt.github.io/bolt/docs/reference/response/)
+- [Caching](https://dbrrt.github.io/bolt/docs/reference/caching/)
+- [Router](https://dbrrt.github.io/bolt/docs/reference/router/)
+- [App](https://dbrrt.github.io/bolt/docs/reference/app/)
+- [Limits](https://dbrrt.github.io/bolt/docs/reference/limits/)
+- [Status](https://dbrrt.github.io/bolt/docs/reference/status/)
+- [Protobuf](https://dbrrt.github.io/bolt/docs/reference/protobuf/)

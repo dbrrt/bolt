@@ -1,6 +1,7 @@
 ---
 title: Limits
 description: Header size, body size, idle time, workers, and extended methods.
+icon: gauge
 order: 60
 ---
 

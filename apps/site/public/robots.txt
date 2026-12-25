@@ -2,3 +2,4 @@ User-agent: *
 Allow: /
 
 Sitemap: https://dbrrt.github.io/bolt/sitemap-index.xml
+Sitemap: https://dbrrt.github.io/bolt/docs/sitemap.xml

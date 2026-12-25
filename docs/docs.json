@@ -1,0 +1,89 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "name": "bolt",
+  "description": "HTTP/1.1, HTTP/2, HTTP/3, and gRPC from one handler, in Zig.",
+  "theme": "aspen",
+  "version": 2,
+  "colors": {
+    "primary": "#4f62f8",
+    "light": "#8b97ff"
+  },
+  "icons": { "library": "lucide" },
+  "logo": {
+    "light": "/logo.svg",
+    "dark": "/logo-dark.svg",
+    "href": "https://dbrrt.github.io/bolt/"
+  },
+  "favicon": "/favicon.svg",
+  "seo": {
+    "metatags": {
+      "canonical": "https://dbrrt.github.io/bolt/docs",
+      "og:image": "https://dbrrt.github.io/bolt/og.png"
+    }
+  },
+  "navbar": {
+    "links": [
+      { "label": "Home", "href": "https://dbrrt.github.io/bolt/" },
+      { "label": "Discord", "href": "https://discord.gg/e3SpygCGJU" },
+      { "type": "github", "href": "https://github.com/dbrrt/bolt" }
+    ]
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/dbrrt/bolt",
+      "discord": "https://discord.gg/e3SpygCGJU"
+    }
+  },
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Guide",
+        "icon": "book-open",
+        "groups": [
+          {
+            "group": "Getting started",
+            "pages": ["index", "guide/install", "guide/handler"]
+          },
+          {
+            "group": "Build",
+            "pages": [
+              "guide/examples",
+              "guide/authentication",
+              "guide/limits",
+              "guide/protocols"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Reference",
+        "icon": "square-terminal",
+        "groups": [
+          {
+            "group": "Server",
+            "pages": ["reference/server", "reference/limits", "reference/status"]
+          },
+          {
+            "group": "Handler",
+            "pages": ["reference/request", "reference/response", "reference/caching"]
+          },
+          {
+            "group": "Routing",
+            "pages": ["reference/router", "reference/app"]
+          },
+          {
+            "group": "Messages",
+            "pages": ["reference/protobuf"]
+          }
+        ]
+      }
+    ]
+  },
+  "redirects": [
+    { "source": "/guide", "destination": "/" },
+    { "source": "/reference", "destination": "/reference/server" }
+  ],
+  "contextual": {
+    "options": ["copy", "view", "chatgpt", "claude"]
+  }
+}

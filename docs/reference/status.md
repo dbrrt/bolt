@@ -1,6 +1,7 @@
 ---
 title: Status
 description: Statuses for a request the server rejects.
+icon: circle-alert
 order: 160
 ---
 

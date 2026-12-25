@@ -6,9 +6,9 @@ order: 10
 
 Install the package, write a handler, and turn protocols on when you need them.
 
-- [Install](/bolt/guide/install/)
-- [Handler](/bolt/guide/handler/)
-- [Examples](/bolt/guide/examples/)
-- [Authentication](/bolt/guide/authentication/)
-- [Limits](/bolt/guide/limits/)
-- [Protocols](/bolt/guide/protocols/)
+- [Install](https://dbrrt.github.io/bolt/docs/guide/install/)
+- [Handler](https://dbrrt.github.io/bolt/docs/guide/handler/)
+- [Examples](https://dbrrt.github.io/bolt/docs/guide/examples/)
+- [Authentication](https://dbrrt.github.io/bolt/docs/guide/authentication/)
+- [Limits](https://dbrrt.github.io/bolt/docs/guide/limits/)
+- [Protocols](https://dbrrt.github.io/bolt/docs/guide/protocols/)
