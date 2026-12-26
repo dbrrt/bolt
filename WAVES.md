@@ -15,7 +15,8 @@ Each wave is one shippable slice. Later waves wait on the depends line. A wave t
 - Opt-in unary gRPC and server-streaming gRPC on HTTP/2 and HTTP/3. One request message. Up to 32 response messages. No client streaming, no bidirectional streaming, no compression.
 - `resp.setStream` (up to 8 chunks), `resp.acceptWebSocket` (HTTP/1.1, unfragmented, payload cap 65535), `resp.html`, `resp.json`, `cache`, and `notModified`.
 - `bolt.protobuf` singular fields. Packed lists are walked with `Reader`. Generated `encode` and `decode` are singular only.
-- Listen address is IPv4. There is no public `Client`.
+- Listen address is IPv4.
+- `bolt.Client.fetch` sends one request on HTTP/1.1, cleartext HTTP/2, HTTPS, or HTTP/3. The caller owns the response buffers. HTTPS and HTTP/3 need `Tls.cert_pem`.
 
 ## Rules for every wave
 
@@ -32,6 +33,8 @@ Each wave is one shippable slice. Later waves wait on the depends line. A wave t
 
 ### 012 — Public HTTP/1.1 client
 
+Done. `bolt.Client.fetch` sends one cleartext HTTP/1.1 request. The caller owns the wire, header, and body buffers. `h2c`, `https`, and `http3` fail before connect.
+
 One request on cleartext HTTP/1.1. The caller owns the response body buffer.
 
 - In: `bolt.Client`, `Protocol.http1`, host, port, method, target, optional headers, optional body. Status, headers, and body written into caller buffers.
@@ -41,6 +44,8 @@ One request on cleartext HTTP/1.1. The caller owns the response body buffer.
 - Done when: `zig build test` covers the GET, a POST with a body, a 404, and the pre-connect refusals.
 
 ### 013 — Public cleartext HTTP/2 client
+
+Done. `Protocol.h2c` sends the prior-knowledge preface and one stream on the same `Client.fetch` call.
 
 The same `Client` call with `Protocol.h2c`. One stream. Prior-knowledge preface.
 
@@ -52,6 +57,8 @@ The same `Client` call with `Protocol.h2c`. One stream. Prior-knowledge preface.
 
 ### 014 — HTTPS client
 
+Done. `Protocol.https` runs TLS 1.3 and matches `Tls.cert_pem` exactly. ALPN is only `http/1.1` or only `h2`. A missing certificate fails before connect.
+
 Fills `Protocol.https`. TLS 1.3, exact certificate match against the PEM the caller passes.
 
 - In: `Tls.cert_pem`. ALPN is only `http/1.1` or only `h2`, as the caller asked. Suites match the TCP TLS server.
@@ -62,6 +69,8 @@ Fills `Protocol.https`. TLS 1.3, exact certificate match against the PEM the cal
 
 ### 015 — HTTP/3 client
 
+Done. `Protocol.http3` sends one request after the QUIC handshake when `Tls.cert_pem` matches. A missing certificate fails before a UDP socket is opened.
+
 Fills `Protocol.http3` on the same `Client` when `Tls.cert_pem` is set.
 
 - In: one request after the QUIC handshake. Exact certificate match. UDP opens only after the certificate is present.
@@ -71,6 +80,8 @@ Fills `Protocol.http3` on the same `Client` when `Tls.cert_pem` is set.
 - Done when: tests cover the GET, the missing certificate, and a mismatched certificate.
 
 ### 016 — Client request headers and methods
+
+Done. `Call.headers` is capped at 32. HTTP/1.1 sends the method and those headers. The handler sees `PUT` when the server allows extended methods.
 
 The client from 012–015 sends caller headers and `PUT`, `DELETE`, `OPTIONS`, and `PATCH` when the caller asks.
 

@@ -287,6 +287,12 @@ pub const Identity = struct {
     }
 };
 
+/// Decode one PEM certificate into `dest`. Empty or non-PEM input is `error.Crypto`.
+pub fn certDer(cert_pem: []const u8, dest: []u8) Error!usize {
+    if (cert_pem.len == 0) return error.Crypto;
+    return decodePem(cert_pem, dest);
+}
+
 pub fn loadIdentity(cert_pem: []const u8, key_pem: []const u8) Error!Identity {
     if (cert_pem.len == 0 or key_pem.len == 0) return error.Crypto;
     var id: Identity = .{};
@@ -487,6 +493,8 @@ pub const Handshake = struct {
     /// the check only confirms the certificate is well formed; CertificateVerify still proves the server
     /// holds the key. It costs one P-256 verification (about 0.7 ms), which a load generator can skip.
     verify_cert_signature: bool = true,
+    /// When set, the server certificate DER must match these bytes.
+    expect_der: []const u8 = "",
 
     pub fn initClient(seed: [32]u8, random_bytes: [32]u8, local_cid: [8]u8, original_dcid: [8]u8) Error!Handshake {
         const kp = std.crypto.dh.X25519.KeyPair.generateDeterministic(seed) catch return error.Crypto;
@@ -860,6 +868,7 @@ pub const Handshake = struct {
         p += 3;
         if (p + cert_len > body.len) return error.Crypto;
         const der = body[p .. p + cert_len];
+        if (self.expect_der.len > 0 and !std.mem.eql(u8, der, self.expect_der)) return error.Crypto;
         const parsed = (std.crypto.Certificate{ .buffer = der, .index = 0 }).parse() catch return error.Crypto;
         if (parsed.signature_algorithm != .ecdsa_with_SHA256) return error.Crypto;
         const pk = parsed.pubKey();

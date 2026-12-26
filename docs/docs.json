@@ -42,7 +42,7 @@
         "groups": [
           {
             "group": "Getting started",
-            "pages": ["index", "guide/install", "guide/handler"]
+            "pages": ["index", "guide/install", "guide/handler", "guide/client"]
           },
           {
             "group": "Build",
@@ -61,7 +61,7 @@
         "groups": [
           {
             "group": "Server",
-            "pages": ["reference/server", "reference/limits", "reference/status"]
+            "pages": ["reference/server", "reference/client", "reference/limits", "reference/status"]
           },
           {
             "group": "Handler",

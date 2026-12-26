@@ -191,18 +191,24 @@ fn takeBodies(payload: []const u8, have: *[3]bool) !void {
 
 /// One GET against an HTTP/3 server already listening on `127.0.0.1:port`.
 pub fn fetch(port: u16, path: []const u8, authority: []const u8, body_buf: []u8) !Fetch {
-    return fetchWith(port, path, authority, body_buf, true, null, null);
+    return fetchWith("127.0.0.1", port, path, authority, body_buf, true, null, null, "");
+}
+
+/// One request to `host`:`port`. `expect_der` is the certificate the handshake must present.
+pub fn fetchPublic(host: []const u8, port: u16, path: []const u8, authority: []const u8, body_buf: []u8, expect_der: []const u8) !Fetch {
+    return fetchWith(host, port, path, authority, body_buf, true, null, null, expect_der);
 }
 
 /// Handshake with `alpn`, send `frames` as one 1-RTT packet, and return the server's 1-RTT payload.
 pub fn fetchFrames(port: u16, alpn: []const u8, frames: []const u8, out: []u8) ![]const u8 {
-    const got = try fetchWith(port, "/", "localhost", out, false, alpn, frames);
+    const got = try fetchWith("127.0.0.1", port, "/", "localhost", out, false, alpn, frames, "");
     return got.body;
 }
 
 /// `fetch`, with the choice of checking the certificate's own signature. Load generators turn it off
 /// so the measurement is the server's handshake and not a second P-256 verification in the client.
 fn fetchWith(
+    host: []const u8,
     port: u16,
     path: []const u8,
     authority: []const u8,
@@ -210,6 +216,7 @@ fn fetchWith(
     verify_cert: bool,
     alpn: ?[]const u8,
     raw: ?[]const u8,
+    expect_der: []const u8,
 ) !Fetch {
     const fd = try udpSocket();
     defer _ = posix.system.close(fd);
@@ -224,6 +231,7 @@ fn fetchWith(
     quic.randomBytes(&original);
     var client = try quic_tls.Handshake.initClient(seed, random_bytes, local, original);
     client.verify_cert_signature = verify_cert;
+    client.expect_der = expect_der;
     if (alpn) |name| try client.setAlpn(&.{name});
     try client.writeClientHello();
 
@@ -232,7 +240,7 @@ fn fetchWith(
     const client_crypto = try quic.writeCrypto(&frame, client.initial_send[0..client.initial_send_len]);
     const initial_keys = quic_tls.initialLevel(&original);
     const pn = try quic.writeLongPacket(&packet, .initial, &original, &local, frame[0..client_crypto], initial_keys.client, 0, 1200);
-    try sendUdp(fd, port, packet[0..pn]);
+    try sendUdp(fd, host, port, packet[0..pn]);
 
     var recv_buf: [4096]u8 = undefined;
     var plain: [4096]u8 = undefined;
@@ -248,7 +256,7 @@ fn fetchWith(
     while (attempt < 16) : (attempt += 1) {
         const got = recvUdp(fd, &recv_buf) catch |err| {
             if (err == error.Timeout and !sent_fin) {
-                try sendUdp(fd, port, packet[0..pn]);
+                try sendUdp(fd, host, port, packet[0..pn]);
                 continue;
             }
             return err;
@@ -259,7 +267,7 @@ fn fetchWith(
                 const fin_crypto = try quic.writeCrypto(&frame, client.handshake_send[0..client.handshake_send_len]);
                 const hs_keys = quic_tls.quicKeys(client.client_hs_secret, client.suite);
                 const fin_n = try quic.writeLongPacket(&packet, .handshake, &server_cid, &local, frame[0..fin_crypto], hs_keys, 0, 0);
-                try sendUdp(fd, port, packet[0..fin_n]);
+                try sendUdp(fd, host, port, packet[0..fin_n]);
                 sent_fin = true;
             }
             if (sent_fin and !sent_get) {
@@ -270,7 +278,7 @@ fn fetchWith(
                 };
                 const app_c = quic_tls.quicKeys(client.client_app_secret, client.suite);
                 const app_n = try quic.writeShortPacket(&packet, &server_cid, req_bytes, app_c, 0);
-                try sendUdp(fd, port, packet[0..app_n]);
+                try sendUdp(fd, host, port, packet[0..app_n]);
                 sent_get = true;
             }
             continue;
@@ -290,7 +298,7 @@ fn fetchWith(
         const close_frame = [_]u8{ 0x1c, 0x00, 0x00, 0x00 };
         const app_c = quic_tls.quicKeys(client.client_app_secret, client.suite);
         if (quic.writeShortPacket(&packet, &server_cid, &close_frame, app_c, 1)) |close_n| {
-            sendUdp(fd, port, packet[0..close_n]) catch {};
+            sendUdp(fd, host, port, packet[0..close_n]) catch {};
         } else |_| {}
         return .{ .status = reply.status, .body = body_buf[0..reply.body_len] };
     }
@@ -548,7 +556,7 @@ fn openSession(port: u16) !Session {
     const client_crypto = try quic.writeCrypto(&frame, client.initial_send[0..client.initial_send_len]);
     const initial_keys = quic_tls.initialLevel(&original);
     const initial_n = try quic.writeLongPacket(&packet, .initial, &original, &local, frame[0..client_crypto], initial_keys.client, 0, 1200);
-    try sendUdp(fd, port, packet[0..initial_n]);
+    try sendUdp(fd, "127.0.0.1", port, packet[0..initial_n]);
 
     var recv_buf: [4096]u8 = undefined;
     var plain: [4096]u8 = undefined;
@@ -561,7 +569,7 @@ fn openSession(port: u16) !Session {
     while (attempt < 16) : (attempt += 1) {
         const got = recvUdp(fd, &recv_buf) catch |err| {
             if (err == error.Timeout) {
-                try sendUdp(fd, port, packet[0..initial_n]);
+                try sendUdp(fd, "127.0.0.1", port, packet[0..initial_n]);
                 continue;
             }
             return err;
@@ -572,7 +580,7 @@ fn openSession(port: u16) !Session {
         const fin_crypto = try quic.writeCrypto(&frame, client.handshake_send[0..client.handshake_send_len]);
         const hs_keys = quic_tls.quicKeys(client.client_hs_secret, client.suite);
         const fin_n = try quic.writeLongPacket(&packet, .handshake, &server_cid, &local, frame[0..fin_crypto], hs_keys, 0, 0);
-        try sendUdp(fd, port, packet[0..fin_n]);
+        try sendUdp(fd, "127.0.0.1", port, packet[0..fin_n]);
         return .{
             .fd = fd,
             .port = port,
@@ -601,7 +609,7 @@ fn exchange(session: *Session, depth: usize, body: []u8) !usize {
     const app_c = quic_tls.quicKeys(session.client.client_app_secret, session.client.suite);
     const app_n = try quic.writeShortPacket(&packet, &session.server_cid, req[0..req_n], app_c, session.pn);
     session.pn += 1;
-    try sendUdp(session.fd, session.port, packet[0..app_n]);
+    try sendUdp(session.fd, "127.0.0.1", session.port, packet[0..app_n]);
 
     var seen = [_]bool{ false, false, false, false, false, false, false, false };
     var good: usize = 0;
@@ -746,8 +754,8 @@ fn udpSocket() !posix.fd_t {
     return fd;
 }
 
-fn sendUdp(fd: posix.fd_t, port: u16, bytes: []const u8) !void {
-    const ip4 = std.Io.net.Ip4Address.parse("127.0.0.1", port) catch return error.Socket;
+fn sendUdp(fd: posix.fd_t, host: []const u8, port: u16, bytes: []const u8) !void {
+    const ip4 = std.Io.net.Ip4Address.parse(host, port) catch return error.Socket;
     const addr: posix.sockaddr.in = .{
         .port = std.mem.nativeToBig(u16, ip4.port),
         .addr = @bitCast(ip4.bytes),

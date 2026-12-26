@@ -59,6 +59,8 @@ pub const Session = struct {
     offer_chacha: bool = true,
     ready: bool = false,
     cert_pub: [65]u8 = [_]u8{0} ** 65,
+    /// When set, the server certificate DER must match these bytes.
+    expect_der: []const u8 = "",
 
     pub fn initServer(identity: *const quic_tls.Identity, seed: [32]u8, random_bytes: [32]u8) Error!Session {
         const kp = std.crypto.dh.X25519.KeyPair.generateDeterministic(seed) catch return error.Crypto;
@@ -418,6 +420,7 @@ pub const Session = struct {
         p += 3;
         if (p + cert_len > body.len) return error.Crypto;
         const der = body[p .. p + cert_len];
+        if (self.expect_der.len > 0 and !std.mem.eql(u8, der, self.expect_der)) return error.Crypto;
         const parsed = (std.crypto.Certificate{ .buffer = der, .index = 0 }).parse() catch return error.Crypto;
         const pk = parsed.pubKey();
         if (pk.len != 65) return error.Crypto;

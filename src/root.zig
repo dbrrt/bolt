@@ -22,6 +22,7 @@ pub const ws = @import("ws.zig");
 pub const qpack = @import("qpack.zig");
 pub const h3 = @import("h3.zig");
 pub const protobuf = @import("protobuf.zig");
+pub const client = @import("client.zig");
 pub const conformance = @import("conformance.zig");
 
 pub const Server = server.Server;
@@ -39,6 +40,9 @@ pub const Params = router.Params;
 pub const App = app.App;
 pub const Middleware = app.Middleware;
 pub const Next = app.Next;
+pub const Client = client.Client;
+pub const Protocol = client.Protocol;
+pub const Tls = client.Tls;
 
 const h3_test_client = @import("h3_test_client.zig");
 
@@ -97,6 +101,7 @@ test {
     _ = h3;
     _ = @import("grpc.zig");
     _ = protobuf;
+    _ = client;
     _ = @import("h3_test_client.zig");
     _ = @import("h3_fixture.zig");
 }

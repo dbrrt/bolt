@@ -8,6 +8,7 @@ Install the package, write a handler, and turn protocols on when you need them.
 
 - [Install](https://dbrrt.github.io/bolt/docs/guide/install/)
 - [Handler](https://dbrrt.github.io/bolt/docs/guide/handler/)
+- [Client](https://dbrrt.github.io/bolt/docs/guide/client/)
 - [Examples](https://dbrrt.github.io/bolt/docs/guide/examples/)
 - [Authentication](https://dbrrt.github.io/bolt/docs/guide/authentication/)
 - [Limits](https://dbrrt.github.io/bolt/docs/guide/limits/)

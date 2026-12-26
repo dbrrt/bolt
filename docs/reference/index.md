@@ -1,12 +1,13 @@
 ---
 title: Reference
-description: Server, Request, Response, caching, Router, App, Limits, and protobuf messages.
+description: Server, Client, Request, Response, caching, Router, App, Limits, and protobuf messages.
 order: 80
 ---
 
 The types the handler uses.
 
 - [Server](https://dbrrt.github.io/bolt/docs/reference/server/)
+- [Client](https://dbrrt.github.io/bolt/docs/reference/client/)
 - [Request](https://dbrrt.github.io/bolt/docs/reference/request/)
 - [Response](https://dbrrt.github.io/bolt/docs/reference/response/)
 - [Caching](https://dbrrt.github.io/bolt/docs/reference/caching/)
