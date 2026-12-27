@@ -398,7 +398,7 @@ fn loadWorker(w: *LoadWorker) void {
     var body: [64]u8 = undefined;
     while (monoNs() < w.end_ns) {
         const t0 = monoNs();
-        const got = fetchWith(w.port, "/plaintext", "localhost", &body, false, null, null) catch |err| {
+        const got = fetchWith("127.0.0.1", w.port, "/plaintext", "localhost", &body, false, null, null, "") catch |err| {
             if (monoNs() >= w.warmup_ns) {
                 if (w.errors == 0) std.log.err("h3 fetch: {s}", .{@errorName(err)});
                 w.errors += 1;

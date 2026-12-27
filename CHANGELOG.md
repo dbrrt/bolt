@@ -39,6 +39,7 @@ All notable changes to this project are documented in this file.
 ### Fixed
 
 - macOS re-arms the kqueue write filter after `EV_ONESHOT` so a large body is not cut off.
+- `bolt-bench` ReleaseFast compiles the HTTP/3 load worker against the current client call.
 
 ## [0.0.3] - 2026-12-12
 
