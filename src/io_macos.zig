@@ -200,6 +200,10 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
 
             var dead = (ev.flags & std.c.EV.ERROR) != 0;
 
+            // EV_ONESHOT drops the write filter after it fires. Clear the flag
+            // so a body that still does not fit can arm the filter again.
+            if (ev.filter == std.c.EVFILT.WRITE) c.write_armed = false;
+
             if (!dead and ev.filter == std.c.EVFILT.READ) {
                 const was_incomplete = (c.incomplete_since_ms != 0);
                 if (phases[slot] == 2) {

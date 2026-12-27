@@ -15,11 +15,23 @@ const tls_mod = @import("tls.zig");
 const ws_mod = @import("ws.zig");
 
 const large_static_asset = [_]u8{'A'} ** 65536;
+const mid_static_asset = [_]u8{'C'} ** 20000;
+const huge_static_asset = [_]u8{'B'} ** (2 * 1024 * 1024);
 
 fn testHandler(req: *const conn.Request, resp: *conn.Response) void {
     if (std.mem.eql(u8, req.target, "/large-asset")) {
         resp.setHeader("content-type", "application/octet-stream") catch {};
         resp.body = &large_static_asset;
+        return;
+    }
+    if (std.mem.eql(u8, req.target, "/mid-asset")) {
+        resp.setHeader("content-type", "application/octet-stream") catch {};
+        resp.body = &mid_static_asset;
+        return;
+    }
+    if (std.mem.eql(u8, req.target, "/huge-asset")) {
+        resp.setHeader("content-type", "application/octet-stream") catch {};
+        resp.body = &huge_static_asset;
         return;
     }
     if (std.mem.eql(u8, req.target, "/plaintext")) {
@@ -389,6 +401,69 @@ test "vectored writev streams 64 KiB response body (>16 KiB write_cap) zero-copy
     try std.testing.expect(std.mem.find(u8, full, "content-length: 65536\r\n") != null);
     const hdr_end = std.mem.find(u8, full, "\r\n\r\n").? + 4;
     try std.testing.expectEqual(@as(usize, 65536), full.len - hdr_end);
+}
+
+test "a slow reader still receives a body larger than the write buffer" {
+    var srv = server.Server.init("127.0.0.1", 0, testHandler, .{
+        .workers = 1,
+    });
+    try srv.listen();
+    const port = std.mem.bigToNative(u16, srv.bound_addr.port);
+    const th = try std.Thread.spawn(.{}, runTestServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    const ip4 = try std.Io.net.Ip4Address.parse("127.0.0.1", port);
+    const addr: posix.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, ip4.port),
+        .addr = @bitCast(ip4.bytes),
+    };
+
+    const rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expectEqual(posix.E.SUCCESS, posix.errno(rc));
+    const fd: posix.fd_t = @intCast(rc);
+    defer _ = posix.system.close(fd);
+
+    const timeout = posix.timeval{ .sec = 3, .usec = 0 };
+    try std.testing.expectEqual(
+        posix.E.SUCCESS,
+        posix.errno(posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&timeout), @sizeOf(posix.timeval))),
+    );
+    const small: u32 = 2048;
+    _ = posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, std.mem.asBytes(&small), @sizeOf(u32));
+
+    try std.testing.expectEqual(
+        posix.E.SUCCESS,
+        posix.errno(posix.system.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in))),
+    );
+
+    const req = "GET /huge-asset HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    _ = posix.system.write(fd, req.ptr, req.len);
+
+    const gpa = std.testing.allocator;
+    const recv_buf = try gpa.alloc(u8, huge_static_asset.len + 4096);
+    defer gpa.free(recv_buf);
+
+    var total: usize = 0;
+    while (total < recv_buf.len) {
+        const rrc = posix.system.read(fd, recv_buf[total..].ptr, @min(@as(usize, 4096), recv_buf.len - total));
+        const err = posix.errno(rrc);
+        if (err == .AGAIN or err == .TIMEDOUT) break;
+        try std.testing.expectEqual(posix.E.SUCCESS, err);
+        const n: usize = @intCast(rrc);
+        if (n == 0) break;
+        total += n;
+        const pause = posix.timespec{ .sec = 0, .nsec = 2_000_000 };
+        _ = posix.system.nanosleep(&pause, null);
+    }
+
+    const full = recv_buf[0..total];
+    try std.testing.expect(std.mem.startsWith(u8, full, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.find(u8, full, "content-length: 2097152\r\n") != null);
+    const hdr_end = std.mem.find(u8, full, "\r\n\r\n").? + 4;
+    try std.testing.expectEqual(huge_static_asset.len, full.len - hdr_end);
 }
 
 test "extended HTTP methods (PUT/DELETE/OPTIONS/PATCH), IMF-fixdate Date header, and chunked response encoding" {
@@ -1246,6 +1321,59 @@ test "HTTP/2 listener: several workers and a second stream on the same connectio
     var buf2: [2048]u8 = undefined;
     const n2 = try readFor(fd, &buf2, "Hello, World!");
     try std.testing.expect(std.mem.find(u8, buf2[0..n2], "Hello, World!") != null);
+}
+
+test "HTTP/2 listener sends a response body larger than the 8 KiB write buffer" {
+    var srv = server.Server.init("127.0.0.1", 0, testHandler, .{
+        .workers = 1,
+    });
+    try srv.listen();
+    const port = std.mem.bigToNative(u16, srv.bound_addr.port);
+    const th = try std.Thread.spawn(.{}, runTestServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    const fd = try tcpConnect(port);
+    defer _ = posix.system.close(fd);
+    const timeout = posix.timeval{ .sec = 2, .usec = 0 };
+    try std.testing.expectEqual(
+        posix.E.SUCCESS,
+        posix.errno(posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&timeout), @sizeOf(posix.timeval))),
+    );
+
+    var first: [256]u8 = undefined;
+    const nfirst = h2Get(&first, "GET", "/plaintext", "127.0.0.1", &.{}, 1, true);
+    try writeAllFd(fd, first[0..nfirst]);
+    var hello: [2048]u8 = undefined;
+    _ = try readFor(fd, &hello, "Hello, World!");
+
+    var req: [128]u8 = undefined;
+    var pos: usize = 0;
+    var block: [64]u8 = undefined;
+    const bn = h2.encodeRequest(&block, "GET", "/mid-asset", "127.0.0.1", &.{});
+    h2.appendFrame(&req, &pos, .headers, h2_end_headers | h2_end_stream, 3, block[0..bn]);
+    try writeAllFd(fd, req[0..pos]);
+
+    var buf: [24000]u8 = undefined;
+    var total: usize = 0;
+    var seen: usize = 0;
+    while (total < buf.len) {
+        const rrc = posix.system.read(fd, buf[total..].ptr, buf.len - total);
+        const err = posix.errno(rrc);
+        if (err == .AGAIN or err == .TIMEDOUT) break;
+        try std.testing.expectEqual(posix.E.SUCCESS, err);
+        const n: usize = @intCast(rrc);
+        if (n == 0) break;
+        total += n;
+        seen = 0;
+        for (buf[0..total]) |b| {
+            if (b == 'C') seen += 1;
+        }
+        if (seen >= mid_static_asset.len) break;
+    }
+    try std.testing.expectEqual(mid_static_asset.len, seen);
 }
 
 threadlocal var h3_seen: [96]u8 = undefined;

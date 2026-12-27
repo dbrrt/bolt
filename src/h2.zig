@@ -189,7 +189,7 @@ pub const Conn = struct {
             };
             if (got == 0) return false;
             rlen += got;
-            var tx = SliceTx{ .buf = &wbuf };
+            var tx = SliceTx{ .buf = &wbuf, .fd = fd };
             const fast = self.pumpFast(&rbuf, &rlen, &tx) catch return false;
             if (!fast) {
                 self.push(rbuf[0..rlen], &tx) catch return false;
@@ -1222,10 +1222,20 @@ fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) bool {
 const SliceTx = struct {
     buf: []u8,
     len: usize = 0,
+    /// When set, a full buffer is written to this socket so a response can exceed `buf`.
+    fd: std.posix.fd_t = -1,
     fn write(self: *SliceTx, bytes: []const u8) error{NoSpaceLeft}!void {
-        if (self.len + bytes.len > self.buf.len) return error.NoSpaceLeft;
-        @memcpy(self.buf[self.len..][0..bytes.len], bytes);
-        self.len += bytes.len;
+        var off: usize = 0;
+        while (off < bytes.len) {
+            if (self.len == self.buf.len) {
+                if (self.fd < 0 or !writeAllFd(self.fd, self.buf[0..self.len])) return error.NoSpaceLeft;
+                self.len = 0;
+            }
+            const take = @min(bytes.len - off, self.buf.len - self.len);
+            @memcpy(self.buf[self.len..][0..take], bytes[off..][0..take]);
+            self.len += take;
+            off += take;
+        }
     }
 };
 
