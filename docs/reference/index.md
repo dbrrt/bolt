@@ -14,5 +14,6 @@ The types the handler uses.
 - [Router](https://dbrrt.github.io/bolt/docs/reference/router/)
 - [App](https://dbrrt.github.io/bolt/docs/reference/app/)
 - [Limits](https://dbrrt.github.io/bolt/docs/reference/limits/)
+- [TLS](https://dbrrt.github.io/bolt/docs/reference/tls/)
 - [Status](https://dbrrt.github.io/bolt/docs/reference/status/)
 - [Protobuf](https://dbrrt.github.io/bolt/docs/reference/protobuf/)

@@ -9,6 +9,7 @@ const tls = @import("tls.zig");
 const quic = @import("quic.zig");
 const quic_tls = @import("quic_tls.zig");
 const h3_test_client = @import("h3_test_client.zig");
+const grpc = @import("grpc.zig");
 
 pub const Protocol = enum {
     http1,
@@ -28,6 +29,7 @@ pub const Error = error{
     BodyTooLarge,
     NoSpace,
     Crypto,
+    Timeout,
 };
 
 /// Certificate the HTTPS client requires. Empty fails before connect.
@@ -47,6 +49,10 @@ pub const Call = struct {
     tls: Tls = .{},
     /// HTTPS only. The handshake offers this protocol and no other.
     alpn: tls.Alpn = .http1,
+    /// `0` waits until the peer closes or the response completes.
+    timeout_ms: u64 = 0,
+    /// Frame `body` as one gRPC message and read `grpc-status` from the trailers.
+    grpc: bool = false,
 };
 
 /// Caller-owned storage. Response header names and values alias `wire`.
@@ -61,6 +67,7 @@ pub const Result = struct {
     status: u16,
     headers: []const parse.Header,
     body: []const u8,
+    grpc_status: u8 = 0,
 
     pub fn header(self: *const Result, name: []const u8) ?[]const u8 {
         for (self.headers) |h| {
@@ -70,9 +77,37 @@ pub const Result = struct {
     }
 };
 
-/// HTTP/1.1, HTTP/2, and HTTPS client. One request per `fetch`. No redirects, cookies, or pool.
+/// HTTP/1.1, HTTP/2, HTTPS, and HTTP/3 client. No redirects, cookies, or pool.
+/// A second `fetch` reuses the open connection when the host, port, and protocol match.
 pub const Client = struct {
-    pub fn fetch(_: *const Client, call: Call, bufs: Buffers) Error!Result {
+    fd: posix.fd_t = -1,
+    host_buf: [64]u8 = undefined,
+    host_len: u8 = 0,
+    port: u16 = 0,
+    protocol: Protocol = .http1,
+    alpn: tls.Alpn = .http1,
+    session: tls.Session = undefined,
+    session_live: bool = false,
+    h2_open: bool = false,
+    next_stream: u31 = 1,
+    ticket: [256]u8 = undefined,
+    ticket_len: usize = 0,
+    ticket_nonce: [32]u8 = undefined,
+    resumed: bool = false,
+
+    pub fn deinit(self: *Client) void {
+        if (self.fd >= 0) {
+            _ = posix.system.close(self.fd);
+            self.fd = -1;
+        }
+        self.session_live = false;
+        self.h2_open = false;
+        self.next_stream = 1;
+        self.host_len = 0;
+        self.port = 0;
+    }
+
+    pub fn fetch(self: *Client, call: Call, bufs: Buffers) Error!Result {
         if (call.host.len == 0 or call.target.len == 0 or call.target[0] != '/') return error.Protocol;
         if (call.headers.len > 32) return error.HeadersTooLarge;
         if (bufs.wire.len < 16 or bufs.body.len == 0) return error.NoSpace;
@@ -85,11 +120,12 @@ pub const Client = struct {
         }
 
         if (call.protocol == .http3) {
+            self.deinit();
             const authority = call.host;
             const got = h3_test_client.fetchPublic(call.host, call.port, call.target, authority, bufs.body, cert_der[0..cert_len]) catch |err| switch (err) {
                 error.NoSpace => return error.BodyTooLarge,
                 error.Crypto => return error.Crypto,
-                error.Timeout => return error.Read,
+                error.Timeout => return error.Timeout,
                 else => return error.Protocol,
             };
             return .{
@@ -99,38 +135,95 @@ pub const Client = struct {
             };
         }
 
-        const fd = try connectHost(call.host, call.port);
-        defer _ = posix.system.close(fd);
+        const reuse = self.canReuse(call);
+        if (!reuse) {
+            self.deinit();
+            self.fd = try connectHost(call.host, call.port);
+            try applyTimeout(self.fd, call.timeout_ms);
+            self.remember(call);
+        } else {
+            try applyTimeout(self.fd, call.timeout_ms);
+        }
 
-        var session: tls.Session = undefined;
-        var stream: Stream = .{ .fd = fd };
+        var stream: Stream = .{ .fd = self.fd, .timeout_ms = call.timeout_ms };
         if (call.protocol == .https) {
-            var seed: [32]u8 = undefined;
-            var rnd: [32]u8 = undefined;
-            quic.randomBytes(&seed);
-            quic.randomBytes(&rnd);
-            session = tls.Session.initClient(seed, rnd, call.alpn) catch return error.Crypto;
-            session.expect_der = cert_der[0..cert_len];
-            try handshake(&stream, &session);
-            stream.session = &session;
+            if (!reuse or !self.session_live) {
+                var seed: [32]u8 = undefined;
+                var rnd: [32]u8 = undefined;
+                quic.randomBytes(&seed);
+                quic.randomBytes(&rnd);
+                self.session = tls.Session.initClient(seed, rnd, call.alpn) catch return error.Crypto;
+                self.session.expect_der = cert_der[0..cert_len];
+                if (self.ticket_len > 0) {
+                    self.session.ticket = self.ticket[0..self.ticket_len];
+                    self.session.ticket_nonce = self.ticket_nonce;
+                }
+                handshake(&stream, &self.session) catch |err| {
+                    self.deinit();
+                    return err;
+                };
+                self.session_live = true;
+                self.resumed = self.session.resumed;
+                if (self.session.ticket_len > 0 and self.session.ticket_len <= self.ticket.len) {
+                    @memcpy(self.ticket[0..self.session.ticket_len], self.session.ticket_buf[0..self.session.ticket_len]);
+                    self.ticket_len = self.session.ticket_len;
+                    self.ticket_nonce = self.session.ticket_nonce;
+                }
+            }
+            stream.session = &self.session;
         }
 
-        if (call.protocol == .h2c or (call.protocol == .https and call.alpn == .h2)) {
-            return fetchH2c(&stream, call, bufs);
+        if (call.grpc and call.protocol != .h2c and !(call.protocol == .https and call.alpn == .h2) and call.protocol != .http3) {
+            self.deinit();
+            return error.Protocol;
         }
+        const result = if (call.protocol == .h2c or (call.protocol == .https and call.alpn == .h2))
+            fetchH2c(self, &stream, call, bufs)
+        else
+            fetchHttp1(&stream, call, bufs);
 
-        var req_buf: [16 * 1024]u8 = undefined;
-        const req_len = try writeCall(&req_buf, call);
-        try stream.writeAll(req_buf[0..req_len]);
-        if (call.body.len > 0) try stream.writeAll(call.body);
+        const got = result catch |err| {
+            self.deinit();
+            return err;
+        };
+        if (got.close) self.deinit();
+        return got.result;
+    }
 
-        return readResult(&stream, call.method, bufs);
+    fn canReuse(self: *const Client, call: Call) bool {
+        if (self.fd < 0) return false;
+        if (self.protocol != call.protocol or self.port != call.port or self.alpn != call.alpn) return false;
+        if (self.host_len != call.host.len) return false;
+        return std.mem.eql(u8, self.host_buf[0..self.host_len], call.host);
+    }
+
+    fn remember(self: *Client, call: Call) void {
+        const n = @min(call.host.len, self.host_buf.len);
+        @memcpy(self.host_buf[0..n], call.host[0..n]);
+        self.host_len = @intCast(n);
+        self.port = call.port;
+        self.protocol = call.protocol;
+        self.alpn = call.alpn;
     }
 };
+
+const FetchOut = struct {
+    result: Result,
+    close: bool,
+};
+
+fn fetchHttp1(stream: *Stream, call: Call, bufs: Buffers) Error!FetchOut {
+    var req_buf: [16 * 1024]u8 = undefined;
+    const req_len = try writeCall(&req_buf, call);
+    try stream.writeAll(req_buf[0..req_len]);
+    if (call.body.len > 0) try stream.writeAll(call.body);
+    return readResult(stream, call.method, bufs);
+}
 
 const Stream = struct {
     fd: posix.fd_t,
     session: ?*tls.Session = null,
+    timeout_ms: u64 = 0,
     plain: [8192]u8 = undefined,
     plain_len: usize = 0,
     plain_off: usize = 0,
@@ -198,9 +291,20 @@ fn readFd(fd: posix.fd_t, dst: []u8) Error!usize {
         switch (posix.errno(rrc)) {
             .SUCCESS => return @intCast(rrc),
             .INTR => continue,
+            .AGAIN, .TIMEDOUT => return error.Timeout,
             else => return error.Read,
         }
     }
+}
+
+fn applyTimeout(fd: posix.fd_t, timeout_ms: u64) Error!void {
+    var tv: posix.timeval = .{ .sec = 0, .usec = 0 };
+    if (timeout_ms > 0) {
+        tv.sec = @intCast(timeout_ms / 1000);
+        tv.usec = @intCast((timeout_ms % 1000) * 1000);
+    }
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch return error.Connect;
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch return error.Connect;
 }
 
 fn connectHost(host: []const u8, port: u16) Error!posix.fd_t {
@@ -237,7 +341,7 @@ fn writeCall(dst: []u8, call: Call) Error!usize {
         n += try put(dst[n..], ":");
         n += try putPort(dst[n..], call.port);
     }
-    n += try put(dst[n..], "\r\nConnection: close\r\n");
+    n += try put(dst[n..], "\r\n");
     if (call.body.len > 0 or call.method == .POST) {
         n += try put(dst[n..], "Content-Length: ");
         n += try putPort(dst[n..], call.body.len);
@@ -303,14 +407,16 @@ fn writeAllFd(fd: posix.fd_t, bytes: []const u8) Error!void {
     }
 }
 
-fn readResult(stream: *Stream, method: conn.Method, bufs: Buffers) Error!Result {
+fn readResult(stream: *Stream, method: conn.Method, bufs: Buffers) Error!FetchOut {
     var n: usize = 0;
     while (true) {
         if (try tryFinish(method, bufs, n, false)) |done| return done;
         if (n == bufs.wire.len) return error.NoSpace;
         const got = try stream.readSome(bufs.wire[n..]);
         if (got == 0) {
-            if (try tryFinish(method, bufs, n, true)) |done| return done;
+            if (try tryFinish(method, bufs, n, true)) |done| {
+                return .{ .result = done.result, .close = true };
+            }
             return error.Protocol;
         }
         n += got;
@@ -324,9 +430,10 @@ const Head = struct {
     content_length: ?usize,
     chunked: bool,
     no_body: bool,
+    close: bool,
 };
 
-fn tryFinish(method: conn.Method, bufs: Buffers, n: usize, eof: bool) Error!?Result {
+fn tryFinish(method: conn.Method, bufs: Buffers, n: usize, eof: bool) Error!?FetchOut {
     const head = parseResponseHead(bufs.wire[0..n], bufs.headers) catch |err| switch (err) {
         error.Incomplete => return null,
         error.HeadersTooLarge => return error.HeadersTooLarge,
@@ -337,9 +444,12 @@ fn tryFinish(method: conn.Method, bufs: Buffers, n: usize, eof: bool) Error!?Res
 
     if (head.no_body or method == .HEAD) {
         return .{
-            .status = head.status,
-            .headers = bufs.headers[0..head.headers_len],
-            .body = bufs.body[0..0],
+            .result = .{
+                .status = head.status,
+                .headers = bufs.headers[0..head.headers_len],
+                .body = bufs.body[0..0],
+            },
+            .close = head.close,
         };
     }
 
@@ -353,9 +463,12 @@ fn tryFinish(method: conn.Method, bufs: Buffers, n: usize, eof: bool) Error!?Res
             .complete => |c| {
                 if (c.decoded_len > bufs.body.len) return error.BodyTooLarge;
                 return .{
-                    .status = head.status,
-                    .headers = bufs.headers[0..head.headers_len],
-                    .body = bufs.body[0..c.decoded_len],
+                    .result = .{
+                        .status = head.status,
+                        .headers = bufs.headers[0..head.headers_len],
+                        .body = bufs.body[0..c.decoded_len],
+                    },
+                    .close = head.close,
                 };
             },
         }
@@ -369,9 +482,12 @@ fn tryFinish(method: conn.Method, bufs: Buffers, n: usize, eof: bool) Error!?Res
         }
         @memcpy(bufs.body[0..want], rest[0..want]);
         return .{
-            .status = head.status,
-            .headers = bufs.headers[0..head.headers_len],
-            .body = bufs.body[0..want],
+            .result = .{
+                .status = head.status,
+                .headers = bufs.headers[0..head.headers_len],
+                .body = bufs.body[0..want],
+            },
+            .close = head.close,
         };
     }
 
@@ -382,9 +498,12 @@ fn tryFinish(method: conn.Method, bufs: Buffers, n: usize, eof: bool) Error!?Res
     if (rest.len > bufs.body.len) return error.BodyTooLarge;
     @memcpy(bufs.body[0..rest.len], rest);
     return .{
-        .status = head.status,
-        .headers = bufs.headers[0..head.headers_len],
-        .body = bufs.body[0..rest.len],
+        .result = .{
+            .status = head.status,
+            .headers = bufs.headers[0..head.headers_len],
+            .body = bufs.body[0..rest.len],
+        },
+        .close = true,
     };
 }
 
@@ -407,6 +526,7 @@ fn parseResponseHead(buf: []const u8, store: []parse.Header) HeadError!Head {
     var content_length: ?usize = null;
     var chunked = false;
     var saw_te = false;
+    var close = false;
     var rest = head[line_end + 2 ..];
     while (rest.len > 0) {
         const next = std.mem.find(u8, rest, "\r\n") orelse rest.len;
@@ -427,6 +547,8 @@ fn parseResponseHead(buf: []const u8, store: []parse.Header) HeadError!Head {
         } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
             saw_te = true;
             if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "chunked")) chunked = true else return error.Protocol;
+        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "close")) close = true;
         }
     }
     if (saw_te and content_length != null) return error.Protocol;
@@ -439,33 +561,48 @@ fn parseResponseHead(buf: []const u8, store: []parse.Header) HeadError!Head {
         .content_length = content_length,
         .chunked = chunked,
         .no_body = no_body,
+        .close = close,
     };
 }
 
-fn fetchH2c(stream: *Stream, call: Call, bufs: Buffers) Error!Result {
+fn fetchH2c(client: *Client, stream: *Stream, call: Call, bufs: Buffers) Error!FetchOut {
     var open_buf: [16 * 1024]u8 = undefined;
     var op: usize = 0;
-    if (h2.preface.len > open_buf.len) return error.NoSpace;
-    @memcpy(open_buf[0..h2.preface.len], h2.preface);
-    op = h2.preface.len;
-    h2.appendFrame(&open_buf, &op, .settings, 0, 0, &.{});
+    if (!client.h2_open) {
+        if (h2.preface.len > open_buf.len) return error.NoSpace;
+        @memcpy(open_buf[0..h2.preface.len], h2.preface);
+        op = h2.preface.len;
+        h2.appendFrame(&open_buf, &op, .settings, 0, 0, &.{});
+        client.h2_open = true;
+        client.next_stream = 1;
+    }
+    const stream_id = client.next_stream;
+    client.next_stream +%= 2;
 
     var block: [8192]u8 = undefined;
     const bn = try encodeH2Call(&block, call);
     const end_headers: u8 = 0x4;
     const end_stream: u8 = 0x1;
-    const headers_flags: u8 = if (call.body.len == 0) end_headers | end_stream else end_headers;
+    var framed_body: [16 * 1024]u8 = undefined;
+    var body = call.body;
+    if (call.grpc) {
+        if (call.body.len + 5 > framed_body.len) return error.NoSpace;
+        grpc.writePrefix(framed_body[0..5], call.body.len);
+        if (call.body.len > 0) @memcpy(framed_body[5..][0..call.body.len], call.body);
+        body = framed_body[0 .. 5 + call.body.len];
+    }
+    const headers_flags: u8 = if (body.len == 0) end_headers | end_stream else end_headers;
     if (op + 9 + bn > open_buf.len) return error.NoSpace;
-    h2.appendFrame(&open_buf, &op, .headers, headers_flags, 1, block[0..bn]);
+    h2.appendFrame(&open_buf, &op, .headers, headers_flags, stream_id, block[0..bn]);
     try stream.writeAll(open_buf[0..op]);
-    if (call.body.len > 0) {
+    if (body.len > 0) {
         var data_buf: [16 * 1024]u8 = undefined;
         var off: usize = 0;
-        while (off < call.body.len) {
-            const chunk = @min(call.body.len - off, 16 * 1024 - 9);
+        while (off < body.len) {
+            const chunk = @min(body.len - off, 16 * 1024 - 9);
             var n: usize = 0;
-            const last = off + chunk == call.body.len;
-            h2.appendFrame(&data_buf, &n, .data, if (last) end_stream else 0, 1, call.body[off..][0..chunk]);
+            const last = off + chunk == body.len;
+            h2.appendFrame(&data_buf, &n, .data, if (last) end_stream else 0, stream_id, body[off..][0..chunk]);
             try stream.writeAll(data_buf[0..n]);
             off += chunk;
         }
@@ -473,6 +610,8 @@ fn fetchH2c(stream: *Stream, call: Call, bufs: Buffers) Error!Result {
 
     var header_block: [8192]u8 = undefined;
     var header_len: usize = 0;
+    var trailer_block: [1024]u8 = undefined;
+    var trailer_len: usize = 0;
     var body_len: usize = 0;
     var saw_headers = false;
     var ended = false;
@@ -501,15 +640,21 @@ fn fetchH2c(stream: *Stream, call: Call, bufs: Buffers) Error!Result {
                 },
                 .window_update, .priority => {},
                 .headers, .continuation => {
-                    if (fr.stream_id != 1) return error.Protocol;
-                    if (header_len + fr.payload.len > header_block.len) return error.HeadersTooLarge;
-                    @memcpy(header_block[header_len..][0..fr.payload.len], fr.payload);
-                    header_len += fr.payload.len;
-                    if ((fr.flags & end_headers) != 0) saw_headers = true;
+                    if (fr.stream_id != stream_id) return error.Protocol;
+                    if (call.grpc and saw_headers) {
+                        if (trailer_len + fr.payload.len > trailer_block.len) return error.HeadersTooLarge;
+                        @memcpy(trailer_block[trailer_len..][0..fr.payload.len], fr.payload);
+                        trailer_len += fr.payload.len;
+                    } else {
+                        if (header_len + fr.payload.len > header_block.len) return error.HeadersTooLarge;
+                        @memcpy(header_block[header_len..][0..fr.payload.len], fr.payload);
+                        header_len += fr.payload.len;
+                        if ((fr.flags & end_headers) != 0) saw_headers = true;
+                    }
                     if ((fr.flags & end_stream) != 0) ended = true;
                 },
                 .data => {
-                    if (fr.stream_id != 1) return error.Protocol;
+                    if (fr.stream_id != stream_id) return error.Protocol;
                     if (call.method == .HEAD) {
                         if ((fr.flags & end_stream) != 0) ended = true;
                         continue;
@@ -524,9 +669,11 @@ fn fetchH2c(stream: *Stream, call: Call, bufs: Buffers) Error!Result {
                         var wn: usize = 0;
                         h2.appendFrame(&wu, &wn, .window_update, 0, 0, &win);
                         try stream.writeAll(wu[0..wn]);
-                        wn = 0;
-                        h2.appendFrame(&wu, &wn, .window_update, 0, 1, &win);
-                        try stream.writeAll(wu[0..wn]);
+                        if ((fr.flags & end_stream) == 0) {
+                            wn = 0;
+                            h2.appendFrame(&wu, &wn, .window_update, 0, stream_id, &win);
+                            try stream.writeAll(wu[0..wn]);
+                        }
                     }
                     if ((fr.flags & end_stream) != 0) ended = true;
                 },
@@ -576,10 +723,38 @@ fn fetchH2c(stream: *Stream, call: Call, bufs: Buffers) Error!Result {
     }
     const code = status orelse return error.Protocol;
     if (code < 100 or code > 599) return error.Protocol;
+    var grpc_status: u8 = 0;
+    var out_body = if (call.method == .HEAD) bufs.body[0..0] else bufs.body[0..body_len];
+    if (call.grpc) {
+        if (body_len >= 5) {
+            const declared: usize = std.mem.readInt(u32, bufs.body[1..5], .big);
+            if (5 + declared <= body_len) {
+                std.mem.copyForwards(u8, bufs.body[0..declared], bufs.body[5..][0..declared]);
+                out_body = bufs.body[0..declared];
+            }
+        } else if (body_len == 0) {
+            out_body = bufs.body[0..0];
+        }
+        if (trailer_len > 0) {
+            var ttable: hpack.DynamicTable = .{};
+            var tdecoded: [16]hpack.Header = undefined;
+            var tarena: [512]u8 = undefined;
+            const tn = hpack.decode(&ttable, trailer_block[0..trailer_len], &tdecoded, &tarena) catch return error.Protocol;
+            for (tdecoded[0..tn.headers]) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "grpc-status")) {
+                    grpc_status = std.fmt.parseInt(u8, h.value, 10) catch 13;
+                }
+            }
+        }
+    }
     return .{
-        .status = code,
-        .headers = bufs.headers[0..headers_len],
-        .body = if (call.method == .HEAD) bufs.body[0..0] else bufs.body[0..body_len],
+        .result = .{
+            .status = code,
+            .headers = bufs.headers[0..headers_len],
+            .body = out_body,
+            .grpc_status = grpc_status,
+        },
+        .close = false,
     };
 }
 
@@ -602,6 +777,10 @@ fn encodeH2Call(dst: []u8, call: Call) Error!usize {
     n += hpack.writeLiteral(dst[n..], 1, "", authority);
     for (call.headers) |h| {
         n += hpack.writeLiteral(dst[n..], null, h.name, h.value);
+    }
+    if (call.grpc) {
+        n += hpack.writeLiteral(dst[n..], 31, "", "application/grpc");
+        n += hpack.writeLiteral(dst[n..], null, "te", "trailers");
     }
     if (n > dst.len) return error.NoSpace;
     return n;
@@ -647,7 +826,8 @@ fn boundPort(srv: *const @import("server.zig").Server) !u16 {
 }
 
 test "https without a certificate and http3 fail before connect" {
-    const client: Client = .{};
+    var client: Client = .{};
+    defer client.deinit();
     var wire: [256]u8 = undefined;
     var headers: [8]parse.Header = undefined;
     var body: [32]u8 = undefined;
@@ -677,7 +857,8 @@ test "HTTP/1.1 client GET POST 404 and short body buffer" {
     }
     const port = try boundPort(&srv);
 
-    const client: Client = .{};
+    var client: Client = .{};
+    defer client.deinit();
     var wire: [2048]u8 = undefined;
     var headers: [16]parse.Header = undefined;
     var body: [64]u8 = undefined;
@@ -728,7 +909,8 @@ test "HTTP/2 client GET plaintext and https still fails before connect" {
     }
     const port = try boundPort(&srv);
 
-    const client: Client = .{};
+    var client: Client = .{};
+    defer client.deinit();
     var wire: [4096]u8 = undefined;
     var headers: [16]parse.Header = undefined;
     var body: [64]u8 = undefined;
@@ -742,6 +924,15 @@ test "HTTP/2 client GET plaintext and https still fails before connect" {
     }, bufs);
     try std.testing.expectEqual(@as(u16, 200), got.status);
     try std.testing.expectEqualStrings(conn.plaintext_body, got.body);
+    try std.testing.expect(client.h2_open);
+    try std.testing.expectEqual(@as(u31, 3), client.next_stream);
+    const again = try client.fetch(.{
+        .protocol = .h2c,
+        .host = "127.0.0.1",
+        .port = port,
+        .target = "/plaintext",
+    }, bufs);
+    try std.testing.expectEqualStrings(conn.plaintext_body, again.body);
 
     try std.testing.expectError(error.Crypto, client.fetch(.{
         .protocol = .https,
@@ -783,7 +974,8 @@ test "HTTPS client matches the certificate on HTTP/1.1 and HTTP/2" {
     }
     const port = try boundPort(&srv);
 
-    const client: Client = .{};
+    var client: Client = .{};
+    defer client.deinit();
     var wire: [4096]u8 = undefined;
     var headers: [16]parse.Header = undefined;
     var body: [64]u8 = undefined;
@@ -838,7 +1030,8 @@ test "HTTP/3 client GET plaintext, missing cert, and mismatched cert" {
     }
     const port = try boundPort(&srv);
 
-    const client: Client = .{};
+    var client: Client = .{};
+    defer client.deinit();
     var wire: [4096]u8 = undefined;
     var headers: [16]parse.Header = undefined;
     var body: [64]u8 = undefined;
@@ -879,7 +1072,8 @@ test "client sends a custom header and an extended method" {
     }
     const port = try boundPort(&srv);
 
-    const client: Client = .{};
+    var client: Client = .{};
+    defer client.deinit();
     var wire: [2048]u8 = undefined;
     var headers: [16]parse.Header = undefined;
     var body: [64]u8 = undefined;
@@ -892,4 +1086,297 @@ test "client sends a custom header and an extended method" {
     }, .{ .wire = &wire, .headers = &headers, .body = &body });
     try std.testing.expectEqual(@as(u16, 200), got.status);
     try std.testing.expectEqualStrings("abc", got.body);
+}
+
+test "client deadline times out and a timely response still succeeds" {
+    const server = @import("server.zig");
+    var srv = server.Server.init("127.0.0.1", 0, testHandler, .{ .workers = 1 });
+    try srv.listen();
+    const th = try std.Thread.spawn(.{}, runServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+    const port = try boundPort(&srv);
+
+    var client: Client = .{};
+    defer client.deinit();
+    var wire: [2048]u8 = undefined;
+    var headers: [16]parse.Header = undefined;
+    var body: [64]u8 = undefined;
+    const bufs: Buffers = .{ .wire = &wire, .headers = &headers, .body = &body };
+
+    const got = try client.fetch(.{
+        .host = "127.0.0.1",
+        .port = port,
+        .target = "/plaintext",
+        .timeout_ms = 1000,
+    }, bufs);
+    try std.testing.expectEqual(@as(u16, 200), got.status);
+    try std.testing.expectEqualStrings(conn.plaintext_body, got.body);
+
+    const silent = try silentListener();
+    defer _ = posix.system.close(silent.fd);
+    var timed: Client = .{};
+    defer timed.deinit();
+    try std.testing.expectError(error.Timeout, timed.fetch(.{
+        .host = "127.0.0.1",
+        .port = silent.port,
+        .target = "/plaintext",
+        .timeout_ms = 50,
+    }, bufs));
+}
+
+test "two HTTP/1.1 calls on one client use one accept" {
+    const server = @import("server.zig");
+    var srv = server.Server.init("127.0.0.1", 0, testHandler, .{ .workers = 1 });
+    try srv.listen();
+    const th = try std.Thread.spawn(.{}, runServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+    const port = try boundPort(&srv);
+
+    var client: Client = .{};
+    defer client.deinit();
+    var wire: [2048]u8 = undefined;
+    var headers: [16]parse.Header = undefined;
+    var body: [64]u8 = undefined;
+    const bufs: Buffers = .{ .wire = &wire, .headers = &headers, .body = &body };
+
+    const first = try client.fetch(.{
+        .host = "127.0.0.1",
+        .port = port,
+        .target = "/plaintext",
+    }, bufs);
+    try std.testing.expectEqualStrings(conn.plaintext_body, first.body);
+    const second = try client.fetch(.{
+        .host = "127.0.0.1",
+        .port = port,
+        .target = "/plaintext",
+    }, bufs);
+    try std.testing.expectEqualStrings(conn.plaintext_body, second.body);
+    try std.testing.expectEqual(@as(u64, 1), srv.accepted.load(.monotonic));
+}
+
+fn grpcHandler(req: *const conn.Request, resp: *conn.Response) void {
+    if (req.method == .POST and std.mem.eql(u8, req.target, "/Greeter/SayHello")) {
+        if (req.header("x-status")) |code| resp.setHeader("grpc-status", code) catch {};
+        resp.body = conn.plaintext_body;
+        return;
+    }
+    resp.status = 404;
+    resp.body = "not found\n";
+}
+
+test "unary gRPC client reads status 0 and handler status 5" {
+    const server = @import("server.zig");
+    var srv = server.Server.init("127.0.0.1", 0, grpcHandler, .{ .workers = 1, .grpc = true });
+    try srv.listen();
+    const th = try std.Thread.spawn(.{}, runServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+    const port = try boundPort(&srv);
+    var client: Client = .{};
+    defer client.deinit();
+    var wire: [4096]u8 = undefined;
+    var headers: [16]parse.Header = undefined;
+    var body: [64]u8 = undefined;
+    const bufs: Buffers = .{ .wire = &wire, .headers = &headers, .body = &body };
+
+    const got = try client.fetch(.{
+        .protocol = .h2c,
+        .host = "127.0.0.1",
+        .port = port,
+        .method = .POST,
+        .target = "/Greeter/SayHello",
+        .grpc = true,
+    }, bufs);
+    try std.testing.expectEqual(@as(u8, 0), got.grpc_status);
+    try std.testing.expectEqualStrings(conn.plaintext_body, got.body);
+
+    const missing = try client.fetch(.{
+        .protocol = .h2c,
+        .host = "127.0.0.1",
+        .port = port,
+        .method = .POST,
+        .target = "/Greeter/SayHello",
+        .headers = &.{.{ .name = "x-status", .value = "5" }},
+        .grpc = true,
+    }, bufs);
+    try std.testing.expectEqual(@as(u8, 5), missing.grpc_status);
+}
+
+test "unary gRPC over TLS returns status 0" {
+    const fixture = @import("h3_fixture.zig");
+    const server = @import("server.zig");
+    var srv = server.Server.init("127.0.0.1", 0, grpcHandler, .{
+        .workers = 1,
+        .grpc = true,
+        .tls = true,
+        .tls_cert_pem = fixture.cert_pem,
+        .tls_key_pem = fixture.key_pem,
+    });
+    try srv.listen();
+    const th = try std.Thread.spawn(.{}, runServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+    const port = try boundPort(&srv);
+    var client: Client = .{};
+    defer client.deinit();
+    var wire: [4096]u8 = undefined;
+    var headers: [16]parse.Header = undefined;
+    var body: [64]u8 = undefined;
+    const got = try client.fetch(.{
+        .protocol = .https,
+        .alpn = .h2,
+        .host = "127.0.0.1",
+        .port = port,
+        .method = .POST,
+        .target = "/Greeter/SayHello",
+        .grpc = true,
+        .tls = .{ .cert_pem = fixture.cert_pem },
+    }, .{ .wire = &wire, .headers = &headers, .body = &body });
+    try std.testing.expectEqual(@as(u8, 0), got.grpc_status);
+    try std.testing.expectEqualStrings(conn.plaintext_body, got.body);
+}
+
+test "IPv6 listen serves plaintext and a bad address fails" {
+    const server = @import("server.zig");
+    var bad = server.Server.init("::gg", 0, testHandler, .{ .workers = 1 });
+    try std.testing.expectError(error.BadAddress, bad.listen());
+
+    var srv = server.Server.init("::1", 0, testHandler, .{ .workers = 1 });
+    try srv.listen();
+    const th = try std.Thread.spawn(.{}, runServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+    const port = std.mem.bigToNative(u16, srv.bound_addr6.port);
+    const body = try getIp6(port, "/plaintext");
+    try std.testing.expect(std.mem.find(u8, body, conn.plaintext_body) != null);
+}
+
+test "dual stack flag is accepted on an IPv6 bind" {
+    const server = @import("server.zig");
+    var srv = server.Server.init("::1", 0, testHandler, .{ .workers = 1, .dual_stack = true });
+    try srv.listen();
+    defer {
+        if (srv.bound_lfd >= 0) _ = posix.system.close(srv.bound_lfd);
+    }
+    try std.testing.expect(srv.listen_ip6);
+}
+
+test "unix socket serves plaintext and refuses HTTP/3" {
+    const server = @import("server.zig");
+    const path = "/tmp/bolt-wave-045.sock";
+    var refused = server.Server.init(path, 0, testHandler, .{ .workers = 1, .http3 = true });
+    try std.testing.expectError(error.BadAddress, refused.listen());
+
+    var srv = server.Server.init(path, 0, testHandler, .{ .workers = 1 });
+    try srv.listen();
+    const th = try std.Thread.spawn(.{}, runServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+        _ = posix.system.unlink(path);
+    }
+    const body = try getUnix(path, "/plaintext");
+    try std.testing.expect(std.mem.find(u8, body, conn.plaintext_body) != null);
+}
+
+fn getIp6(port: u16, target: []const u8) ![]const u8 {
+    const rc = posix.system.socket(posix.AF.INET6, posix.SOCK.STREAM, 0);
+    if (posix.errno(rc) != .SUCCESS) return error.Socket;
+    const fd: posix.fd_t = @intCast(rc);
+    defer _ = posix.system.close(fd);
+    var addr: posix.sockaddr.in6 = .{
+        .port = std.mem.nativeToBig(u16, port),
+        .flowinfo = 0,
+        .addr = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        .scope_id = 0,
+    };
+    if (posix.errno(posix.system.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in6))) != .SUCCESS) return error.Connect;
+    return readHttp(fd, target);
+}
+
+fn getUnix(path: []const u8, target: []const u8) ![]const u8 {
+    const rc = posix.system.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    if (posix.errno(rc) != .SUCCESS) return error.Socket;
+    const fd: posix.fd_t = @intCast(rc);
+    defer _ = posix.system.close(fd);
+    var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = undefined };
+    @memset(&addr.path, 0);
+    @memcpy(addr.path[0..path.len], path);
+    var tries: usize = 0;
+    while (tries < 50) : (tries += 1) {
+        if (posix.errno(posix.system.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un))) == .SUCCESS) break;
+        var wait: posix.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+        _ = posix.system.nanosleep(&wait, null);
+    }
+    return readHttp(fd, target);
+}
+
+var http_reply: [512]u8 = undefined;
+
+fn readHttp(fd: posix.fd_t, target: []const u8) ![]const u8 {
+    var req: [128]u8 = undefined;
+    const text = try std.fmt.bufPrint(&req, "GET {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{target});
+    try writeAllFd(fd, text);
+    var n: usize = 0;
+    while (n < http_reply.len) {
+        const got = try readFd(fd, http_reply[n..]);
+        if (got == 0) break;
+        n += got;
+    }
+    return http_reply[0..n];
+}
+
+const Silent = struct { fd: posix.fd_t, port: u16 };
+
+fn silentListener() !Silent {
+    const rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    if (posix.errno(rc) != .SUCCESS) return error.Socket;
+    const fd: posix.fd_t = @intCast(rc);
+    const one: c_int = 1;
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one)) catch {};
+    const addr: posix.sockaddr.in = .{
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    if (posix.errno(posix.system.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in))) != .SUCCESS) {
+        _ = posix.system.close(fd);
+        return error.Socket;
+    }
+    if (posix.errno(posix.system.listen(fd, 1)) != .SUCCESS) {
+        _ = posix.system.close(fd);
+        return error.Socket;
+    }
+    var bound: posix.sockaddr.in = undefined;
+    var len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    if (posix.errno(posix.system.getsockname(fd, @ptrCast(&bound), &len)) != .SUCCESS) {
+        _ = posix.system.close(fd);
+        return error.Socket;
+    }
+    const th = try std.Thread.spawn(.{}, silentAccept, .{fd});
+    th.detach();
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, bound.port) };
+}
+
+fn silentAccept(fd: posix.fd_t) void {
+    const rc = posix.system.accept(fd, null, null);
+    if (posix.errno(rc) != .SUCCESS) return;
+    const cfd: posix.fd_t = @intCast(rc);
+    var buf: [64]u8 = undefined;
+    _ = posix.system.read(cfd, &buf, buf.len);
+    // Hold the connection open until the client times out.
+    var wait: posix.timespec = .{ .sec = 1, .nsec = 0 };
+    _ = posix.system.nanosleep(&wait, null);
+    _ = posix.system.close(cfd);
 }

@@ -207,6 +207,13 @@ pub const Server = struct {
     /// Parsed once in `listen` when `tls` is set. Separate from the HTTP/3 certificate.
     tls_identity: quic_tls.Identity = .{},
     bound_addr: posix.sockaddr.in = undefined,
+    bound_addr6: posix.sockaddr.in6 = undefined,
+    listen_ip6: bool = false,
+    listen_unix: bool = false,
+    unix_path: [104]u8 = undefined,
+    unix_path_len: u8 = 0,
+    /// Successful TCP accepts. Tests read this to confirm connection reuse.
+    accepted: std.atomic.Value(u64) = .init(0),
     worker_count: usize = 0,
     inbox_rfds: [max_workers]posix.fd_t = [_]posix.fd_t{-1} ** max_workers,
     inbox_wfds: [max_workers]std.atomic.Value(posix.fd_t) = [_]std.atomic.Value(posix.fd_t){.init(-1)} ** max_workers,
@@ -231,6 +238,7 @@ pub const Server = struct {
     /// with `error.Crypto` before the socket is bound.
     pub fn listen(self: *Server) !void {
         if (self.bound_lfd >= 0) return;
+        if (self.address_text.len > 0 and self.address_text[0] == '/' and self.limits.http3) return error.BadAddress;
         if (self.limits.http3 and self.http3_identity.cert_len == 0) {
             self.http3_identity = try quic_tls.loadIdentity(self.limits.http3_cert_pem, self.limits.http3_key_pem);
         }
@@ -239,12 +247,47 @@ pub const Server = struct {
         }
         ignoreSigpipe();
 
+        self.listen_ip6 = false;
+        self.listen_unix = false;
+        var lfd: posix.fd_t = -1;
+        if (self.address_text.len > 0 and self.address_text[0] == '/') {
+            if (self.limits.http3) return error.BadAddress;
+            if (self.address_text.len >= self.unix_path.len) return error.BadAddress;
+            @memcpy(self.unix_path[0..self.address_text.len], self.address_text);
+            self.unix_path_len = @intCast(self.address_text.len);
+            self.listen_unix = true;
+            lfd = bindUnix(self.unix_path[0..self.unix_path_len]) orelse return error.AddressInUse;
+            self.bound_lfd = lfd;
+            return;
+        }
+        if (std.mem.findScalar(u8, self.address_text, ':') != null) {
+            const ip6 = std.Io.net.Ip6Address.parse(self.address_text, self.port) catch return error.BadAddress;
+            const addr6 = sockaddr6(ip6);
+            lfd = bindListener6(addr6, self.limits.dual_stack) orelse return error.AddressInUse;
+            var bound6 = addr6;
+            if (!localSockAddr6(lfd, &bound6)) {
+                _ = posix.system.close(lfd);
+                return error.AddressInUse;
+            }
+            self.listen_ip6 = true;
+            self.bound_lfd = lfd;
+            self.bound_addr6 = bound6;
+            self.bound_addr.port = bound6.port;
+            if (!self.limits.http3) return;
+            const ufd = bindUdp6(bound6) orelse {
+                _ = posix.system.close(lfd);
+                self.bound_lfd = -1;
+                return error.AddressInUse;
+            };
+            self.udp_fd = ufd;
+            return;
+        }
         const ip4 = std.Io.net.Ip4Address.parse(self.address_text, self.port) catch return error.BadAddress;
         const addr: posix.sockaddr.in = .{
             .port = std.mem.nativeToBig(u16, ip4.port),
             .addr = @bitCast(ip4.bytes),
         };
-        const lfd = bindListener(addr) orelse return error.AddressInUse;
+        lfd = bindListener(addr) orelse return error.AddressInUse;
         var bound = addr;
         if (!localSockAddr(lfd, &bound)) {
             _ = posix.system.close(lfd);
@@ -368,11 +411,116 @@ pub fn setSockOptInt(fd: posix.fd_t, level: i32, optname: u32, val: c_int) void 
 
 pub fn configureAcceptedSocket(cfd: posix.fd_t) bool {
     _ = posix.system.fcntl(cfd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC));
-    setSockOptInt(cfd, posix.IPPROTO.TCP, posix.TCP.NODELAY, 1);
+    if (!socketIsUnix(cfd)) setSockOptInt(cfd, posix.IPPROTO.TCP, posix.TCP.NODELAY, 1);
     if (@hasDecl(posix.SO, "NOSIGPIPE")) {
         setSockOptInt(cfd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, 1);
     }
     return setNonblock(cfd);
+}
+
+pub fn bindWorkerListener(srv: *Server) ?posix.fd_t {
+    if (srv.listen_unix) return bindUnix(srv.unix_path[0..srv.unix_path_len]);
+    if (srv.listen_ip6) return bindListener6(srv.bound_addr6, srv.limits.dual_stack);
+    return bindListener(srv.bound_addr);
+}
+
+fn sockaddr6(ip6: std.Io.net.Ip6Address) posix.sockaddr.in6 {
+    return .{
+        .port = std.mem.nativeToBig(u16, ip6.port),
+        .flowinfo = 0,
+        .addr = ip6.bytes,
+        .scope_id = 0,
+    };
+}
+
+pub fn bindListener6(addr: posix.sockaddr.in6, dual_stack: bool) ?posix.fd_t {
+    const rc = posix.system.socket(posix.AF.INET6, posix.SOCK.STREAM, 0);
+    if (posix.errno(rc) != .SUCCESS) return null;
+    const fd: posix.fd_t = @intCast(rc);
+    _ = posix.system.fcntl(fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC));
+    setSockOptInt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, 1);
+    if (@hasDecl(posix.SO, "REUSEPORT")) setSockOptInt(fd, posix.SOL.SOCKET, posix.SO.REUSEPORT, 1);
+    setSockOptInt(fd, posix.IPPROTO.IPV6, ipv6V6Only(), if (dual_stack) 0 else 1);
+    if (!setNonblock(fd)) {
+        _ = posix.system.close(fd);
+        return null;
+    }
+    if (posix.errno(posix.system.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in6))) != .SUCCESS) {
+        _ = posix.system.close(fd);
+        return null;
+    }
+    if (posix.errno(posix.system.listen(fd, 1024)) != .SUCCESS) {
+        _ = posix.system.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+pub fn bindUdp6(addr: posix.sockaddr.in6) ?posix.fd_t {
+    const rc = posix.system.socket(posix.AF.INET6, posix.SOCK.DGRAM, 0);
+    if (posix.errno(rc) != .SUCCESS) return null;
+    const fd: posix.fd_t = @intCast(rc);
+    _ = posix.system.fcntl(fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC));
+    setSockOptInt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, 1);
+    if (@hasDecl(posix.SO, "REUSEPORT")) setSockOptInt(fd, posix.SOL.SOCKET, posix.SO.REUSEPORT, 1);
+    setSockOptInt(fd, posix.IPPROTO.IPV6, ipv6V6Only(), 1);
+    if (!setNonblock(fd)) {
+        _ = posix.system.close(fd);
+        return null;
+    }
+    if (posix.errno(posix.system.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in6))) != .SUCCESS) {
+        _ = posix.system.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+pub fn bindUnix(path: []const u8) ?posix.fd_t {
+    const rc = posix.system.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    if (posix.errno(rc) != .SUCCESS) return null;
+    const fd: posix.fd_t = @intCast(rc);
+    _ = posix.system.fcntl(fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC));
+    if (!setNonblock(fd)) {
+        _ = posix.system.close(fd);
+        return null;
+    }
+    var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = undefined };
+    @memset(&addr.path, 0);
+    if (path.len >= addr.path.len) {
+        _ = posix.system.close(fd);
+        return null;
+    }
+    @memcpy(addr.path[0..path.len], path);
+    var zpath: [108]u8 = undefined;
+    @memcpy(zpath[0..path.len], path);
+    zpath[path.len] = 0;
+    _ = posix.system.unlink(@ptrCast(&zpath));
+    if (posix.errno(posix.system.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un))) != .SUCCESS) {
+        _ = posix.system.close(fd);
+        return null;
+    }
+    if (posix.errno(posix.system.listen(fd, 1024)) != .SUCCESS) {
+        _ = posix.system.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+fn socketIsUnix(fd: posix.fd_t) bool {
+    var addr: posix.sockaddr.un = undefined;
+    var len: posix.socklen_t = @sizeOf(posix.sockaddr.un);
+    if (posix.errno(posix.system.getsockname(fd, @ptrCast(&addr), &len)) != .SUCCESS) return false;
+    return addr.family == posix.AF.UNIX;
+}
+
+fn ipv6V6Only() u32 {
+    return if (builtin.os.tag == .linux) 26 else 27;
+}
+
+fn localSockAddr6(fd: posix.fd_t, addr: *posix.sockaddr.in6) bool {
+    var len: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
+    const rc = posix.system.getsockname(fd, @ptrCast(addr), &len);
+    return posix.errno(rc) == .SUCCESS;
 }
 
 pub fn bindListener(addr: posix.sockaddr.in) ?posix.fd_t {
@@ -446,7 +594,7 @@ pub fn workerUdpFd(srv: *Server, worker_id: usize, owned: *posix.fd_t) posix.fd_
     if (!srv.limits.http3 or srv.udp_fd < 0) return -1;
     if (worker_id == 0) return srv.udp_fd;
     if (builtin.os.tag != .linux) return -1;
-    const fd = bindUdp(srv.bound_addr) orelse return -1;
+    const fd = if (srv.listen_ip6) bindUdp6(srv.bound_addr6) orelse return -1 else bindUdp(srv.bound_addr) orelse return -1;
     owned.* = fd;
     return fd;
 }

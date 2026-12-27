@@ -101,6 +101,7 @@ test {
     _ = h3;
     _ = @import("grpc.zig");
     _ = protobuf;
+    _ = @import("proto_gen.zig");
     _ = client;
     _ = @import("h3_test_client.zig");
     _ = @import("h3_fixture.zig");

@@ -55,7 +55,93 @@ pub fn skipResponseHeader(name: []const u8) bool {
 }
 
 pub fn statusText(code: u8) []const u8 {
-    return if (code == 8) "8" else "13";
+    return if (code == 8) "8" else if (code == 4) "4" else "13";
+}
+
+/// Codes 0 through 16 stay. Anything else becomes 13.
+pub fn normalizeStatus(text: []const u8) []const u8 {
+    const code = std.fmt.parseInt(u8, text, 10) catch return "13";
+    if (code > 16) return "13";
+    return switch (code) {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "10",
+        11 => "11",
+        12 => "12",
+        13 => "13",
+        14 => "14",
+        15 => "15",
+        16 => "16",
+        else => "13",
+    };
+}
+
+/// gRPC timeout: 1 to 8 digits and a unit `H`, `M`, `S`, `m`, `u`, or `n`.
+pub fn parseTimeoutNs(text: []const u8) error{BadTimeout}!u64 {
+    if (text.len < 2 or text.len > 9) return error.BadTimeout;
+    const unit = text[text.len - 1];
+    const digits = text[0 .. text.len - 1];
+    if (digits.len == 0 or digits.len > 8) return error.BadTimeout;
+    var value: u64 = 0;
+    for (digits) |ch| {
+        if (ch < '0' or ch > '9') return error.BadTimeout;
+        value = value * 10 + (ch - '0');
+    }
+    const mul: u64 = switch (unit) {
+        'H' => 3_600_000_000_000,
+        'M' => 60_000_000_000,
+        'S' => 1_000_000_000,
+        'm' => 1_000_000,
+        'u' => 1_000,
+        'n' => 1,
+        else => return error.BadTimeout,
+    };
+    return value *| mul;
+}
+
+pub fn timeoutExpired(text: []const u8, elapsed_ns: u64) error{BadTimeout}!bool {
+    const limit = try parseTimeoutNs(text);
+    return elapsed_ns >= limit;
+}
+
+pub const max_messages = 32;
+
+pub const Many = union(enum) {
+    messages: struct {
+        items: [max_messages][]const u8,
+        count: usize,
+    },
+    grpc_status: u8,
+};
+
+/// Zero or more uncompressed messages. A compressed flag is 13. More than 32 messages is 8.
+pub fn decodeMany(body: []const u8, max_payload: usize, short_read: bool) Many {
+    var items: [max_messages][]const u8 = undefined;
+    var count: usize = 0;
+    var off: usize = 0;
+    var total: usize = 0;
+    if (body.len == 0) return .{ .grpc_status = 13 };
+    while (off < body.len) {
+        if (body.len - off < 5) return .{ .grpc_status = 13 };
+        if (body[off] != 0) return .{ .grpc_status = 13 };
+        const declared: usize = std.mem.readInt(u32, body[off + 1 ..][0..4], .big);
+        if (declared > max_payload or total + declared > max_payload) return .{ .grpc_status = 8 };
+        if (short_read or body.len - off - 5 < declared) return .{ .grpc_status = 13 };
+        if (count >= max_messages) return .{ .grpc_status = 8 };
+        items[count] = body[off + 5 ..][0..declared];
+        count += 1;
+        total += declared;
+        off += 5 + declared;
+    }
+    return .{ .messages = .{ .items = items, .count = count } };
 }
 
 /// One uncompressed prefix. `short_read` means the stored bytes stopped at the cap.
@@ -71,6 +157,49 @@ pub fn decode(body: []const u8, max_payload: usize, short_read: bool) Decoded {
 pub fn writePrefix(dst: *[5]u8, payload_len: usize) void {
     dst[0] = 0;
     std.mem.writeInt(u32, dst[1..5], @intCast(payload_len), .big);
+}
+
+pub fn nowNs() u64 {
+    var ts: std.posix.timespec = undefined;
+    if (std.posix.errno(std.posix.system.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+/// Gzip stored-block encode. Valid gzip, no C library.
+pub fn gzipCompress(src: []const u8, dst: []u8) error{NoSpace}!usize {
+    if (dst.len < 18 + src.len + 5) return error.NoSpace;
+    const header = [_]u8{ 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03 };
+    @memcpy(dst[0..10], &header);
+    var n: usize = 10;
+    var off: usize = 0;
+    while (true) {
+        const chunk = @min(src.len - off, 65535);
+        const last = off + chunk == src.len;
+        if (n + 5 + chunk + 8 > dst.len) return error.NoSpace;
+        dst[n] = if (last) 0x01 else 0x00;
+        n += 1;
+        std.mem.writeInt(u16, dst[n..][0..2], @intCast(chunk), .little);
+        std.mem.writeInt(u16, dst[n + 2 ..][0..2], @intCast(~@as(u16, @intCast(chunk))), .little);
+        n += 4;
+        if (chunk > 0) @memcpy(dst[n..][0..chunk], src[off..][0..chunk]);
+        n += chunk;
+        off += chunk;
+        if (last) break;
+    }
+    const crc = std.hash.Crc32.hash(src);
+    std.mem.writeInt(u32, dst[n..][0..4], crc, .little);
+    std.mem.writeInt(u32, dst[n + 4 ..][0..4], @intCast(src.len), .little);
+    return n + 8;
+}
+
+pub fn gzipDecompress(src: []const u8, dst: []u8) error{ BadGzip, NoSpace }!usize {
+    const flate = std.compress.flate;
+    var reader: std.Io.Reader = .fixed(src);
+    var window: [flate.max_window_len]u8 = undefined;
+    var decompress: flate.Decompress = .init(&reader, .gzip, &window);
+    var writer: std.Io.Writer = .fixed(dst);
+    _ = decompress.reader.streamRemaining(&writer) catch return error.BadGzip;
+    return writer.end;
 }
 
 test "content type, path, and trailers" {

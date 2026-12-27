@@ -22,6 +22,9 @@ pub const Request = struct {
     headers: []const Header,
     body: []const u8,
     keep_alive: bool,
+    /// gRPC request messages. Empty outside a gRPC call. Unary calls hold one slice, also in `body`.
+    grpc_messages: []const []const u8 = &.{},
+    trailers: []const Header = &.{},
 
     pub fn header(self: *const Request, name: []const u8) ?[]const u8 {
         for (self.headers) |h| {
@@ -67,6 +70,16 @@ pub const Limits = struct {
     tls_key_pem: []const u8 = "",
     /// `false` means HTTP/2 and HTTP/3 do not decode a gRPC message. Does not bind a socket.
     grpc: bool = false,
+    /// `false` rejects `grpc-encoding: gzip`. Identity stays the default.
+    grpc_gzip: bool = false,
+    /// `::` accepts IPv4-mapped connections when true. Default keeps an IPv6 bind IPv6-only.
+    dual_stack: bool = false,
+    /// RFC 8441 WebSocket over HTTP/2. Default off.
+    websocket_h2: bool = false,
+    /// TLS 1.3 session tickets. Default off.
+    tls_resumption: bool = false,
+    /// QPACK dynamic table capacity. `0` keeps the static table only.
+    qpack_capacity: usize = 0,
 
     /// Bytes the connection body buffer must hold. The five-byte gRPC prefix is extra.
     pub fn requestBodyCap(self: Limits) usize {
@@ -323,6 +336,8 @@ pub fn processBuffer(
 
                 var body_slice: []const u8 = "";
                 var total_consumed: usize = head.head_len;
+                var trailer_store: [8]Header = undefined;
+                var trailer_count: usize = 0;
 
                 switch (head.body_kind) {
                     .none => {},
@@ -337,6 +352,12 @@ pub fn processBuffer(
                             .complete => |done| {
                                 body_slice = body_buf[0..done.decoded_len];
                                 total_consumed += done.consumed;
+                                if (!parseTrailers(after_head[done.trailer_start..done.trailer_end], &trailer_store, &trailer_count)) {
+                                    appendStatic(wbuf, wlen, response_mod.resp_400);
+                                    keep_open = false;
+                                    cursor = rlen.*;
+                                    break;
+                                }
                             },
                             .reject => |rej| {
                                 const wire = switch (rej) {
@@ -359,6 +380,7 @@ pub fn processBuffer(
                     .headers = head.headers_buf[0..head.headers_len],
                     .body = body_slice,
                     .keep_alive = head.keep_alive,
+                    .trailers = trailer_store[0..trailer_count],
                 };
 
                 var resp: Response = undefined;
@@ -369,6 +391,18 @@ pub fn processBuffer(
                     keep_open = false;
                     cursor = rlen.*;
                     break;
+                }
+
+                if (resp.hints) {
+                    const hint = "HTTP/1.1 103 Early Hints\r\nlink: ";
+                    if (wlen.* + hint.len + resp.hint_link.len + 4 <= wbuf.len) {
+                        @memcpy(wbuf[wlen.*..][0..hint.len], hint);
+                        wlen.* += hint.len;
+                        @memcpy(wbuf[wlen.*..][0..resp.hint_link.len], resp.hint_link);
+                        wlen.* += resp.hint_link.len;
+                        @memcpy(wbuf[wlen.*..][0..4], "\r\n\r\n");
+                        wlen.* += 4;
+                    }
                 }
 
                 if (response_mod.serializeResponse(
@@ -504,6 +538,28 @@ inline fn matchSimpleHostHeader(rest: []const u8) ?usize {
         }
     }
     return null;
+}
+
+fn parseTrailers(src: []const u8, store: *[8]Header, count: *usize) bool {
+    var rest = src;
+    count.* = 0;
+    while (rest.len > 0) {
+        const line_end = std.mem.find(u8, rest, "\r\n") orelse rest.len;
+        const line = rest[0..line_end];
+        rest = if (line_end + 2 <= rest.len) rest[line_end + 2 ..] else rest[rest.len..];
+        if (line.len == 0) break;
+        const colon = std.mem.findScalar(u8, line, ':') orelse return false;
+        const name = line[0..colon];
+        var value = line[colon + 1 ..];
+        if (value.len > 0 and (value[0] == ' ' or value[0] == '\t')) value = value[1..];
+        if (std.ascii.eqlIgnoreCase(name, "content-length") or
+            std.ascii.eqlIgnoreCase(name, "transfer-encoding") or
+            std.ascii.eqlIgnoreCase(name, "host")) return false;
+        if (count.* >= store.len) return false;
+        store[count.*] = .{ .name = name, .value = value };
+        count.* += 1;
+    }
+    return true;
 }
 
 fn invokeHandler(req: *const Request, wbuf: []u8, wlen: *usize, handler: Handler) bool {

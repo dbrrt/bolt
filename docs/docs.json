@@ -61,7 +61,7 @@
         "groups": [
           {
             "group": "Server",
-            "pages": ["reference/server", "reference/client", "reference/limits", "reference/status"]
+            "pages": ["reference/server", "reference/client", "reference/limits", "reference/tls", "reference/status"]
           },
           {
             "group": "Handler",

@@ -31,6 +31,10 @@ pub const Response = struct {
     /// Connection body buffer. The handler fills it; slices must not alias it.
     grpc_buf: []u8 = "",
     grpc_cap: usize = 0,
+    trailers_buf: [8]parse.Header = undefined,
+    trailers_len: usize = 0,
+    hints: bool = false,
+    hint_link: []const u8 = "",
 
     /// Sets every field except `headers_buf`, which stays uninitialised until `setHeader`.
     pub inline fn reset(self: *Response, scratch: []u8) void {
@@ -50,6 +54,44 @@ pub const Response = struct {
         self.grpc_count = 0;
         self.grpc_buf = "";
         self.grpc_cap = 0;
+        self.trailers_len = 0;
+        self.hints = false;
+        self.hint_link = "";
+    }
+
+    pub fn setTrailer(self: *Response, name: []const u8, value: []const u8) error{TooManyHeaders}!void {
+        if (self.trailers_len >= self.trailers_buf.len) return error.TooManyHeaders;
+        self.trailers_buf[self.trailers_len] = .{ .name = name, .value = value };
+        self.trailers_len += 1;
+    }
+
+    pub fn earlyHints(self: *Response, link: []const u8) void {
+        self.hints = true;
+        self.hint_link = link;
+    }
+
+    pub fn sse(self: *Response, events: []const []const u8) error{ NoSpaceLeft, TooManyHeaders }!void {
+        try self.setHeader("content-type", "text/event-stream");
+        try self.setStream(events);
+    }
+
+    /// One `Range: bytes=` slice. No range leaves the body. Unsatisfiable sets 416.
+    pub fn applyRange(self: *Response, range: ?[]const u8) void {
+        const text = range orelse return;
+        if (!std.mem.startsWith(u8, text, "bytes=")) return;
+        const spec = text["bytes=".len..];
+        if (std.mem.findScalar(u8, spec, ',') != null) return;
+        const dash = std.mem.findScalar(u8, spec, '-') orelse return;
+        const start = std.fmt.parseInt(usize, spec[0..dash], 10) catch return;
+        const end = if (dash + 1 == spec.len) self.body.len -| 1 else std.fmt.parseInt(usize, spec[dash + 1 ..], 10) catch return;
+        if (self.body.len == 0 or start >= self.body.len or end < start) {
+            self.status = 416;
+            self.body = "";
+            return;
+        }
+        const last = @min(end, self.body.len - 1);
+        self.status = 206;
+        self.body = self.body[start .. last + 1];
     }
 
     pub fn setHeader(self: *Response, name: []const u8, value: []const u8) error{TooManyHeaders}!void {
@@ -304,13 +346,33 @@ pub fn serializeResponse(
     if (resp.streaming) {
         if (is_head_method) return pos;
         const n = encodeChunked(dst[pos..], resp.stream_chunks[0..resp.stream_count]) orelse return null;
-        return pos + n;
+        pos += n;
+        if (resp.trailers_len == 0) return pos;
     }
 
     if (!is_head_method and resp.body.len > 0) {
         if (pos + resp.body.len > dst.len) return null;
         @memcpy(dst[pos..][0..resp.body.len], resp.body);
         pos += resp.body.len;
+    }
+
+    if (resp.chunked and resp.trailers_len > 0 and !is_head_method) {
+        if (pos >= 2 and dst[pos - 2] == '\r' and dst[pos - 1] == '\n') pos -= 2;
+        for (resp.trailers_buf[0..resp.trailers_len]) |h| {
+            const needed = h.name.len + 2 + h.value.len + 2;
+            if (pos + needed > dst.len) return null;
+            @memcpy(dst[pos..][0..h.name.len], h.name);
+            pos += h.name.len;
+            @memcpy(dst[pos..][0..2], ": ");
+            pos += 2;
+            @memcpy(dst[pos..][0..h.value.len], h.value);
+            pos += h.value.len;
+            @memcpy(dst[pos..][0..2], "\r\n");
+            pos += 2;
+        }
+        if (pos + 2 > dst.len) return null;
+        @memcpy(dst[pos..][0..2], "\r\n");
+        pos += 2;
     }
 
     return pos;
@@ -686,4 +748,35 @@ test "setGrpcMessages frames a list and refuses an alias or a 33rd message" {
     try std.testing.expect(resp.grpc_stream);
     try std.testing.expect(!resp.grpc_overflow);
     try std.testing.expectEqual(@as(usize, 0), resp.grpc_framed.len);
+}
+
+test "range trailers sse and early hints helpers" {
+    var resp: Response = undefined;
+    var scratch: [64]u8 = undefined;
+    resp.reset(&scratch);
+    resp.body = "Hello, World!";
+    resp.applyRange("bytes=0-4");
+    try std.testing.expectEqual(@as(u16, 206), resp.status);
+    try std.testing.expectEqualStrings("Hello", resp.body);
+    resp.reset(&scratch);
+    resp.body = "Hello, World!";
+    resp.applyRange("bytes=99-100");
+    try std.testing.expectEqual(@as(u16, 416), resp.status);
+    resp.reset(&scratch);
+    resp.body = "Hello, World!";
+    resp.applyRange(null);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+
+    resp.reset(&scratch);
+    try resp.setStream(&.{"ab"});
+    try resp.setTrailer("x-end", "1");
+    var wire: [256]u8 = undefined;
+    const n = serializeResponse(&wire, &resp, false, true).?;
+    try std.testing.expect(std.mem.find(u8, wire[0..n], "x-end: 1") != null);
+
+    resp.reset(&scratch);
+    try resp.sse(&.{ "data: a\n\n", "data: b\n\n" });
+    try std.testing.expect(resp.streaming);
+    resp.earlyHints("</style.css>");
+    try std.testing.expect(resp.hints);
 }

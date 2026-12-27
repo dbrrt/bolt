@@ -13,6 +13,7 @@ const quic_tls = @import("quic_tls.zig");
 const transport = @import("transport.zig");
 const tls_mod = @import("tls.zig");
 const ws_mod = @import("ws.zig");
+const grpc = @import("grpc.zig");
 
 const large_static_asset = [_]u8{'A'} ** 65536;
 const mid_static_asset = [_]u8{'C'} ** 20000;
@@ -2458,11 +2459,13 @@ test "gRPC refusals skip the handler and HTTP/1.1 stays HTTP/1.1" {
     n = frameGrpc(&framed, 0, 1, "a");
     const second = frameGrpc(framed[n..], 0, 1, "b");
     rn = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0 .. n + second]);
-    got = try h2Serve(wire[0..rn], limits, Count.handle, &out);
-    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    const stream_limits: conn.Limits = .{ .grpc = true, .max_body_len = 32 };
+    got = try h2Serve(wire[0..rn], stream_limits, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 1), Count.calls);
     parts = h2Parts(got.written, 1, &data, &heads);
-    try std.testing.expectEqual(@as(u8, '1'), trailerValue(heads[1], "grpc-status").?);
+    try std.testing.expectEqual(@as(u8, '0'), trailerValue(heads[1], "grpc-status").?);
 
+    Count.calls = 0;
     n = frameGrpc(&framed, 0, 4, "a");
     rn = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0..n]);
     got = try h2Serve(wire[0..rn], limits, Count.handle, &out);
@@ -2591,11 +2594,147 @@ test "gRPC server stream sends each message and one trailer" {
     tn += frameGrpc(twice[tn..], 0, 1, "b");
     const rn = h2Post(&wire, "/Echo/Once", "application/grpc", true, twice[0..tn]);
     Stream.calls = 0;
-    const skipped = try h2Serve(wire[0..rn], limits, Stream.unary, &out);
-    try std.testing.expectEqual(@as(usize, 0), Stream.calls);
-    const skip_parts = h2Parts(skipped.written, 1, &data, &heads);
-    try std.testing.expectEqual(@as(usize, 0), skip_parts.data_len);
+    const streamed = try h2Serve(wire[0..rn], limits, Stream.unary, &out);
+    try std.testing.expectEqual(@as(usize, 1), Stream.calls);
+    const stream_parts = h2Parts(streamed.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(u8, '0'), trailerValue(heads[1], "grpc-status").?);
+    try std.testing.expect(stream_parts.headers >= 2);
+}
+
+test "gRPC handler status 5 reaches the trailer and 17 becomes 13" {
+    const Status = struct {
+        var code: []const u8 = "0";
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            resp.body = req.body;
+            resp.setHeader("grpc-status", code) catch {};
+        }
+    };
+    const limits: conn.Limits = .{ .grpc = true, .max_body_len = 32 };
+    var framed: [16]u8 = undefined;
+    const flen = frameGrpc(&framed, 0, 4, "ping");
+    var wire: [1024]u8 = undefined;
+    const n = h2Post(&wire, "/Echo/Once", "application/grpc", true, framed[0..flen]);
+    var out: [4096]u8 = undefined;
+    var data: [32]u8 = undefined;
+    var heads: [4][]const u8 = undefined;
+
+    Status.code = "5";
+    var got = try h2Serve(wire[0..n], limits, Status.handle, &out);
+    var parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(u8, '5'), trailerValue(heads[1], "grpc-status").?);
+
+    Status.code = "17";
+    got = try h2Serve(wire[0..n], limits, Status.handle, &out);
+    parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expect(parts.headers >= 2);
     try std.testing.expect(std.mem.find(u8, heads[1], "13") != null);
+}
+
+test "gRPC timeout skips an expired call and rejects a malformed timeout" {
+    const Count = struct {
+        var calls: usize = 0;
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            calls += 1;
+            resp.body = req.body;
+        }
+    };
+    const limits: conn.Limits = .{ .grpc = true, .max_body_len = 32 };
+    var framed: [16]u8 = undefined;
+    const flen = frameGrpc(&framed, 0, 4, "ping");
+    var out: [4096]u8 = undefined;
+    var data: [32]u8 = undefined;
+    var heads: [4][]const u8 = undefined;
+
+    var wire: [1024]u8 = undefined;
+    var n = h2PostTimeout(&wire, framed[0..flen], "1n");
+    Count.calls = 0;
+    var got = try h2Serve(wire[0..n], limits, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    var parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expectEqual(@as(u8, '4'), trailerValue(heads[1], "grpc-status").?);
+
+    n = h2PostTimeout(&wire, framed[0..flen], "10S");
+    got = try h2Serve(wire[0..n], limits, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 1), Count.calls);
+
+    n = h2PostTimeout(&wire, framed[0..flen], "nope");
+    Count.calls = 0;
+    got = try h2Serve(wire[0..n], limits, Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    parts = h2Parts(got.written, 1, &data, &heads);
+    try std.testing.expect(parts.headers >= 2);
+    try std.testing.expect(std.mem.find(u8, heads[1], "13") != null);
+}
+
+test "gRPC gzip reaches the handler when the flag is on" {
+    const Echo = struct {
+        var body: [16]u8 = undefined;
+        var len: usize = 0;
+        fn handle(req: *const conn.Request, resp: *conn.Response) void {
+            len = req.body.len;
+            @memcpy(body[0..len], req.body);
+            resp.body = req.body;
+        }
+    };
+    var gz: [64]u8 = undefined;
+    const gz_n = try grpc.gzipCompress("ping", &gz);
+    var framed: [80]u8 = undefined;
+    framed[0] = 1;
+    std.mem.writeInt(u32, framed[1..5], @intCast(gz_n), .big);
+    @memcpy(framed[5..][0..gz_n], gz[0..gz_n]);
+    var wire: [1024]u8 = undefined;
+    const n = h2PostEncoding(&wire, framed[0 .. 5 + gz_n], "gzip");
+    var out: [4096]u8 = undefined;
+
+    Echo.len = 0;
+    _ = try h2Serve(wire[0..n], .{ .grpc = true, .grpc_gzip = true, .max_body_len = 32 }, Echo.handle, &out);
+    try std.testing.expectEqualStrings("ping", Echo.body[0..Echo.len]);
+
+    Echo.len = 0;
+    var data: [32]u8 = undefined;
+    var heads: [4][]const u8 = undefined;
+    const off = try h2Serve(wire[0..n], .{ .grpc = true, .max_body_len = 32 }, Echo.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Echo.len);
+    const parts = h2Parts(off.written, 1, &data, &heads);
+    try std.testing.expect(parts.headers >= 2);
+    try std.testing.expect(std.mem.find(u8, heads[1], "13") != null);
+
+    framed[5] ^= 0xff;
+    const bad = h2PostEncoding(&wire, framed[0 .. 5 + gz_n], "gzip");
+    Echo.len = 0;
+    const corrupt = try h2Serve(wire[0..bad], .{ .grpc = true, .grpc_gzip = true, .max_body_len = 32 }, Echo.handle, &out);
+    try std.testing.expectEqual(@as(usize, 0), Echo.len);
+    const bad_parts = h2Parts(corrupt.written, 1, &data, &heads);
+    try std.testing.expect(bad_parts.headers >= 2);
+    try std.testing.expect(std.mem.find(u8, heads[1], "13") != null);
+}
+
+fn h2PostTimeout(dst: []u8, framed: []const u8, timeout: []const u8) usize {
+    return h2PostExtra(dst, framed, "grpc-timeout", timeout);
+}
+
+fn h2PostEncoding(dst: []u8, framed: []const u8, encoding: []const u8) usize {
+    return h2PostExtra(dst, framed, "grpc-encoding", encoding);
+}
+
+fn h2PostExtra(dst: []u8, framed: []const u8, name: []const u8, value: []const u8) usize {
+    var pos: usize = 0;
+    @memcpy(dst[0..h2.preface.len], h2.preface);
+    pos = h2.preface.len;
+    h2.appendFrame(dst, &pos, .settings, 0, 0, &.{});
+    var extra: [256]u8 = undefined;
+    var en: usize = 0;
+    en += hpack.writeLiteral(extra[en..], 31, "", "application/grpc");
+    en += hpack.writeLiteral(extra[en..], null, "te", "trailers");
+    en += hpack.writeLiteral(extra[en..], null, name, value);
+    var cl: [16]u8 = undefined;
+    const cl_txt = std.fmt.bufPrint(&cl, "{d}", .{framed.len}) catch unreachable;
+    en += hpack.writeLiteral(extra[en..], 28, "", cl_txt);
+    var block: [384]u8 = undefined;
+    const bn = h2.encodeRequest(&block, "POST", "/Echo/Once", "localhost", extra[0..en]);
+    h2.appendFrame(dst, &pos, .headers, h2_end_headers, 1, block[0..bn]);
+    h2.appendFrame(dst, &pos, .data, h2_end_stream, 1, framed);
+    return pos;
 }
 
 test "HTTP/2 writes each setStream chunk as DATA" {

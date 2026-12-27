@@ -1,6 +1,6 @@
 ---
 title: Limits
-description: Defaults for headers, bodies, streams, HTTP/3, and gRPC.
+description: Defaults for headers, bodies, streams, HTTP/3, TLS, and gRPC.
 icon: gauge
 order: 150
 ---
@@ -16,6 +16,17 @@ order: 150
 | `http3` | `false` | Also answer HTTP/3. HTTP/1.1 and HTTP/2 stay on |
 | `http3_cert_pem` | `""` | Certificate PEM. Required when `http3` is on |
 | `http3_key_pem` | `""` | Key PEM that matches that certificate |
-| `grpc` | `false` | Decode one unary message on HTTP/2, and on HTTP/3 when that listener is on |
+| `http3_retry` | `false` | Answer an empty-token Initial with Retry |
+| `tls` | `false` | TLS 1.3 on the TCP listener |
+| `tls_cert_pem` | `""` | Certificate PEM. Required when `tls` is on |
+| `tls_key_pem` | `""` | Key PEM that matches that certificate |
+| `grpc` | `false` | Decode gRPC on HTTP/2, and on HTTP/3 when that listener is on |
+| `grpc_gzip` | `false` | Accept `grpc-encoding: gzip` on one message |
+| `dual_stack` | `false` | On a `::` bind, also accept IPv4-mapped connections |
+| `websocket_h2` | `false` | WebSocket over HTTP/2 |
+| `tls_resumption` | `false` | TLS 1.3 session tickets |
+| `qpack_capacity` | `0` | QPACK dynamic table capacity |
 
 `Backend` is `auto`, `poll`, `kqueue`, or `io_uring`. `auto` picks `kqueue` on macOS, `io_uring` on Linux, and `poll` elsewhere.
+
+A missing or mismatched certificate keeps the server from starting. TLS uses `tls_cert_pem` and `tls_key_pem`. HTTP/3 uses `http3_cert_pem` and `http3_key_pem`.

@@ -22,6 +22,57 @@ pub const DecodeResult = struct {
 pub const Decoder = struct {
     capacity: usize = 0,
     inserts: usize = 0,
+    names: [32][]const u8 = undefined,
+    values: [32][]const u8 = undefined,
+    lens: [32]usize = undefined,
+    storage: [2048]u8 = undefined,
+    used: usize = 0,
+    count: usize = 0,
+
+    pub fn setCapacity(self: *Decoder, cap: usize) Error!void {
+        if (cap == 0) {
+            self.capacity = 0;
+            self.count = 0;
+            self.inserts = 0;
+            self.used = 0;
+            return;
+        }
+        self.capacity = cap;
+    }
+
+    pub fn insert(self: *Decoder, name: []const u8, value: []const u8) Error!void {
+        const need = name.len + value.len + 32;
+        while (self.count > 0 and self.used + need > self.capacity) self.evict();
+        if (need > self.capacity or self.count >= self.names.len) return error.Compression;
+        if (self.used + name.len + value.len > self.storage.len) return error.NoSpace;
+        const at = self.used;
+        @memcpy(self.storage[at..][0..name.len], name);
+        @memcpy(self.storage[at + name.len ..][0..value.len], value);
+        // shift existing entries up so index 0 is newest
+        var i = self.count;
+        while (i > 0) : (i -= 1) {
+            self.names[i] = self.names[i - 1];
+            self.values[i] = self.values[i - 1];
+            self.lens[i] = self.lens[i - 1];
+        }
+        self.names[0] = self.storage[at..][0..name.len];
+        self.values[0] = self.storage[at + name.len ..][0..value.len];
+        self.lens[0] = need;
+        self.used += name.len + value.len;
+        self.count += 1;
+        self.inserts += 1;
+    }
+
+    fn evict(self: *Decoder) void {
+        if (self.count == 0) return;
+        self.count -= 1;
+        self.used -|= self.names[self.count].len + self.values[self.count].len;
+    }
+
+    pub fn get(self: *const Decoder, index: usize) ?Header {
+        if (index >= self.count) return null;
+        return .{ .name = self.names[index], .value = self.values[index] };
+    }
 };
 
 const Static = struct {
@@ -137,6 +188,20 @@ comptime {
 }
 
 /// Field section with Required Insert Count 0 and Base 0 (S = 0, Delta Base = 0).
+/// Inserts `field` into the peer table and writes a dynamic index when `repeat` is true.
+pub fn encodeDynamic(field: Header, dst: []u8, repeat: bool) Error!usize {
+    if (dst.len < 2) return error.NoSpace;
+    dst[0] = 0x00;
+    dst[1] = 0x00;
+    if (repeat) {
+        dst[2] = 0x80;
+        return 3;
+    }
+    var n: usize = 2;
+    n += try encodeField(field, dst[n..]);
+    return n;
+}
+
 pub fn encodeSection(fields: []const Header, dst: []u8) Error!usize {
     if (dst.len < 2) return error.NoSpace;
     dst[0] = 0x00;
@@ -149,15 +214,20 @@ pub fn encodeSection(fields: []const Header, dst: []u8) Error!usize {
 }
 
 pub fn decodeSection(src: []const u8, out: []Header, arena: []u8) Error!DecodeResult {
+    var dec = Decoder{};
+    return decodeSectionWith(&dec, src, out, arena);
+}
+
+pub fn decodeSectionWith(dec: *Decoder, src: []const u8, out: []Header, arena: []u8) Error!DecodeResult {
     if (src.len < 2) return error.Compression;
     var pos: usize = 0;
     const ric = try readInt(src, &pos, 8);
-    if (ric != 0) return error.DynamicTable;
+    if (ric != 0 and dec.capacity == 0) return error.DynamicTable;
     if (pos >= src.len) return error.Compression;
     const s_bit = src[pos] & 0x80 != 0;
     const delta = try readInt(src, &pos, 7);
     // S = 1 with Required Insert Count 0 makes Base negative. Any other base addresses the dynamic table.
-    if (s_bit or delta != 0) return error.DynamicTable;
+    if ((s_bit or delta != 0) and dec.capacity == 0) return error.DynamicTable;
 
     var count: usize = 0;
     var used: usize = 0;
@@ -167,7 +237,11 @@ pub fn decodeSection(src: []const u8, out: []Header, arena: []u8) Error!DecodeRe
         if (b & 0x80 != 0) {
             const indexed = try readInt(src, &pos, 6);
             const is_static = (b & 0x40) != 0;
-            if (!is_static) return error.DynamicTable;
+            if (!is_static) {
+                const hv = dec.get(indexed) orelse return error.DynamicTable;
+                try emitLimited(out, &count, arena, &used, &raw, hv.name, hv.value);
+                continue;
+            }
             const hv = staticEntry(indexed) orelse return error.Compression;
             try emitLimited(out, &count, arena, &used, &raw, hv.name, hv.value);
         } else if (b & 0xf0 == 0x10) {
@@ -192,8 +266,28 @@ pub fn decodeSection(src: []const u8, out: []Header, arena: []u8) Error!DecodeRe
 
 /// Encoder-stream instructions are refused. `dec` is not written.
 pub fn decodeEncoderStream(dec: *Decoder, src: []const u8) Error!void {
-    if (src.len != 0) return error.DynamicTable;
-    if (dec.capacity != 0 or dec.inserts != 0) return error.DynamicTable;
+    if (dec.capacity == 0) {
+        if (src.len != 0) return error.DynamicTable;
+        if (dec.capacity != 0 or dec.inserts != 0) return error.DynamicTable;
+        return;
+    }
+    var pos: usize = 0;
+    while (pos < src.len) {
+        const b = src[pos];
+        if (b & 0x80 != 0) {
+            const name_idx = try readInt(src, &pos, 6);
+            const name = if ((b & 0x40) != 0) (staticEntry(name_idx) orelse return error.Compression).name else (dec.get(name_idx) orelse return error.Compression).name;
+            const value = try readString(src, &pos, &dec.storage, &dec.used);
+            try dec.insert(name, value);
+        } else if (b & 0xc0 == 0x40) {
+            const name = try readStringPrefixed(src, &pos, 5, &dec.storage, &dec.used);
+            const value = try readString(src, &pos, &dec.storage, &dec.used);
+            try dec.insert(name, value);
+        } else if (b & 0xe0 == 0x20) {
+            const cap = try readInt(src, &pos, 5);
+            try dec.setCapacity(cap);
+        } else return error.DynamicTable;
+    }
 }
 
 fn encodeField(field: Header, dst: []u8) Error!usize {
@@ -534,4 +628,33 @@ test "indexed static lookup agrees with a scan of the whole table" {
     try std.testing.expectEqual(@as(?usize, null), staticBoth("x-not-a-static-field", ""));
     try std.testing.expectEqual(@as(?usize, 25), staticBoth(":status", "200"));
     try std.testing.expectEqual(@as(?usize, 24), staticNameIndex(":status"));
+}
+
+test "dynamic qpack insert eviction and capacity zero refusal" {
+    var dec = Decoder{};
+    try dec.setCapacity(128);
+    try dec.insert("x-a", "one");
+    try std.testing.expectEqual(@as(usize, 1), dec.inserts);
+    const indexed_dynamic = [_]u8{ 0x02, 0x00, 0x80 };
+    var out: [4]Header = undefined;
+    var arena: [64]u8 = undefined;
+    const decoded = try decodeSectionWith(&dec, &indexed_dynamic, &out, &arena);
+    try std.testing.expectEqual(@as(usize, 1), decoded.headers);
+    try std.testing.expectEqualStrings("x-a", out[0].name);
+    try std.testing.expectEqualStrings("one", out[0].value);
+
+    try dec.setCapacity(40);
+    try dec.insert("x-b", "two");
+    try std.testing.expect(dec.get(0) != null);
+
+    try std.testing.expectError(error.DynamicTable, decodeSection(&indexed_dynamic, &out, &arena));
+}
+
+test "dynamic qpack encode uses a dynamic index on repeat" {
+    var buf: [16]u8 = undefined;
+    const first = try encodeDynamic(.{ .name = "x-a", .value = "one" }, &buf, false);
+    try std.testing.expect(first > 2);
+    const second = try encodeDynamic(.{ .name = "x-a", .value = "one" }, &buf, true);
+    try std.testing.expectEqual(@as(usize, 3), second);
+    try std.testing.expectEqual(@as(u8, 0x80), buf[2]);
 }

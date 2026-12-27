@@ -37,3 +37,7 @@ const n = try bolt.protobuf.encode(Hello, &msg, buf);
 | `message` | `struct` with `proto` |
 
 Numbers start at 1. A nested message has its own `proto`. A packed list is `Reader.next`, then `VarintList`, `Fixed32List`, or `Fixed64List`.
+
+`repeated` takes a slice. Point it at your buffer before `decode`. After `decode` the length is the item count. A longer list is `error.NoSpace`. `optional` is `?T`. `null` omits the field. A present zero is written. `oneof` is a union with a `none` member. `map` is a slice of entries with `key` and `value`.
+
+`proto_gen.writeZig` reads a proto3 file and writes Zig source with a `proto` list.

@@ -18,7 +18,10 @@ order: 95
 | `body` | empty | Request body |
 | `tls.cert_pem` | `""` | Certificate PEM. Required for `https` |
 | `alpn` | `.http1` | HTTPS only. `.h2` selects HTTP/2 |
+| `timeout_ms` | `0` | Close the socket and return `error.Timeout` after this many milliseconds. `0` waits |
 
 `Buffers.wire` holds the raw response. Header names and values alias that buffer. `Buffers.body` receives the decoded body. `Result.header(name)` is case-insensitive.
 
-A short `body` buffer is `error.BodyTooLarge`. A short `wire` buffer is `error.NoSpace`. A bad IPv4 address is `error.BadAddress`.
+A second `fetch` on the same `Client` reuses the open connection when the host, port, and protocol match. Call `deinit` to close it.
+
+A short `body` buffer is `error.BodyTooLarge`. A short `wire` buffer is `error.NoSpace`. A bad IPv4 address is `error.BadAddress`. A passed deadline is `error.Timeout`.

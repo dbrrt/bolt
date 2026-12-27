@@ -229,14 +229,58 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
             resp.reset(&scratch);
             resp.grpc_buf = &grpc_store;
             resp.grpc_cap = limits.max_body_len;
-            const decoded_msg = grpc.decode(view.body, limits.max_body_len, view.overflow);
-            var grpc_body: ?[]const u8 = null;
             var status_text: []const u8 = "13";
             var message: ?[]const u8 = null;
+            var grpc_body: ?[]const u8 = null;
             var unchunked: [2048]u8 = undefined;
+            var skip_handler = false;
+            if (grpc.findHeader(headers[0..view.header_count], "grpc-timeout")) |timeout| {
+                const expired = grpc.timeoutExpired(timeout, 1) catch blk: {
+                    status_text = "13";
+                    skip_handler = true;
+                    break :blk false;
+                };
+                if (expired) {
+                    status_text = "4";
+                    skip_handler = true;
+                }
+            }
+            var decoded_body = view.body;
+            var gunzip: [4096]u8 = undefined;
+            var reframed: [4101]u8 = undefined;
+            if (!skip_handler) {
+                if (grpc.findHeader(headers[0..view.header_count], "grpc-encoding")) |enc| {
+                    if (std.ascii.eqlIgnoreCase(enc, "gzip")) {
+                        if (!limits.grpc_gzip or view.body.len < 5 or view.body[0] != 1) {
+                            skip_handler = true;
+                            status_text = "13";
+                        } else {
+                            const declared: usize = std.mem.readInt(u32, view.body[1..5], .big);
+                            if (view.body.len < 5 + declared) {
+                                skip_handler = true;
+                                status_text = "13";
+                            } else if (grpc.gzipDecompress(view.body[5..][0..declared], &gunzip)) |plain_n| {
+                                grpc.writePrefix(reframed[0..5], plain_n);
+                                @memcpy(reframed[5..][0..plain_n], gunzip[0..plain_n]);
+                                decoded_body = reframed[0 .. 5 + plain_n];
+                            } else |_| {
+                                skip_handler = true;
+                                status_text = "13";
+                            }
+                        }
+                    } else if (!std.ascii.eqlIgnoreCase(enc, "identity")) {
+                        skip_handler = true;
+                        status_text = "13";
+                    }
+                }
+            }
+            const decoded_msg = if (skip_handler) grpc.Many{ .grpc_status = 13 } else grpc.decodeMany(decoded_body, limits.max_body_len, view.overflow);
             switch (decoded_msg) {
-                .grpc_status => |code| status_text = grpc.statusText(code),
-                .message => |msg| {
+                .grpc_status => |code| {
+                    if (!skip_handler) status_text = grpc.statusText(code);
+                },
+                .messages => |many| {
+                    const msg = if (many.count == 0) "" else many.items[0];
                     http.state = .in_handler;
                     const request = conn.Request{
                         .method = .POST,
@@ -245,6 +289,7 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
                         .headers = headers[0..view.header_count],
                         .body = msg,
                         .keep_alive = !qconn.closed,
+                        .grpc_messages = many.items[0..many.count],
                     };
                     handler(&request, &resp);
                     if (resp.overflowed_headers) {
@@ -255,13 +300,13 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
                     if (resp.grpc_overflow) {
                         status_text = "8";
                     } else if (resp.grpc_stream) {
-                        status_text = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0";
+                        status_text = grpc.normalizeStatus(grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0");
                         message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
                     } else {
                         var plain = resp.body;
                         if (resp.chunked) plain = try unchunk(resp.body, &unchunked);
                         grpc_body = plain;
-                        status_text = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0";
+                        status_text = grpc.normalizeStatus(grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0");
                         message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
                     }
                 },
@@ -1229,11 +1274,12 @@ test "HTTP/3 gRPC refusals skip the handler" {
     n = frameGrpc(&framed, 0, 1, "a");
     const second = frameGrpc(framed[n..], 0, 1, "b");
     rn = try writeUnary(&wire, "/Echo/Once", "application/grpc", framed[0 .. n + second]);
-    sn = try writeReply(limits, wire[0..rn], Count.handle, &out);
-    try std.testing.expectEqual(@as(usize, 0), Count.calls);
+    sn = try writeReply(.{ .grpc = true, .max_body_len = 32 }, wire[0..rn], Count.handle, &out);
+    try std.testing.expectEqual(@as(usize, 1), Count.calls);
     tn = (try copyTrailer(out[0..sn], "grpc-status", &trailer)).?;
-    try std.testing.expectEqualStrings("13", trailer[0..tn]);
+    try std.testing.expectEqualStrings("0", trailer[0..tn]);
 
+    Count.calls = 0;
     n = frameGrpc(&framed, 0, 4, "a");
     rn = try writeUnary(&wire, "/Echo/Once", "application/grpc", framed[0..n]);
     sn = try writeReply(limits, wire[0..rn], Count.handle, &out);

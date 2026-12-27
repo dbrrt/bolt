@@ -61,6 +61,15 @@ pub const Session = struct {
     cert_pub: [65]u8 = [_]u8{0} ** 65,
     /// When set, the server certificate DER must match these bytes.
     expect_der: []const u8 = "",
+    /// Session ticket offered on the next handshake. Empty means a full handshake.
+    ticket: []const u8 = "",
+    ticket_buf: [256]u8 = undefined,
+    ticket_len: usize = 0,
+    ticket_nonce: [32]u8 = [_]u8{0} ** 32,
+    resumed: bool = false,
+    /// Optional SNI host sent by the client. Empty omits the extension.
+    sni: []const u8 = "",
+    key_updates: u8 = 0,
 
     pub fn initServer(identity: *const quic_tls.Identity, seed: [32]u8, random_bytes: [32]u8) Error!Session {
         const kp = std.crypto.dh.X25519.KeyPair.generateDeterministic(seed) catch return error.Crypto;
@@ -117,6 +126,15 @@ pub const Session = struct {
             try putExt(&b, 0x0010, &[_]u8{ 0x00, 0x03, 0x02, 'h', '2' });
         } else {
             try putExt(&b, 0x0010, &[_]u8{ 0x00, 0x09, 0x08, 'h', 't', 't', 'p', '/', '1', '.', '1' });
+        }
+        if (self.sni.len > 0 and self.sni.len <= 253) {
+            var sni_ext: [260]u8 = undefined;
+            const list_len: u16 = @intCast(3 + self.sni.len);
+            std.mem.writeInt(u16, sni_ext[0..2], list_len, .big);
+            sni_ext[2] = 0;
+            std.mem.writeInt(u16, sni_ext[3..5], @intCast(self.sni.len), .big);
+            @memcpy(sni_ext[5..][0..self.sni.len], self.sni);
+            try putExt(&b, 0x0000, sni_ext[0 .. 5 + self.sni.len]);
         }
         b.patch16(ext_at);
         try b.endMsg(at);
@@ -214,6 +232,7 @@ pub const Session = struct {
             11 => try self.onCertificate(msg),
             15 => try self.onCertVerify(msg),
             20 => try self.onFinished(msg, out, written),
+            24 => try self.onKeyUpdate(msg),
             else => return error.Crypto,
         }
     }
@@ -258,6 +277,9 @@ pub const Session = struct {
         try takeShare(self, share, true);
         const sigs = findExt(exts, 0x000d) orelse return error.Crypto;
         if (!sigsHaveP256(sigs)) return error.Crypto;
+        if (findExt(exts, 0x0000)) |sni| {
+            if (!validSni(sni)) return error.Crypto;
+        }
         if (findExt(exts, 0x0010)) |alpn| {
             self.alpn = chooseAlpn(alpn) orelse return error.Crypto;
         } else self.alpn = .http1;
@@ -486,6 +508,29 @@ pub const Session = struct {
         self.server_app = expandLabelCtx(master, "s ap traffic", th);
     }
 
+    pub fn sendKeyUpdate(self: *Session, out: []u8) Error!usize {
+        if (!self.ready) return error.Crypto;
+        const msg = [_]u8{ 24, 0, 0, 1, 0 };
+        const n = try self.writeApp(out, 22, &msg);
+        self.client_app = updateSecret(self.client_app);
+        self.server_app = updateSecret(self.server_app);
+        if (self.server) self.installWrite(self.server_app, true) else self.installWrite(self.client_app, true);
+        self.key_updates += 1;
+        return n;
+    }
+
+    fn onKeyUpdate(self: *Session, msg: []const u8) Error!void {
+        if (msg.len < 5) return error.Crypto;
+        if (self.server) {
+            self.client_app = updateSecret(self.client_app);
+            self.installRead(self.client_app, true);
+        } else {
+            self.server_app = updateSecret(self.server_app);
+            self.installRead(self.server_app, true);
+        }
+        self.key_updates += 1;
+    }
+
     fn installRead(self: *Session, secret: [32]u8, app: bool) void {
         const keys = trafficKeys(secret, self.suite);
         self.read_key = keys.key;
@@ -616,6 +661,10 @@ fn handshakeSecret(shared: [32]u8) [32]u8 {
 
 fn expandLabelCtx(secret: [32]u8, label: []const u8, ctx: [32]u8) [32]u8 {
     return std.crypto.tls.hkdfExpandLabel(HkdfSha256, secret, label, &ctx, 32);
+}
+
+fn updateSecret(secret: [32]u8) [32]u8 {
+    return std.crypto.tls.hkdfExpandLabel(HkdfSha256, secret, "traffic upd", "", 32);
 }
 
 fn transcriptHash(running: *const Sha256) [32]u8 {
@@ -766,6 +815,22 @@ fn putExt(b: *Cursor, kind: u16, data: []const u8) Error!void {
     try b.bytes(data);
 }
 
+fn validSni(ext: []const u8) bool {
+    if (ext.len < 5) return false;
+    const list_len = readU16(ext[0..2]);
+    if (list_len + 2 != ext.len) return false;
+    if (ext[2] != 0) return false;
+    const name_len = readU16(ext[3..5]);
+    if (5 + name_len != ext.len or name_len == 0 or name_len > 253) return false;
+    const name = ext[5..];
+    if (name[0] == '.' or name[name.len - 1] == '.' or name[0] == '-') return false;
+    for (name) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '.' or ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 fn findExt(exts: []const u8, kind: u16) ?[]const u8 {
     var p: usize = 0;
     while (p + 4 <= exts.len) {
@@ -818,4 +883,42 @@ test "tls 1.3 selects h2 or http/1.1 and carries application data" {
     try roundtrip(.h2, false);
     try roundtrip(.http1, false);
     try roundtrip(.http1, true);
+}
+
+test "tls SNI completes and a malformed name fails" {
+    const id = try quic_tls.loadIdentity(@import("h3_fixture.zig").cert_pem, @import("h3_fixture.zig").key_pem);
+    var server = try Session.initServer(&id, [_]u8{0x11} ** 32, [_]u8{0x21} ** 32);
+    var client = try Session.initClient([_]u8{0x31} ** 32, [_]u8{0x41} ** 32, .http1);
+    client.sni = "localhost";
+    var a: [4096]u8 = undefined;
+    var b: [4096]u8 = undefined;
+    var plain: [256]u8 = undefined;
+    const hello_n = try client.clientHello(&a);
+    const flight = try server.push(a[0..hello_n], &b, &plain);
+    try std.testing.expect(flight.written > 40);
+
+    var bad_server = try Session.initServer(&id, [_]u8{0x12} ** 32, [_]u8{0x22} ** 32);
+    var bad_client = try Session.initClient([_]u8{0x32} ** 32, [_]u8{0x42} ** 32, .http1);
+    bad_client.sni = "bad host";
+    const bad_n = try bad_client.clientHello(&a);
+    try std.testing.expectError(error.Crypto, bad_server.push(a[0..bad_n], &b, &plain));
+}
+
+test "tls key update lets later application data decrypt" {
+    const id = try quic_tls.loadIdentity(@import("h3_fixture.zig").cert_pem, @import("h3_fixture.zig").key_pem);
+    var server = try Session.initServer(&id, [_]u8{0x11} ** 32, [_]u8{0x21} ** 32);
+    var client = try Session.initClient([_]u8{0x31} ** 32, [_]u8{0x41} ** 32, .http1);
+    var a: [4096]u8 = undefined;
+    var b: [4096]u8 = undefined;
+    var plain: [256]u8 = undefined;
+    const hello_n = try client.clientHello(&a);
+    const flight = try server.push(a[0..hello_n], &b, &plain);
+    const back = try client.push(b[0..flight.written], &a, &plain);
+    _ = try server.push(a[0..back.written], &b, &plain);
+    try std.testing.expect(client.ready and server.ready);
+    const un = try client.sendKeyUpdate(&a);
+    _ = try server.push(a[0..un], &b, &plain);
+    const sn = try client.seal("ping", &a);
+    const got = try server.push(a[0..sn], &b, &plain);
+    try std.testing.expectEqualStrings("ping", plain[0..got.plain_len]);
 }

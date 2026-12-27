@@ -5,7 +5,7 @@ icon: send
 order: 35
 ---
 
-`Client.fetch` sends one request and writes the status, headers, and body into buffers you pass in. The default protocol is cleartext HTTP/1.1. `.protocol = .h2c` uses cleartext HTTP/2. `.protocol = .https` needs `tls.cert_pem` and offers either `http/1.1` or `h2`. `.protocol = .http3` needs the same certificate and sends one request after the handshake.
+`Client.fetch` sends one request and writes the status, headers, and body into buffers you pass in. The default protocol is cleartext HTTP/1.1. `.protocol = .h2c` uses cleartext HTTP/2. `.protocol = .https` needs `tls.cert_pem` and offers either `http/1.1` or `h2`. `.protocol = .http3` needs the same certificate and sends one request after the handshake. A second call on the same `Client` reuses the open connection when the host, port, and protocol match. `timeout_ms` closes the socket and returns `error.Timeout` when the deadline passes. `0` waits until the response completes. Call `deinit` when you are done.
 
 ```zig
 const bolt = @import("bolt");
@@ -13,7 +13,8 @@ const bolt = @import("bolt");
 var wire: [2048]u8 = undefined;
 var headers: [16]bolt.Header = undefined;
 var body: [64]u8 = undefined;
-const client: bolt.Client = .{};
+var client: bolt.Client = .{};
+defer client.deinit();
 const got = try client.fetch(.{
     .host = "127.0.0.1",
     .port = 8080,

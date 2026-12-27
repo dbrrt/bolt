@@ -60,7 +60,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
     const lfd: posix.fd_t = if (worker_id == 0)
         srv.bound_lfd
     else
-        (server.bindListener(srv.bound_addr) orelse -1);
+        (server.bindWorkerListener(srv) orelse -1);
     defer if (worker_id != 0 and lfd >= 0) {
         _ = posix.system.close(lfd);
     };
@@ -128,6 +128,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                     _ = posix.system.close(cfd);
                     continue;
                 }
+                _ = srv.accepted.fetchAdd(1, .monotonic);
                 const target = rr_next % srv.worker_count;
                 rr_next +%= 1;
 

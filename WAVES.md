@@ -1,6 +1,6 @@
 # Bolt waves
 
-This file is the plan for the next 60 waves. Waves `001` through `011` named the HTTP/1.1 library, the HTTP/2 boundary, HTTP/3, TCP TLS, the public client, QUIC 0-RTT with Retry and path migration, unary gRPC, server-streaming gRPC, the HTTPS client, and the HTTP/3 client. Server work through `011` is in `src/`. The public client (`006`), the HTTPS client (`010`), and the HTTP/3 client (`011`) are still open, and they start this list as `012` through `015`.
+This file is the plan for the next 40 waves. Waves `001` through `016` named the HTTP/1.1 library, HTTP/2, HTTP/3, TCP TLS, the public client, QUIC 0-RTT with Retry and path migration, unary gRPC, server-streaming gRPC, the HTTPS client, the HTTP/3 client, and client headers. That work is in `src/`. Waves `017` through `056` are the current batch. Several of those slices are in `src/` and covered by `zig build test`. TLS tickets, client certificates, multiple certificates, HTTPS client resumption, WebSocket over HTTP/2, and the HTTP/3 gRPC client still need their full gates.
 
 Do not restore `specs/`, `.specify/`, or a Spec Kit tree. Tests stay in Zig sources. A wave lands with `zig build test`. A change to parsing, I/O, buffering, or the connection loop also runs the benchmarks it touches. HTTPS, HTTP/2, HTTP/3, and a client API stay outside a speed claim until that wave has its own benchmark and conformance suite. A new flag defaults off. The HTTP/1.1 hot path stays allocation-free, lock-free, and copy-free on a warm connection. `ConnMeta` stays 64 bytes. New connection state goes in a side table.
 
@@ -16,7 +16,7 @@ Each wave is one shippable slice. Later waves wait on the depends line. A wave t
 - `resp.setStream` (up to 8 chunks), `resp.acceptWebSocket` (HTTP/1.1, unfragmented, payload cap 65535), `resp.html`, `resp.json`, `cache`, and `notModified`.
 - `bolt.protobuf` singular fields. Packed lists are walked with `Reader`. Generated `encode` and `decode` are singular only.
 - Listen address is IPv4.
-- `bolt.Client.fetch` sends one request on HTTP/1.1, cleartext HTTP/2, HTTPS, or HTTP/3. The caller owns the response buffers. HTTPS and HTTP/3 need `Tls.cert_pem`.
+- `bolt.Client.fetch` sends one request on HTTP/1.1, cleartext HTTP/2, HTTPS, or HTTP/3. The caller owns the response buffers. HTTPS and HTTP/3 need `Tls.cert_pem`. `Call.headers` is capped at 32.
 
 ## Rules for every wave
 
@@ -31,69 +31,9 @@ Each wave is one shippable slice. Later waves wait on the depends line. A wave t
 
 ## Clients
 
-### 012 — Public HTTP/1.1 client
-
-Done. `bolt.Client.fetch` sends one cleartext HTTP/1.1 request. The caller owns the wire, header, and body buffers. `h2c`, `https`, and `http3` fail before connect.
-
-One request on cleartext HTTP/1.1. The caller owns the response body buffer.
-
-- In: `bolt.Client`, `Protocol.http1`, host, port, method, target, optional headers, optional body. Status, headers, and body written into caller buffers.
-- Out: redirects, cookies, a pool, concurrent requests, TLS, HTTP/2, HTTP/3.
-- Depends: none.
-- Gate: a GET against the example server returns `Hello, World!`. A body that does not fit the caller buffer is an error. `https` and `http3` fail before connect.
-- Done when: `zig build test` covers the GET, a POST with a body, a 404, and the pre-connect refusals.
-
-### 013 — Public cleartext HTTP/2 client
-
-Done. `Protocol.h2c` sends the prior-knowledge preface and one stream on the same `Client.fetch` call.
-
-The same `Client` call with `Protocol.h2c`. One stream. Prior-knowledge preface.
-
-- In: one request and one response on a new connection. HPACK static table is enough for the first slice; the client may use the existing `h2load` codec internally.
-- Out: multiplexed streams, server push, a public `h2load`.
-- Depends: 012.
-- Gate: `GET /plaintext` over prior-knowledge HTTP/2 returns `Hello, World!`.
-- Done when: tests cover the preface, one GET, and a refused protocol that is not `h2c`.
-
-### 014 — HTTPS client
-
-Done. `Protocol.https` runs TLS 1.3 and matches `Tls.cert_pem` exactly. ALPN is only `http/1.1` or only `h2`. A missing certificate fails before connect.
-
-Fills `Protocol.https`. TLS 1.3, exact certificate match against the PEM the caller passes.
-
-- In: `Tls.cert_pem`. ALPN is only `http/1.1` or only `h2`, as the caller asked. Suites match the TCP TLS server.
-- Out: system trust store, redirects, ticket cache, pool, client certificates, early data.
-- Depends: 012 and 013.
-- Gate: a matching PEM completes one HTTP/1.1 request and one HTTP/2 request. A mismatched PEM fails the handshake. A missing PEM fails before connect.
-- Done when: tests cover both ALPN values, the mismatch, and the missing PEM. Cleartext `http1` and `h2c` stay unchanged.
-
-### 015 — HTTP/3 client
-
-Done. `Protocol.http3` sends one request after the QUIC handshake when `Tls.cert_pem` matches. A missing certificate fails before a UDP socket is opened.
-
-Fills `Protocol.http3` on the same `Client` when `Tls.cert_pem` is set.
-
-- In: one request after the QUIC handshake. Exact certificate match. UDP opens only after the certificate is present.
-- Out: 0-RTT send, path migration, a shared handshake with the HTTPS client. `h3_test_client.zig` stays private.
-- Depends: 012 and 014.
-- Gate: `GET /plaintext` against a server with `http3 = true` returns `Hello, World!`. A missing certificate fails before a UDP socket is opened.
-- Done when: tests cover the GET, the missing certificate, and a mismatched certificate.
-
-### 016 — Client request headers and methods
-
-Done. `Call.headers` is capped at 32. HTTP/1.1 sends the method and those headers. The handler sees `PUT` when the server allows extended methods.
-
-The client from 012–015 sends caller headers and `PUT`, `DELETE`, `OPTIONS`, and `PATCH` when the caller asks.
-
-- In: a header list capped at 32. Methods the server already accepts when `allow_extended_methods` is true.
-- Out: automatic `Host` rewriting beyond the authority the caller passed, trailer fields.
-- Depends: 012.
-- Gate: a custom header round-trips. An extended method reaches a server that allows it.
-- Done when: tests cover one extra header and one extended method on HTTP/1.1.
-
 ### 017 — Client deadline
 
-A caller deadline closes the socket and returns a timeout error.
+A caller deadline closes the socket and returns a timeout error. RFC 9110 does not define a client timer; the deadline is local.
 
 - In: `timeout_ms` on the request. `0` means wait until the peer closes or the response completes.
 - Out: retry, hedging, a background timer thread.
@@ -103,10 +43,10 @@ A caller deadline closes the socket and returns a timeout error.
 
 ### 018 — Client connection reuse
 
-A second request on the same `Client` reuses the open connection when the protocol allows it.
+A second request on the same `Client` reuses the open connection when the protocol allows it. HTTP/1.1 keep-alive follows RFC 9112.
 
 - In: HTTP/1.1 keep-alive and one HTTP/2 or HTTP/3 connection kept for the next call on that `Client`.
-- Out: a pool of many hosts, idle eviction policy beyond closing on `Client` deinit, pipelining.
+- Out: a pool of many hosts, idle eviction policy beyond closing on `Client.deinit`, pipelining.
 - Depends: 012, 013, 015.
 - Gate: two sequential GETs on one `Client` use one TCP connection for HTTP/1.1.
 - Done when: tests count accepts on the server and see one accept for two calls.
@@ -130,7 +70,7 @@ A second request on the same `Client` reuses the open connection when the protoc
 `docs/guide/protocols.md` shows how to turn on the shipped optional surface.
 
 - In: `.tls = true`, `resp.setStream`, `resp.acceptWebSocket`, `.http3_retry = true`.
-- Out: client samples. Those wait on 012–015.
+- Out: client samples beyond the client guide.
 - Depends: 019.
 - Gate: each sample compiles against the current API.
 - Done when: the guide pages match the README usage paragraph.
@@ -151,9 +91,9 @@ Guide and reference Limits tables list every field on `Limits`.
 
 ### 022 — Repeated scalars
 
-Generated `encode` and `decode` accept a repeated integer, bool, float, or double.
+Generated `encode` and `decode` accept a repeated integer, bool, float, or double. Wire format is proto3.
 
-- In: a Zig slice field. Packed encoding on the wire for proto3 scalars. Caller-owned decode storage, or a cap the caller sets.
+- In: a Zig slice field. Packed encoding on the wire for proto3 scalars. Caller-owned decode storage.
 - Out: maps, oneof, proto2 required.
 - Depends: none.
 - Gate: a packed repeated `int32` round-trips. A list longer than the caller slice is `error.NoSpace`.
@@ -309,7 +249,7 @@ The clients from 032 and 033 run on HTTPS HTTP/2 and on HTTP/3.
 
 ### 037 — SNI
 
-The TCP TLS handshake reads `server_name`. One certificate still serves every name. A name that is not a valid DNS host fails the handshake.
+The TCP TLS handshake reads `server_name`. One certificate still serves every name. A name that is not a valid DNS host fails the handshake. RFC 6066.
 
 - In: parse the SNI extension. Store the name only for the life of the handshake.
 - Out: multiple certificates. That is 040.
@@ -319,7 +259,7 @@ The TCP TLS handshake reads `server_name`. One certificate still serves every na
 
 ### 038 — TLS session tickets
 
-TCP TLS issues and accepts a session ticket. Default off behind `Limits.tls_resumption`.
+TCP TLS issues and accepts a session ticket. Default off behind `Limits.tls_resumption`. RFC 8446.
 
 - In: TLS 1.3 NewSessionTicket, PSK resumption, one ticket key rotated on listen.
 - Out: 0-RTT on TCP, ticket cache on the client. Client cache is 041.
@@ -359,7 +299,7 @@ The HTTPS client from 014 offers the ticket from 038 on the next handshake to th
 
 ### 042 — TLS 1.3 key update
 
-The TCP TLS session answers `KeyUpdate` and may send one.
+The TCP TLS session answers `KeyUpdate` and may send one. RFC 8446.
 
 - In: RFC 8446 key update for the application traffic keys.
 - Out: QUIC key update. That stays on the QUIC path.
@@ -407,7 +347,7 @@ Address `::` with a new flag accepts IPv4-mapped connections when the OS allows 
 
 ### 046 — Request trailers
 
-HTTP/1.1 chunked requests may carry trailers. The handler reads them after the body.
+HTTP/1.1 chunked requests may carry trailers. The handler reads them after the body. RFC 9112.
 
 - In: trailer fields that RFC 9112 allows. Forbidden trailers reject the request.
 - Out: HTTP/2 trailers. That is 053.
@@ -427,7 +367,7 @@ The handler may attach HTTP/1.1 trailers when the response is chunked.
 
 ### 048 — Range
 
-`Range: bytes=` on GET. One range. Status 206 and `content-range`.
+`Range: bytes=` on GET. One range. Status 206 and `content-range`. RFC 9110.
 
 - In: a helper that slices `resp.body` or sets 416 when the range is unsatisfiable. Multiple ranges stay 200 with the full body, unless a later wave adds multipart.
 - Out: multipart byteranges, `If-Range`.
@@ -437,7 +377,7 @@ The handler may attach HTTP/1.1 trailers when the response is chunked.
 
 ### 049 — Early Hints
 
-The handler may send status 103 with `Link` headers, then the final response.
+The handler may send status 103 with `Link` headers, then the final response. RFC 8297.
 
 - In: HTTP/1.1 103 before the final status. HTTP/2 and HTTP/3 informational HEADERS.
 - Out: 100-continue changes. That path already exists.
@@ -457,7 +397,7 @@ A helper writes `text/event-stream` using `setStream`.
 
 ### 051 — WebSocket fragments
 
-A fragmented client message is assembled up to the payload cap, then delivered once.
+A fragmented client message is assembled up to the payload cap, then delivered once. RFC 6455.
 
 - In: continuation frames, FIN on the last fragment. Control frames still may not fragment.
 - Out: payload cap changes. That is 052.
@@ -477,7 +417,7 @@ The payload cap rises from 65535 to `max_body_len`, using the 127-length form.
 
 ### 053 — HTTP/2 response trailers
 
-Ordinary HTTP/2 responses may end with a trailing HEADERS block.
+Ordinary HTTP/2 responses may end with a trailing HEADERS block. RFC 9113.
 
 - In: the same trailer list as 047. gRPC trailers stay on the gRPC path.
 - Out: HTTP/2 request trailers beyond what gRPC already reads.
@@ -490,7 +430,7 @@ Ordinary HTTP/2 responses may end with a trailing HEADERS block.
 RFC 8441 extended CONNECT. Default off behind `Limits.websocket_h2`.
 
 - In: `:protocol = websocket`, then the current WebSocket frame codec on that stream.
-- Out: WebSocket over HTTP/3. That is 057.
+- Out: WebSocket over HTTP/3. That stays later.
 - Depends: 051.
 - Gate: a bootstrapped HTTP/2 WebSocket echoes one payload. Flag off refuses the extended CONNECT.
 - Done when: tests cover flag on and flag off. HTTP/1.1 WebSocket stays unchanged.
@@ -501,7 +441,7 @@ RFC 8441 extended CONNECT. Default off behind `Limits.websocket_h2`.
 
 ### 055 — Dynamic QPACK decode
 
-The HTTP/3 decoder stores a dynamic table up to a capacity the server advertises. Default capacity stays 0 until this wave's flag is on.
+The HTTP/3 decoder stores a dynamic table up to a capacity the server advertises. Default capacity stays 0 until this wave's flag is on. RFC 9204.
 
 - In: RFC 9204 insert, duplicate, and indexed decode. Eviction at the advertised capacity.
 - Out: encoder inserts. That is 056.
@@ -519,168 +459,14 @@ Response encoding may insert into the peer dynamic table when the client adverti
 - Gate: a repeated response header is sent as a dynamic index on the second response.
 - Done when: tests cover the insert and a client with capacity 0, which stays on the static table.
 
-### 057 — WebSocket over HTTP/3
-
-Extended CONNECT for WebSocket on HTTP/3. Default off, same flag family as 054 or a sibling flag.
-
-- In: `:protocol = websocket` on HTTP/3, then the WebSocket frame codec on that stream.
-- Out: WebTransport. That is 059.
-- Depends: 051 and 054.
-- Gate: one echo on HTTP/3. Flag off refuses the extended CONNECT.
-- Done when: tests cover flag on and flag off.
-
-### 058 — QUIC datagrams
-
-RFC 9221 DATAGRAM frames. Default off behind `Limits.quic_datagram`.
-
-- In: unreliable datagrams delivered to a caller callback, capped by `max_body_len`.
-- Out: WebTransport datagrams. That waits on 059.
-- Depends: none.
-- Gate: one datagram reaches the callback. Flag off drops the frame and keeps the connection.
-- Done when: tests cover flag on, flag off, and a datagram past the cap.
-
-### 059 — WebTransport
-
-A WebTransport session on HTTP/3. Default off.
-
-- In: extended CONNECT, bidirectional and unidirectional streams, session close. Datagrams if 058 is on.
-- Out: WebTransport over HTTP/2, a browser-facing JavaScript API.
-- Depends: 057 and 058.
-- Gate: one bidirectional stream echoes a payload. Flag off refuses the session.
-- Done when: tests cover the echo and the refusal.
-
-### 060 — HTTP/3 client 0-RTT
-
-The HTTP/3 client from 015 may send one request in 0-RTT when it holds a ticket.
-
-- In: one early request. The server path that already delivers 0-RTT once stays as it is.
-- Out: 0-RTT on the HTTPS client, replay of a second early request.
-- Depends: 015.
-- Gate: a resumed client sends GET in 0-RTT and reads `Hello, World!`. A client with no ticket does a full handshake.
-- Done when: tests cover both.
-
-### 061 — HTTP/3 client path migration
-
-The HTTP/3 client from 015 answers `PATH_CHALLENGE` after a local address change.
-
-- In: `PATH_RESPONSE`, keep the connection.
-- Out: active migration initiated by the client, multipath QUIC.
-- Depends: 015.
-- Gate: a challenge after the handshake is answered and the next request succeeds.
-- Done when: tests cover the challenge and a mismatched response, which closes.
-
 ---
 
-## Operations
+## Later
 
-### 062 — Graceful drain
-
-`Server.drain` stops accepting, finishes in-flight requests, then returns from `run`.
-
-- In: a drain deadline. After the deadline, remaining connections close.
-- Out: connection migration to another process, SO_REUSEPORT handoff.
-- Depends: none.
-- Gate: a request that started before drain completes. A new connect after drain is refused.
-- Done when: tests cover both. `stop` stays the immediate halt.
-
-### 063 — Request deadline
-
-`Limits.request_timeout_ms` closes a request that has not finished by the deadline. `0` keeps today's idle timeout only.
-
-- In: one deadline from the first byte of the request.
-- Out: per-route deadlines, cancelling a running handler.
-- Depends: none.
-- Gate: a handler that returns in time still answers. A request that stalls past the deadline is closed.
-- Done when: tests cover both. Idle timeout stays independent.
-
-### 064 — Access log callback
-
-`Limits.access_log` is a function the worker calls after the response is written. Default null.
-
-- In: method, target, status, and duration. The callback runs off the parse path, after the write.
-- Out: a log file, a log format string, sampling.
-- Depends: none.
-- Gate: one request invokes the callback once with status 200. A null callback adds no call.
-- Done when: tests cover both. The HTTP/1.1 benchmark handler does not set the callback.
-
-### 065 — Counters
-
-`Server.stats` exposes request count, reject count, and active connections. Default is still no scrape endpoint.
-
-- In: atomic counters per worker, summed on read.
-- Out: Prometheus text, histograms, a metrics port.
-- Depends: none.
-- Gate: one successful request increments the request count. One 400 increments the reject count.
-- Done when: tests cover both. The hot path adds only the atomic increment after the response.
-
-### 066 — Linux HTTP/1.1 rank
-
-Run `zig build rank` on Linux and record the report. This wave is a measurement.
-
-- In: the four HTTP/1.1 workloads, 256 connections, 5s warmup, 30s measured, 5 runs.
-- Out: a README speed claim unless the ranking contract is met.
-- Depends: none.
-- Gate: the report names the platform, the members, and the command. macOS is not used.
-- Done when: the Linux report is stored with the commit that produced it, or the wave records why a member was unavailable.
-
-### 067 — Linux HTTP/2 rank
-
-Run `zig build rank -- --protocol h2` on Linux. Measurement only.
-
-- In: `h2-plaintext-keepalive` and `h2-plaintext-multiplex`.
-- Out: a speed claim. HTTP/2 stays outside a claim until the ranking contract is amended.
-- Depends: 066.
-- Gate: the report prints rates, p50, p99, machine class, and the command.
-- Done when: the Linux report is stored.
-
-### 068 — Linux HTTP/3 rank
-
-Run `zig build rank -- --protocol h3` on Linux. Measurement only.
-
-- In: the existing HTTP/3 rank path, fixture certificates, port 18087.
-- Out: a speed claim.
-- Depends: 066.
-- Gate: a sample counts only for status 200 and body `Hello, World!`.
-- Done when: the Linux report is stored.
-
-### 069 — TLS measurement
-
-Add `zig build rank -- --protocol tls` as a measurement of TLS 1.3 HTTP/1.1 keep-alive. Default `zig build rank` stays the four cleartext HTTP/1.1 workloads.
-
-- In: the fixture PEMs, one TLS connection reuse workload.
-- Out: a speed claim, a change to the default rank set.
-- Depends: 014.
-- Gate: the command prints rates, p50, p99, and the command. Cleartext rank is unchanged.
-- Done when: tests cover that default rank binds no TLS, and one Linux sample is stored.
-
-### 070 — gRPC measurement
-
-Add `zig build rank -- --protocol grpc` as a measurement of unary cleartext gRPC. Default rank stays unchanged and leaves `grpc` false.
-
-- In: one keep-alive unary workload and one multiplexed unary workload.
-- Out: a speed claim.
-- Depends: none.
-- Gate: a sample counts only for `grpc-status` 0 and the expected body.
-- Done when: tests cover that default rank does not turn gRPC on, and one Linux sample is stored.
-
-### 071 — Package 0.1.0
-
-Cut `0.1.0` after the public client and the docs waves. The version bump is minor because the client is additive.
-
-- In: `build.zig.zon` version, release notes as Markdown bullets, archives from the existing release workflow.
-- Out: a major bump. A public API break still needs a major version and a migration note.
-- Depends: 012, 013, 014, 015, 019, 020, 021.
-- Gate: `zig build test` passes. The tag matches `.version`.
-- Done when: the GitHub release lists the client, TLS docs, and the Limits tables.
-
----
+Waves after `056` stay planned and are not this batch: WebSocket over HTTP/3, QUIC datagrams, WebTransport, HTTP/3 client 0-RTT, HTTP/3 client path migration, graceful drain, request deadline, access log, counters, Linux rank measurements, TLS and gRPC rank measurements, and package `0.1.0`.
 
 ## Order
 
-Start with `012` through `015`. They finish the client that `006`, `010`, and `011` already named. `016` through `018` stay on that client. `019` through `021` can land beside the client, because they document APIs that already shipped.
-
-Protobuf `022` through `027` do not wait on the client. gRPC `028` through `031` do not wait on the client either. gRPC clients `032`, `033`, and `036` wait on the matching transport client.
-
-TLS `037` through `042` can start after `014` for the client ticket wave, and the server TLS waves can start immediately. Addressing `043` through `045` can start immediately. HTTP `046` through `054` can start immediately, except `053` waits on `047` and `054` waits on `051`. HTTP/3 `055` through `061` wait on each other as the depends lines say. Operations `062` through `065` can start immediately. Rank waves `066` through `070` need a Linux host. `071` waits on the client and the docs.
+`017` and `018` stay on the public client. `019` through `021` document APIs that already shipped. Protobuf `022` through `027` do not wait on the client. gRPC `028` through `031` do not wait on the client either. gRPC clients `032`, `033`, and `036` wait on the matching transport client. TLS `037` through `042` can start immediately, except `040` waits on `037` and `041` waits on `038`. Addressing `043` through `045` can start immediately. HTTP `046` through `054` can start immediately, except `053` waits on `047` and `054` waits on `051`. HTTP/3 `055` and `056` wait on each other as the depends lines say.
 
 A wave that misses its gate does not start the waves that depend on it.

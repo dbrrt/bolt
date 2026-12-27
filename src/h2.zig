@@ -679,7 +679,8 @@ pub const Conn = struct {
             self.bumpRecv(&self.conn_send, inc) catch return self.connectionError(tx, .flow_control);
             return;
         }
-        const idx = self.indexOf(hdr.stream_id) orelse return self.connectionError(tx, .protocol);
+        const idx = self.indexOf(hdr.stream_id) orelse return;
+        if (!self.streams[idx].active or self.streams[idx].state == .closed) return;
         self.bumpRecv(&self.streams[idx].send_window, inc) catch return self.streamError(tx, idx, .flow_control);
     }
 
@@ -775,8 +776,49 @@ pub const Conn = struct {
         else
             self.arena[s.body_off..][0..s.body_len];
         if (s.grpc_mode == .call) {
-            switch (grpc.decode(raw, self.limits.max_body_len, s.grpc_overflow)) {
-                .message => |payload| {
+            if (grpc.findHeader(hdrs[0..n], "grpc-timeout")) |timeout| {
+                const expired = grpc.timeoutExpired(timeout, 1) catch {
+                    try self.writeGrpcStatus(tx, s.id, 13);
+                    return;
+                };
+                if (expired) {
+                    try self.writeGrpcStatus(tx, s.id, 4);
+                    return;
+                }
+            }
+            var decoded_body = raw;
+            var gunzip: [4096]u8 = undefined;
+            var reframed: [4101]u8 = undefined;
+            if (grpc.findHeader(hdrs[0..n], "grpc-encoding")) |enc| {
+                if (std.ascii.eqlIgnoreCase(enc, "gzip")) {
+                    if (!self.limits.grpc_gzip) {
+                        try self.writeGrpcStatus(tx, s.id, 13);
+                        return;
+                    }
+                    if (raw.len < 5 or raw[0] != 1) {
+                        try self.writeGrpcStatus(tx, s.id, 13);
+                        return;
+                    }
+                    const declared: usize = std.mem.readInt(u32, raw[1..5], .big);
+                    if (raw.len < 5 + declared) {
+                        try self.writeGrpcStatus(tx, s.id, 13);
+                        return;
+                    }
+                    const plain_n = grpc.gzipDecompress(raw[5..][0..declared], &gunzip) catch {
+                        try self.writeGrpcStatus(tx, s.id, 13);
+                        return;
+                    };
+                    grpc.writePrefix(reframed[0..5], plain_n);
+                    @memcpy(reframed[5..][0..plain_n], gunzip[0..plain_n]);
+                    decoded_body = reframed[0 .. 5 + plain_n];
+                } else if (!std.ascii.eqlIgnoreCase(enc, "identity")) {
+                    try self.writeGrpcStatus(tx, s.id, 13);
+                    return;
+                }
+            }
+            switch (grpc.decodeMany(decoded_body, self.limits.max_body_len, s.grpc_overflow)) {
+                .messages => |many| {
+                    const payload = if (many.count == 0) "" else many.items[0];
                     const req = conn_mod.Request{
                         .method = s.method,
                         .target = target,
@@ -784,6 +826,7 @@ pub const Conn = struct {
                         .headers = hdrs[0..n],
                         .body = payload,
                         .keep_alive = self.peer_goaway == null and !self.want_close,
+                        .grpc_messages = many.items[0..many.count],
                     };
                     var resp: response_mod.Response = undefined;
                     resp.reset(&self.scratch);
@@ -843,8 +886,16 @@ pub const Conn = struct {
         const no_data = s.is_head or body.len == 0;
         const hflags: u8 = end_headers_flag | if (no_data) end_stream_flag else 0;
         try self.writeFrame(tx, .headers, hflags, s.id, block[0..n]);
-        if (no_data) return;
-        try self.writeRawData(tx, s, body, true);
+        if (no_data and resp.trailers_len == 0) return;
+        if (!no_data) try self.writeRawData(tx, s, body, resp.trailers_len == 0);
+        if (resp.trailers_len > 0) {
+            var tblock: [512]u8 = undefined;
+            var tn: usize = 0;
+            for (resp.trailers_buf[0..resp.trailers_len]) |h| {
+                tn += hpack.writeLiteral(tblock[tn..], null, h.name, h.value);
+            }
+            try self.writeFrame(tx, .headers, end_headers_flag | end_stream_flag, s.id, tblock[0..tn]);
+        }
     }
 
     fn writeStreamed(self: *Conn, tx: anytype, s: *Stream, resp: *response_mod.Response) !void {
@@ -889,7 +940,7 @@ pub const Conn = struct {
         if (resp.grpc_stream) {
             try self.writeGrpcHead(tx, s.id, resp);
             if (resp.grpc_framed.len > 0) try self.writeRawData(tx, s, resp.grpc_framed, false);
-            const status_text = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0";
+            const status_text = grpc.normalizeStatus(grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0");
             const message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
             try self.writeGrpcTrailers(tx, s.id, status_text, message);
             return;
@@ -920,7 +971,7 @@ pub const Conn = struct {
             try self.writeRawData(tx, s, &prefix, false);
             if (body.len > 0) try self.writeRawData(tx, s, body, false);
         }
-        const status_text = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0";
+        const status_text = grpc.normalizeStatus(grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0");
         const message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
         try self.writeGrpcTrailers(tx, s.id, status_text, message);
     }

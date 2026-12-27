@@ -448,6 +448,8 @@ pub const ChunkOutcome = union(enum) {
     complete: struct {
         consumed: usize,
         decoded_len: usize,
+        trailer_start: usize = 0,
+        trailer_end: usize = 0,
     },
     reject: Reject,
 };
@@ -477,14 +479,18 @@ pub fn decodeChunked(src: []const u8, dst: []u8, max_body_len: usize) ChunkOutco
         pos += line_rel + 2;
 
         if (chunk_len == 0) {
+            const trailer_start = pos;
             // Consume optional trailers until the blank line "\r\n".
             while (true) {
                 if (pos + 2 > src.len) return .incomplete;
                 if (src[pos] == '\r' and src[pos + 1] == '\n') {
+                    const trailer_end = pos;
                     pos += 2;
                     return .{ .complete = .{
                         .consumed = pos,
                         .decoded_len = out_len,
+                        .trailer_start = trailer_start,
+                        .trailer_end = trailer_end,
                     } };
                 }
                 const tr_rel = std.mem.indexOfPosLinear(u8, src[pos..], 0, "\r\n") orelse

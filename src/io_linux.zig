@@ -85,7 +85,7 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
     const lfd: posix.fd_t = if (worker_id == 0)
         srv.bound_lfd
     else
-        (server.bindListener(srv.bound_addr) orelse -1);
+        (server.bindWorkerListener(srv) orelse -1);
     defer if (worker_id != 0 and lfd >= 0) {
         _ = posix.system.close(lfd);
     };
@@ -221,6 +221,7 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
             if (cqe.user_data == tag_accept) {
                 if (cqe.res >= 0) {
                     const cfd: posix.fd_t = @intCast(cqe.res);
+                    _ = srv.accepted.fetchAdd(1, .monotonic);
                     server.setSockOptInt(cfd, posix.IPPROTO.TCP, posix.TCP.NODELAY, 1);
                     if (slab.acquire()) |slot| {
                         slab.metas[slot] = .{ .fd = cfd };
