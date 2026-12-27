@@ -4,11 +4,13 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-12-27
+
 ### Added
 
-- The public client sends one request on HTTP/1.1, cleartext HTTP/2, HTTPS, or HTTP/3. The caller owns the response buffers. HTTPS and HTTP/3 need `Tls.cert_pem`.
+- The public client sends one request on HTTP/1.1, cleartext HTTP/2, HTTPS, or HTTP/3. The caller owns the response buffers. HTTPS and HTTP/3 need `Tls.cert_pem`. Use `var client`, then `client.deinit()` when you are done.
 - `Client.fetch` takes `timeout_ms`. `0` waits until the response completes. A passed deadline closes the socket and returns `error.Timeout`.
-- A second `fetch` on the same `Client` reuses the open connection when the host, port, and protocol match. Call `deinit` when you are done.
+- A second `fetch` on the same `Client` reuses the open connection when the host, port, and protocol match.
 - Unary gRPC on `Client`: `.grpc = true` frames one request message and reads `grpc-status` from the trailers. Cleartext HTTP/2 and HTTPS with `.alpn = .h2` are covered.
 - `bolt.protobuf` generated `encode` and `decode` accept repeated fields, proto3 `optional`, one `oneof`, and `map` entries. Decode storage stays caller-owned. A list past that storage is `error.NoSpace`.
 - `proto_gen.writeZig` reads a proto3 file and writes a Zig struct with a `proto` list.
@@ -26,11 +28,11 @@ All notable changes to this project are documented in this file.
 - `resp.earlyHints` sends status 103 with a `Link` header, then the final response.
 - `resp.sse` writes `text/event-stream` using `setStream`.
 - WebSocket accepts fragmented client messages and the 127-length form, still capped at 1 MiB.
+- `Server.quic_alpn` offers extra ALPNs beside `h3`. `quic_app` handles a connection whose ALPN is not `h3`. `quic_close` runs when that connection leaves the table.
 - Docs add a TLS reference page, Limits fields for TLS, HTTP/3 retry, gRPC, dual stack, and the new response helpers.
 
 ### Changed
 
-- `Client.fetch` is a method on a mutable `Client`. A caller that kept `const client` now uses `var client` and `client.deinit()`.
 - A second uncompressed gRPC request message reaches the handler. Unary calls stay one message in `req.body`.
 - HTTP/2 and HTTP/3 deliver response bodies larger than the write buffer. A slow reader still receives the rest.
 
