@@ -35,11 +35,10 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
         gpa.free(h2s);
     }
     @memset(h2s, null);
-    if (srv.limits.tls) server.armTls(gpa, &srv.tls_identity);
+    if (srv.limits.tls) server.armTls(gpa, &srv.tls_identity, srv.limits);
     defer if (srv.limits.tls) server.disarmTls();
 
-    const stream_cap = srv.limits.max_head_len + srv.limits.max_body_len + 64;
-    const stream_buf = gpa.alloc(u8, stream_cap) catch return;
+    const stream_buf = gpa.alloc(u8, server.streamCap(srv.limits)) catch return;
     defer gpa.free(stream_buf);
     var stream_owner: ?usize = null;
 
@@ -206,10 +205,9 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
             if (ev.filter == std.c.EVFILT.WRITE) c.write_armed = false;
 
             if (!dead and ev.filter == std.c.EVFILT.READ) {
-                const was_incomplete = (c.incomplete_since_ms != 0);
                 if (phases[slot] == 2) {
                     if (h2s[slot]) |hc| {
-                        if (!hc.blast(c.fd)) dead = true;
+                        if (!server.blastH2(slot, c, b, hc)) dead = true;
                     } else dead = true;
                 } else if (!server.readAndProcessConn(
                     gpa,
@@ -228,11 +226,33 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
                 )) {
                     dead = true;
                 }
+            }
 
+            const settle = ev.filter == std.c.EVFILT.READ or c.inputBlocked();
+            if (c.hasPendingWrite()) {
+                if (!server.flushAndResume(
+                    gpa,
+                    slot,
+                    c,
+                    b,
+                    ext,
+                    body_buf,
+                    stream_buf,
+                    &stream_owner,
+                    srv.limits,
+                    srv.handler,
+                    use_fast,
+                    &phases[slot],
+                    h2s[slot],
+                )) dead = true;
+            }
+
+            if (settle) {
+                const was_incomplete = (c.incomplete_since_ms != 0);
                 if ((phases[slot] == 2 or phases[slot] == 5) and !dead and !c.close_after) {
                     c.incomplete_since_ms = server.monotonicMs();
                     if (!was_incomplete) incomplete_count += 1;
-                } else if (c.rlen > 0 and !c.close_after and !dead) {
+                } else if (c.rlen > 0 and !c.inputBlocked() and !c.close_after and !dead) {
                     c.incomplete_since_ms = server.monotonicMs();
                     if (!was_incomplete) incomplete_count += 1;
                 } else if (was_incomplete) {
@@ -241,12 +261,30 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
                 }
             }
 
-            if (c.hasPendingWrite()) {
-                if (!server.flushWrites(c, &b.wbuf, ext)) dead = true;
+            // The read filter is level-triggered, so it is off while requests wait for the output.
+            if (!dead and c.inputBlocked() != c.read_paused) {
+                c.read_paused = !c.read_paused;
+                if (change_len == changes.len) {
+                    _ = std.Io.Kqueue.kevent(kq, &changes, &.{}, null) catch {};
+                    change_len = 0;
+                }
+                changes[change_len] = .{
+                    .ident = @intCast(c.fd),
+                    .filter = std.c.EVFILT.READ,
+                    .flags = if (c.read_paused) std.c.EV.DISABLE else std.c.EV.ENABLE,
+                    .fflags = 0,
+                    .data = 0,
+                    .udata = slot,
+                };
+                change_len += 1;
             }
 
-            if (!dead and c.hasPendingWrite() and !c.write_armed and change_len < changes.len) {
+            if (!dead and c.hasPendingWrite() and !c.write_armed) {
                 c.write_armed = true;
+                if (change_len == changes.len) {
+                    _ = std.Io.Kqueue.kevent(kq, &changes, &.{}, null) catch {};
+                    change_len = 0;
+                }
                 changes[change_len] = .{
                     .ident = @intCast(c.fd),
                     .filter = std.c.EVFILT.WRITE,
@@ -268,6 +306,7 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
                     incomplete_count -= 1;
                 }
                 server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                slab.exts[slot].drop();
                 server.dropTls(slot);
                 server.dropWs(slot);
                 server.destroyH2(gpa, &h2s[slot]);
@@ -285,6 +324,7 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
                     c.incomplete_since_ms = 0;
                     incomplete_count -= 1;
                     server.cleanupConnStream(gpa, slot, c, &stream_owner);
+                    slab.exts[slot].drop();
                     server.dropTls(slot);
                     server.dropWs(slot);
                     server.destroyH2(gpa, &h2s[slot]);

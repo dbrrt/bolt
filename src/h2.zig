@@ -28,6 +28,8 @@ pub const ErrorCode = enum(u32) {
 pub const FirstBytes = enum { need_more, refuse, http1, http2 };
 
 const max_streams = 128;
+/// Response bytes one connection may keep waiting for the peer before no further handler runs.
+const max_held = 1 << 20;
 const default_window: i32 = 65535;
 const max_window: i32 = 0x7fffffff;
 const end_stream_flag: u8 = 0x1;
@@ -68,6 +70,10 @@ const Stream = struct {
     grpc_overflow: bool = false,
     recv_window: i32 = default_window,
     send_window: i32 = default_window,
+    /// Copy of the response body that is still to be sent, followed by the encoded trailers.
+    rest: []u8 = &.{},
+    rest_off: usize = 0,
+    rest_body: usize = 0,
 };
 
 pub const ServeResult = struct {
@@ -92,6 +98,17 @@ pub const Conn = struct {
     /// `serveBuffer` leaves this null and uses the caller buffer.
     gpa: ?std.mem.Allocator = null,
     body_owned: bool = false,
+    /// Memory for output the peer or the socket cannot take yet.
+    out_gpa: ?std.mem.Allocator = null,
+    /// The connection runs over TLS, so `:scheme` is `https`.
+    tls: bool = false,
+    /// Bytes the socket had no room for. While any are left, no DATA is written and no handler runs.
+    backlog: std.ArrayList(u8) = .empty,
+    backlog_off: usize = 0,
+    /// Bytes allocated for `Stream.rest` on all streams.
+    held: usize = 0,
+    /// The peer's SETTINGS_INITIAL_WINDOW_SIZE.
+    peer_window: i32 = default_window,
     arena: [65536]u8 = undefined,
     arena_used: usize = 0,
     table: hpack.DynamicTable = .{},
@@ -133,6 +150,15 @@ pub const Conn = struct {
             .handler = handler,
             .body_buf = body_buf,
         };
+    }
+
+    /// Frees what the connection allocated. The object must be initialized again before reuse.
+    pub fn deinit(self: *Conn) void {
+        if (self.held > 0) for (&self.streams) |*s| self.dropRest(s);
+        if (self.out_gpa) |gpa| self.backlog.deinit(gpa);
+        self.backlog = .empty;
+        if (self.body_owned) if (self.gpa) |gpa| gpa.free(self.body_buf);
+        self.body_owned = false;
     }
 
     pub fn recycle(self: *Conn) void {
@@ -184,7 +210,7 @@ pub const Conn = struct {
             const got: usize = switch (std.posix.errno(rc)) {
                 .SUCCESS => @intCast(rc),
                 .INTR => continue,
-                .AGAIN => return true,
+                .AGAIN => return self.keepPartial(rbuf[0..rlen]),
                 else => return false,
             };
             if (got == 0) return false;
@@ -195,10 +221,29 @@ pub const Conn = struct {
                 self.push(rbuf[0..rlen], &tx) catch return false;
                 rlen = 0;
             }
-            if (tx.len > 0 and !writeAllFd(fd, wbuf[0..tx.len])) return false;
+            tx.flush() catch return false;
+            if (tx.len > 0) {
+                // The socket is full. These bytes come before anything already in the backlog.
+                const gpa = self.out_gpa orelse return false;
+                self.backlog.insertSlice(gpa, self.backlog_off, wbuf[0..tx.len]) catch return false;
+            }
             if (self.closed) return true;
+            if (self.backlogged()) return self.keepPartial(rbuf[0..rlen]);
         }
         return false;
+    }
+
+    /// `pumpFast` can leave the start of a frame in the buffer of `blast`. It is kept for the next read.
+    fn keepPartial(self: *Conn, bytes: []const u8) bool {
+        if (bytes.len == 0) return true;
+        if (self.in_pos == self.in_len) {
+            self.in_pos = 0;
+            self.in_len = 0;
+        }
+        if (bytes.len > self.in_buf.len - self.in_len) return false;
+        @memcpy(self.in_buf[self.in_len..][0..bytes.len], bytes);
+        self.in_len += bytes.len;
+        return true;
     }
 
     pub fn push(self: *Conn, input: []const u8, tx: anytype) !void {
@@ -214,6 +259,7 @@ pub const Conn = struct {
             off += n;
             try self.drain(tx);
         }
+        if (!self.closed) try self.sendWaiting(tx);
         if (!self.closed) try self.dispatchReady(tx);
         if (self.grant_due) {
             self.grant_due = false;
@@ -224,7 +270,37 @@ pub const Conn = struct {
                 }
             }
         }
-        if (self.want_close and !self.goaway_sent) try self.connectionError(tx, .no_error);
+        try self.closeWhenSent(tx);
+    }
+
+    /// Continue after the socket has taken what was written before.
+    pub fn resumeOutput(self: *Conn, tx: anytype) !void {
+        if (self.backlogged()) {
+            self.backlog_off += try tx.put(self.backlog.items[self.backlog_off..]);
+            if (self.backlogged()) return;
+            self.backlog.clearRetainingCapacity();
+            self.backlog_off = 0;
+        }
+        if (self.closed) return;
+        try self.sendWaiting(tx);
+        try self.dispatchReady(tx);
+        try self.closeWhenSent(tx);
+    }
+
+    pub fn backlogged(self: *const Conn) bool {
+        return self.backlog_off < self.backlog.items.len;
+    }
+
+    fn closeWhenSent(self: *Conn, tx: anytype) !void {
+        if (self.want_close and !self.goaway_sent and self.held == 0) try self.connectionError(tx, .no_error);
+    }
+
+    /// Write to the socket buffer. What does not fit goes to the backlog.
+    fn emit(self: *Conn, tx: anytype, bytes: []const u8) !void {
+        const n = if (self.backlogged()) 0 else try tx.put(bytes);
+        if (n == bytes.len) return;
+        const gpa = self.out_gpa orelse return error.NoSpaceLeft;
+        try self.backlog.appendSlice(gpa, bytes[n..]);
     }
 
     fn compact(self: *Conn) void {
@@ -302,6 +378,7 @@ pub const Conn = struct {
         if (self.handler != &conn_mod.benchmarkHandler) return false;
         if (self.preface_got < preface.len or !self.saw_settings) return false;
         if (self.expect_cont or self.have_hdr or self.in_pos != self.in_len) return false;
+        if (self.held > 0 or self.backlogged()) return false;
         var off: usize = 0;
         const src = buf[0..rlen.*];
         while (off + 9 <= src.len) {
@@ -391,6 +468,14 @@ pub const Conn = struct {
                 0x3 => {},
                 0x4 => {
                     if (value > std.math.maxInt(u31)) return self.connectionError(tx, .flow_control);
+                    const change = @as(i64, value) - self.peer_window;
+                    self.peer_window = @intCast(value);
+                    for (self.streams[0..self.hi]) |*s| {
+                        if (!s.active) continue;
+                        const window = s.send_window + change;
+                        if (window > max_window) return self.connectionError(tx, .flow_control);
+                        s.send_window = @intCast(window);
+                    }
                 },
                 0x5 => {
                     if (value < transport.default_max_frame_size or value > transport.max_allowable_frame_size) {
@@ -534,7 +619,7 @@ pub const Conn = struct {
                 } else if (std.mem.eql(u8, h.name, ":scheme")) {
                     if (saw_scheme) return self.streamError(tx, idx, .protocol);
                     saw_scheme = true;
-                    if (!std.mem.eql(u8, h.value, "http")) return self.streamError(tx, idx, .protocol);
+                    if (!std.mem.eql(u8, h.value, if (self.tls) "https" else "http")) return self.streamError(tx, idx, .protocol);
                 } else if (std.mem.eql(u8, h.name, ":authority")) {
                     if (saw_auth) return self.streamError(tx, idx, .protocol);
                     saw_auth = true;
@@ -686,8 +771,13 @@ pub const Conn = struct {
 
     fn onRst(self: *Conn, tx: anytype, hdr: transport.FrameHeader, payload: []const u8) !void {
         if (payload.len != 4 or hdr.stream_id == 0) return self.connectionError(tx, .frame_size);
-        const idx = self.indexOf(hdr.stream_id) orelse return self.connectionError(tx, .protocol);
+        const idx = self.indexOf(hdr.stream_id) orelse {
+            // The peer can cancel a stream just as the last of its response leaves.
+            if (hdr.stream_id % 2 == 1 and hdr.stream_id <= self.last_stream_id) return;
+            return self.connectionError(tx, .protocol);
+        };
         const s = &self.streams[idx];
+        self.dropRest(s);
         s.reset = true;
         s.ready = false;
         s.state = .closed;
@@ -701,7 +791,7 @@ pub const Conn = struct {
         self.peer_goaway = @intCast(last);
         self.goaway_sent = self.goaway_sent;
         for (&self.streams) |*s| {
-            if (s.active and s.id > last) {
+            if (s.active and !s.handler_done and s.id > last) {
                 s.ready = false;
                 s.failed = true;
                 s.active = false;
@@ -732,6 +822,7 @@ pub const Conn = struct {
     fn dispatchReady(self: *Conn, tx: anytype) !void {
         for (self.streams[0..self.hi], 0..) |*s, idx| {
             if (!s.ready or s.handler_done or s.reset or s.failed) continue;
+            if (self.held >= max_held or self.backlogged()) break;
             if (s.send_405) {
                 try self.write405(tx, s.id);
             } else {
@@ -739,8 +830,10 @@ pub const Conn = struct {
             }
             s.handler_done = true;
             s.ready = false;
-            s.state = .closed;
-            s.active = false;
+            if (s.rest.len == 0) {
+                s.state = .closed;
+                s.active = false;
+            }
             self.conn_credit +|= @intCast(@min(s.flowed, std.math.maxInt(u31)));
             if (self.body_owner == idx) self.body_owner = null;
         }
@@ -754,10 +847,101 @@ pub const Conn = struct {
             std.mem.writeInt(u32, &win, inc, .big);
             try self.writeFrame(tx, .window_update, 0, 0, &win);
         }
-        if (self.openCount() == 0) {
-            self.arena_used = 0;
-            self.hi = 0;
+        self.reclaim();
+    }
+
+    /// The arena holds request data, so it is free once no stream still has to run its handler.
+    fn reclaim(self: *Conn) void {
+        var open = false;
+        for (self.streams[0..self.hi]) |*s| {
+            if (!s.active) continue;
+            if (!s.handler_done) return;
+            open = true;
         }
+        self.arena_used = 0;
+        if (!open) self.hi = 0;
+    }
+
+    /// Send more of the responses that waited for window or for the socket.
+    fn sendWaiting(self: *Conn, tx: anytype) !void {
+        if (self.held == 0) return;
+        for (self.streams[0..self.hi]) |*s| {
+            if (s.rest.len == 0) continue;
+            while (s.rest_off < s.rest_body) {
+                const take = self.dataRoom(s, s.rest_body - s.rest_off);
+                if (take == 0) break;
+                const last = s.rest_off + take == s.rest_body and s.rest.len == s.rest_body;
+                try self.sendData(tx, s, s.rest[s.rest_off..][0..take], last);
+                s.rest_off += take;
+            }
+            if (s.rest_off < s.rest_body) {
+                if (self.backlogged() or self.conn_send <= 0) return;
+                continue;
+            }
+            if (s.rest.len > s.rest_body) {
+                try self.writeFrame(tx, .headers, end_headers_flag | end_stream_flag, s.id, s.rest[s.rest_body..]);
+            }
+            self.dropRest(s);
+            s.state = .closed;
+            s.active = false;
+        }
+        self.reclaim();
+    }
+
+    /// How many of `want` DATA bytes can be sent on the stream now.
+    fn dataRoom(self: *const Conn, s: *const Stream, want: usize) usize {
+        if (self.backlogged()) return 0;
+        const win = @min(self.conn_send, s.send_window);
+        if (win <= 0) return 0;
+        return @min(want, self.peer_max_frame, @as(usize, @intCast(win)));
+    }
+
+    fn sendData(self: *Conn, tx: anytype, s: *Stream, bytes: []const u8, last: bool) !void {
+        try self.writeFrame(tx, .data, if (last) end_stream_flag else 0, s.id, bytes);
+        self.conn_send -= @intCast(bytes.len);
+        s.send_window -= @intCast(bytes.len);
+    }
+
+    /// Send the body in `parts`, then the encoded trailers. What cannot be sent now is copied to the
+    /// stream, and `sendWaiting` sends it later. The body must not be empty.
+    fn sendBody(self: *Conn, tx: anytype, s: *Stream, parts: []const []const u8, trailers: []const u8) !void {
+        var left: usize = 0;
+        for (parts) |part| left += part.len;
+        for (parts, 0..) |part, i| {
+            var off: usize = 0;
+            while (off < part.len) {
+                const take = self.dataRoom(s, part.len - off);
+                if (take == 0) return self.keepRest(tx, s, left, part[off..], parts[i + 1 ..], trailers);
+                left -= take;
+                try self.sendData(tx, s, part[off..][0..take], left == 0 and trailers.len == 0);
+                off += take;
+            }
+        }
+        if (trailers.len > 0) try self.writeFrame(tx, .headers, end_headers_flag | end_stream_flag, s.id, trailers);
+    }
+
+    fn keepRest(self: *Conn, tx: anytype, s: *Stream, left: usize, first: []const u8, more: []const []const u8, trailers: []const u8) !void {
+        const idx = (@intFromPtr(s) - @intFromPtr(&self.streams)) / @sizeOf(Stream);
+        const gpa = self.out_gpa orelse return self.streamError(tx, idx, .flow_control);
+        const rest = gpa.alloc(u8, left + trailers.len) catch return self.streamError(tx, idx, .internal);
+        @memcpy(rest[0..first.len], first);
+        var pos = first.len;
+        for (more) |part| {
+            @memcpy(rest[pos..][0..part.len], part);
+            pos += part.len;
+        }
+        @memcpy(rest[pos..], trailers);
+        s.rest = rest;
+        s.rest_off = 0;
+        s.rest_body = left;
+        self.held += rest.len;
+    }
+
+    fn dropRest(self: *Conn, s: *Stream) void {
+        if (s.rest.len == 0) return;
+        self.held -= s.rest.len;
+        if (self.out_gpa) |gpa| gpa.free(s.rest);
+        s.rest = &.{};
     }
 
     fn runHandler(self: *Conn, tx: anytype, idx: usize) !void {
@@ -887,21 +1071,17 @@ pub const Conn = struct {
         const hflags: u8 = end_headers_flag | if (no_data) end_stream_flag else 0;
         try self.writeFrame(tx, .headers, hflags, s.id, block[0..n]);
         if (no_data and resp.trailers_len == 0) return;
-        if (!no_data) try self.writeRawData(tx, s, body, resp.trailers_len == 0);
-        if (resp.trailers_len > 0) {
-            var tblock: [512]u8 = undefined;
-            var tn: usize = 0;
-            for (resp.trailers_buf[0..resp.trailers_len]) |h| {
-                tn += hpack.writeLiteral(tblock[tn..], null, h.name, h.value);
-            }
-            try self.writeFrame(tx, .headers, end_headers_flag | end_stream_flag, s.id, tblock[0..tn]);
+        var tblock: [512]u8 = undefined;
+        var tn: usize = 0;
+        for (resp.trailers_buf[0..resp.trailers_len]) |h| {
+            tn += hpack.writeLiteral(tblock[tn..], null, h.name, h.value);
         }
+        try self.sendBody(tx, s, &.{if (no_data) "" else body}, tblock[0..tn]);
     }
 
     fn writeStreamed(self: *Conn, tx: anytype, s: *Stream, resp: *response_mod.Response) !void {
         var sum: usize = 0;
-        var i: usize = 0;
-        while (i < resp.stream_count) : (i += 1) sum += resp.stream_chunks[i].len;
+        for (resp.stream_chunks[0..resp.stream_count]) |chunk| sum += chunk.len;
         var block: [8192]u8 = undefined;
         var n: usize = 0;
         n += hpack.writeStatus(block[n..], resp.status);
@@ -918,17 +1098,7 @@ pub const Conn = struct {
             return;
         }
         try self.writeFrame(tx, .headers, end_headers_flag, s.id, block[0..n]);
-        var last: usize = resp.stream_count;
-        while (last > 0) {
-            last -= 1;
-            if (resp.stream_chunks[last].len != 0) break;
-        }
-        i = 0;
-        while (i < last) : (i += 1) {
-            if (resp.stream_chunks[i].len == 0) continue;
-            try self.writeRawData(tx, s, resp.stream_chunks[i], false);
-        }
-        try self.writeRawData(tx, s, resp.stream_chunks[last], true);
+        try self.sendBody(tx, s, resp.stream_chunks[0..resp.stream_count], "");
     }
 
     fn writeGrpc(self: *Conn, tx: anytype, s: *Stream, resp: *response_mod.Response) !void {
@@ -939,10 +1109,11 @@ pub const Conn = struct {
         }
         if (resp.grpc_stream) {
             try self.writeGrpcHead(tx, s.id, resp);
-            if (resp.grpc_framed.len > 0) try self.writeRawData(tx, s, resp.grpc_framed, false);
             const status_text = grpc.normalizeStatus(grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0");
             const message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
-            try self.writeGrpcTrailers(tx, s.id, status_text, message);
+            var tblock: [512]u8 = undefined;
+            const trailers = grpcTrailers(&tblock, status_text, message) orelse return self.connectionError(tx, .internal);
+            try self.sendBody(tx, s, &.{resp.grpc_framed}, trailers);
             return;
         }
         var decoded_buf: [4096]u8 = undefined;
@@ -956,24 +1127,24 @@ pub const Conn = struct {
         try self.writeGrpcHead(tx, s.id, resp);
         var prefix: [5]u8 = undefined;
         grpc.writePrefix(&prefix, body.len);
-        const whole = body.len + 5;
-        const win = @min(self.conn_send, s.send_window);
-        if (whole <= self.peer_max_frame and win > 0 and whole <= @as(usize, @intCast(win))) {
+        const status_text = grpc.normalizeStatus(grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0");
+        const message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
+        var tblock: [512]u8 = undefined;
+        const trailers = grpcTrailers(&tblock, status_text, message) orelse return self.connectionError(tx, .internal);
+        const whole = body.len + prefix.len;
+        if (self.dataRoom(s, whole) == whole) {
             var hdr_bytes: [9]u8 = undefined;
             const fh = transport.FrameHeader{ .length = @intCast(whole), .frame_type = .data, .flags = 0, .stream_id = s.id };
             fh.encode(&hdr_bytes);
-            try tx.write(&hdr_bytes);
-            try tx.write(&prefix);
-            if (body.len > 0) try tx.write(body);
+            try self.emit(tx, &hdr_bytes);
+            try self.emit(tx, &prefix);
+            if (body.len > 0) try self.emit(tx, body);
             self.conn_send -= @intCast(whole);
             s.send_window -= @intCast(whole);
+            try self.writeFrame(tx, .headers, end_headers_flag | end_stream_flag, s.id, trailers);
         } else {
-            try self.writeRawData(tx, s, &prefix, false);
-            if (body.len > 0) try self.writeRawData(tx, s, body, false);
+            try self.sendBody(tx, s, &.{ &prefix, body }, trailers);
         }
-        const status_text = grpc.normalizeStatus(grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.status_name) orelse "0");
-        const message = grpc.findHeader(resp.headers_buf[0..resp.headers_len], grpc.message_name);
-        try self.writeGrpcTrailers(tx, s.id, status_text, message);
     }
 
     fn writeGrpcHead(self: *Conn, tx: anytype, id: u31, resp: *const response_mod.Response) !void {
@@ -1000,14 +1171,8 @@ pub const Conn = struct {
 
     fn writeGrpcTrailers(self: *Conn, tx: anytype, id: u31, status_text: []const u8, message: ?[]const u8) !void {
         var block: [512]u8 = undefined;
-        var n: usize = 0;
-        if (n + status_text.len + grpc.status_name.len + 8 > block.len) return self.connectionError(tx, .internal);
-        n += hpack.writeLiteral(block[n..], null, grpc.status_name, status_text);
-        if (message) |text| {
-            if (n + text.len + grpc.message_name.len + 8 > block.len) return self.connectionError(tx, .internal);
-            n += hpack.writeLiteral(block[n..], null, grpc.message_name, text);
-        }
-        try self.writeFrame(tx, .headers, end_headers_flag | end_stream_flag, id, block[0..n]);
+        const trailers = grpcTrailers(&block, status_text, message) orelse return self.connectionError(tx, .internal);
+        try self.writeFrame(tx, .headers, end_headers_flag | end_stream_flag, id, trailers);
     }
 
     fn writeBare(self: *Conn, tx: anytype, id: u31, status: u16) !void {
@@ -1016,23 +1181,6 @@ pub const Conn = struct {
         n += hpack.writeStatus(block[n..], status);
         n += hpack.writeLiteral(block[n..], hpack.staticNameIndex("content-length"), "", "0");
         try self.writeFrame(tx, .headers, end_headers_flag | end_stream_flag, id, block[0..n]);
-    }
-
-    fn writeRawData(self: *Conn, tx: anytype, s: *Stream, bytes: []const u8, end_on_last: bool) !void {
-        var off: usize = 0;
-        if (bytes.len == 0) return;
-        while (off < bytes.len) {
-            const room = @min(bytes.len - off, self.peer_max_frame);
-            const win = @min(self.conn_send, s.send_window);
-            if (win <= 0) return self.connectionError(tx, .flow_control);
-            const take = @min(room, @as(usize, @intCast(win)));
-            const last = off + take == bytes.len;
-            const flags: u8 = if (end_on_last and last) end_stream_flag else 0;
-            try self.writeFrame(tx, .data, flags, s.id, bytes[off..][0..take]);
-            self.conn_send -= @intCast(take);
-            s.send_window -= @intCast(take);
-            off += take;
-        }
     }
 
     fn write405(self: *Conn, tx: anytype, id: u31) !void {
@@ -1061,6 +1209,7 @@ pub const Conn = struct {
     fn streamError(self: *Conn, tx: anytype, idx: usize, code: ErrorCode) !void {
         const s = &self.streams[idx];
         const id = s.id;
+        self.dropRest(s);
         s.failed = true;
         s.ready = false;
         s.state = .closed;
@@ -1075,7 +1224,7 @@ pub const Conn = struct {
         try self.writeFrame(tx, .rst_stream, 0, id, &payload);
     }
 
-    fn writeFrame(_: *Conn, tx: anytype, kind: transport.FrameType, flags: u8, id: u31, payload: []const u8) !void {
+    fn writeFrame(self: *Conn, tx: anytype, kind: transport.FrameType, flags: u8, id: u31, payload: []const u8) !void {
         var hdr_bytes: [9]u8 = undefined;
         const hdr = transport.FrameHeader{
             .length = @intCast(payload.len),
@@ -1084,8 +1233,8 @@ pub const Conn = struct {
             .stream_id = id,
         };
         hdr.encode(&hdr_bytes);
-        try tx.write(&hdr_bytes);
-        if (payload.len > 0) try tx.write(payload);
+        try self.emit(tx, &hdr_bytes);
+        if (payload.len > 0) try self.emit(tx, payload);
     }
 
     fn bumpRecv(self: *Conn, slot: *i32, inc: u32) !void {
@@ -1148,7 +1297,7 @@ pub const Conn = struct {
     fn alloc(self: *Conn, id: u31) ?usize {
         for (&self.streams, 0..) |*s, i| {
             if (!s.active) {
-                s.* = .{ .id = id, .active = true, .state = .open };
+                s.* = .{ .id = id, .active = true, .state = .open, .send_window = self.peer_window };
                 if (i + 1 > self.hi) self.hi = i + 1;
                 return i;
             }
@@ -1166,6 +1315,17 @@ pub const Conn = struct {
         return null;
     }
 };
+
+/// Encoded gRPC trailers, or null when they do not fit.
+fn grpcTrailers(block: *[512]u8, status_text: []const u8, message: ?[]const u8) ?[]const u8 {
+    if (status_text.len + grpc.status_name.len + 8 > block.len) return null;
+    var n = hpack.writeLiteral(block, null, grpc.status_name, status_text);
+    if (message) |text| {
+        if (n + text.len + grpc.message_name.len + 8 > block.len) return null;
+        n += hpack.writeLiteral(block[n..], null, grpc.message_name, text);
+    }
+    return block[0..n];
+}
 
 fn writeSetting(dst: []u8, id: u16, value: usize) void {
     std.mem.writeInt(u16, dst[0..2], id, .big);
@@ -1256,37 +1416,43 @@ const fast_h2_plaintext_headers = [_]u8{
     't',  '=',  'u',  't',  'f', '-', '8',
 };
 
-fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) bool {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const rc = std.posix.system.write(fd, bytes[off..].ptr, bytes.len - off);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => off += @intCast(rc),
-            .INTR => continue,
-            .AGAIN => return off == bytes.len,
-            else => return false,
-        }
-    }
-    return true;
-}
-
 const SliceTx = struct {
     buf: []u8,
     len: usize = 0,
     /// When set, a full buffer is written to this socket so a response can exceed `buf`.
     fd: std.posix.fd_t = -1,
-    fn write(self: *SliceTx, bytes: []const u8) error{NoSpaceLeft}!void {
+
+    /// Returns how many bytes were taken. Fewer than all means the buffer and the socket are full.
+    fn put(self: *SliceTx, bytes: []const u8) error{Closed}!usize {
         var off: usize = 0;
         while (off < bytes.len) {
             if (self.len == self.buf.len) {
-                if (self.fd < 0 or !writeAllFd(self.fd, self.buf[0..self.len])) return error.NoSpaceLeft;
-                self.len = 0;
+                if (self.fd < 0) break;
+                try self.flush();
+                if (self.len == self.buf.len) break;
             }
             const take = @min(bytes.len - off, self.buf.len - self.len);
             @memcpy(self.buf[self.len..][0..take], bytes[off..][0..take]);
             self.len += take;
             off += take;
         }
+        return off;
+    }
+
+    /// Write until the buffer is empty or the socket is full. Unsent bytes move to the front.
+    fn flush(self: *SliceTx) error{Closed}!void {
+        var off: usize = 0;
+        while (off < self.len) {
+            const rc = std.posix.system.write(self.fd, self.buf[off..].ptr, self.len - off);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => off += @intCast(rc),
+                .INTR => continue,
+                .AGAIN => break,
+                else => return error.Closed,
+            }
+        }
+        if (off > 0 and off < self.len) std.mem.copyForwards(u8, self.buf[0 .. self.len - off], self.buf[off..self.len]);
+        self.len -= off;
     }
 };
 
@@ -1301,9 +1467,12 @@ pub fn serveBuffer(
     const c = try gpa.create(Conn);
     defer gpa.destroy(c);
     c.* = Conn.init(limits, handler, body_buf);
+    c.out_gpa = gpa;
+    defer c.deinit();
     var tx = SliceTx{ .buf = out };
     try c.start(&tx);
     try c.push(input, &tx);
+    if (c.backlogged()) return error.NoSpaceLeft;
     return .{
         .written = out[0..tx.len],
         .keep_open = !c.closed,
@@ -1437,4 +1606,193 @@ test "serve one prior-knowledge GET" {
     try std.testing.expectEqual(@as(usize, 1), got.handler_calls);
     try std.testing.expect(std.mem.find(u8, got.written, "Hello, World!") != null);
     try std.testing.expect(std.mem.find(u8, got.written, "transfer-encoding") == null);
+}
+
+const patterned = blk: {
+    @setEvalBranchQuota(100_000);
+    var bytes: [20000]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @truncate(i * 7 + i / 256);
+    break :blk bytes;
+};
+
+fn patternedHandler(req: *const conn_mod.Request, resp: *response_mod.Response) void {
+    _ = req;
+    resp.body = &patterned;
+}
+
+const FlowTest = struct {
+    c: *Conn,
+    out: []u8,
+    tx: SliceTx,
+
+    /// Open a connection whose client sends `window` as SETTINGS_INITIAL_WINDOW_SIZE.
+    fn open(window: u32) !FlowTest {
+        const gpa = std.testing.allocator;
+        const c = try gpa.create(Conn);
+        c.* = Conn.init(.{}, patternedHandler, &.{});
+        c.out_gpa = gpa;
+        const out = try gpa.alloc(u8, 4 << 20);
+        var t = FlowTest{ .c = c, .out = out, .tx = .{ .buf = out } };
+        errdefer t.close();
+        try c.start(&t.tx);
+        try c.push(preface, &t.tx);
+        try t.setWindow(window);
+        return t;
+    }
+
+    fn close(t: *FlowTest) void {
+        t.c.deinit();
+        std.testing.allocator.destroy(t.c);
+        std.testing.allocator.free(t.out);
+    }
+
+    fn send(t: *FlowTest, kind: transport.FrameType, flags: u8, id: u31, payload: []const u8) !void {
+        var frame: [256]u8 = undefined;
+        var n: usize = 0;
+        appendFrame(&frame, &n, kind, flags, id, payload);
+        try t.c.push(frame[0..n], &t.tx);
+    }
+
+    fn setWindow(t: *FlowTest, window: u32) !void {
+        var setting: [6]u8 = undefined;
+        writeSetting(&setting, 0x4, window);
+        try t.send(.settings, 0, 0, &setting);
+    }
+
+    fn get(t: *FlowTest, id: u31) !void {
+        var block: [64]u8 = undefined;
+        const n = encodeRequest(&block, "GET", "/", "a", &.{});
+        try t.send(.headers, end_headers_flag | end_stream_flag, id, block[0..n]);
+    }
+
+    fn grant(t: *FlowTest, id: u31, inc: u32) !void {
+        var payload: [4]u8 = undefined;
+        std.mem.writeInt(u32, &payload, inc, .big);
+        try t.send(.window_update, 0, id, &payload);
+    }
+
+    /// Check that the DATA sent on `id` so far is the start of the body. Returns its length and
+    /// whether the stream was ended.
+    fn data(t: *const FlowTest, id: u31) !struct { usize, bool } {
+        var got: usize = 0;
+        var ended = false;
+        var i: usize = 0;
+        while (nextFrame(t.out[0..t.tx.len], &i)) |f| {
+            if (f.kind != .data or f.stream_id != id) continue;
+            try std.testing.expect(!ended);
+            try std.testing.expectEqualSlices(u8, patterned[got..][0..f.payload.len], f.payload);
+            got += f.payload.len;
+            ended = f.flags & end_stream_flag != 0;
+        }
+        return .{ got, ended };
+    }
+};
+
+test "a response waits for the stream and the connection window" {
+    var t = try FlowTest.open(1000);
+    defer t.close();
+    try t.get(1);
+    try std.testing.expectEqual(.{ 1000, false }, try t.data(1));
+    try t.grant(1, 500);
+    try std.testing.expectEqual(.{ 1500, false }, try t.data(1));
+    try t.grant(1, 1 << 20);
+    try std.testing.expectEqual(.{ patterned.len, true }, try t.data(1));
+
+    // Four bodies are more than the 65535 bytes the connection starts with.
+    for ([_]u31{ 3, 5, 7, 9 }) |id| {
+        try t.get(id);
+        try t.grant(id, 1 << 20);
+    }
+    var sum: usize = 0;
+    for ([_]u31{ 1, 3, 5, 7, 9 }) |id| sum += (try t.data(id))[0];
+    try std.testing.expectEqual(@as(usize, 65535), sum);
+    try t.grant(0, 1 << 20);
+    for ([_]u31{ 3, 5, 7, 9 }) |id| try std.testing.expectEqual(.{ patterned.len, true }, try t.data(id));
+    try std.testing.expectEqual(@as(usize, 0), t.c.held);
+}
+
+test "a changed initial window applies to open streams, also below zero" {
+    var t = try FlowTest.open(1000);
+    defer t.close();
+    try t.get(1);
+    try t.setWindow(400);
+    try t.grant(1, 600);
+    try std.testing.expectEqual(.{ 1000, false }, try t.data(1));
+    try t.grant(1, 1);
+    try std.testing.expectEqual(.{ 1001, false }, try t.data(1));
+    try t.setWindow(65535);
+    try std.testing.expectEqual(.{ patterned.len, true }, try t.data(1));
+}
+
+test "output that waits for a full socket is sent in order" {
+    var t = try FlowTest.open(65535);
+    defer t.close();
+    const out = t.tx.buf;
+    t.tx.buf = out[0 .. t.tx.len + 5000];
+    try t.get(1);
+    try t.get(3);
+    try std.testing.expect(t.c.backlogged());
+    try std.testing.expectEqual(@as(usize, 1), t.c.handler_calls);
+    var turns: usize = 0;
+    while (t.c.backlogged() or t.c.held > 0) : (turns += 1) {
+        try std.testing.expect(turns < 100);
+        t.tx.buf = out[0 .. t.tx.len + 5000];
+        try t.c.resumeOutput(&t.tx);
+    }
+    for ([_]u31{ 1, 3 }) |id| try std.testing.expectEqual(.{ patterned.len, true }, try t.data(id));
+}
+
+test "waiting output has a limit, and every response is sent after it" {
+    var t = try FlowTest.open(0);
+    defer t.close();
+    for (0..max_streams) |i| try t.get(@intCast(2 * i + 1));
+    try std.testing.expect(t.c.held >= max_held);
+    try std.testing.expect(t.c.held < max_held + patterned.len);
+    try std.testing.expect(t.c.handler_calls < max_streams);
+    try t.grant(0, 1 << 30);
+    try t.setWindow(65535);
+    try std.testing.expectEqual(@as(usize, max_streams), t.c.handler_calls);
+    for (0..max_streams) |i| {
+        try std.testing.expectEqual(.{ patterned.len, true }, try t.data(@intCast(2 * i + 1)));
+    }
+    try std.testing.expectEqual(@as(usize, 0), t.c.held);
+}
+
+test "blast keeps a frame that arrives in two reads" {
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds)));
+    defer for (fds) |fd| {
+        _ = std.posix.system.close(fd);
+    };
+    try std.testing.expect(@import("server.zig").setNonblock(fds[0]));
+
+    const gpa = std.testing.allocator;
+    const c = try gpa.create(Conn);
+    defer gpa.destroy(c);
+    c.* = Conn.init(.{}, conn_mod.benchmarkHandler, &.{});
+    c.out_gpa = gpa;
+    defer c.deinit();
+    var req: [256]u8 = undefined;
+    @memcpy(req[0..preface.len], preface);
+    var pos: usize = preface.len;
+    appendFrame(&req, &pos, .settings, 0, 0, &.{});
+    var out: [512]u8 = undefined;
+    var tx = SliceTx{ .buf = &out };
+    try c.start(&tx);
+    try c.push(req[0..pos], &tx);
+
+    pos = 0;
+    appendFrame(&req, &pos, .headers, end_headers_flag | end_stream_flag, 1, &fast_h2_plaintext_req);
+    appendFrame(&req, &pos, .headers, end_headers_flag | end_stream_flag, 3, &fast_h2_plaintext_req);
+    const cut = pos - 10;
+    var got: [512]u8 = undefined;
+    for ([_][]const u8{ req[0..cut], req[cut..pos] }, [_]u31{ 1, 3 }) |bytes, id| {
+        try std.testing.expectEqual(bytes.len, @as(usize, @intCast(std.posix.system.write(fds[1], bytes.ptr, bytes.len))));
+        try std.testing.expect(c.blast(fds[0]));
+        const n: usize = @intCast(std.posix.system.read(fds[1], &got, got.len));
+        var i: usize = 0;
+        const head = nextFrame(got[0..n], &i).?;
+        try std.testing.expectEqual(id, head.stream_id);
+        try std.testing.expectEqualStrings(conn_mod.plaintext_body, nextFrame(got[0..n], &i).?.payload);
+    }
 }

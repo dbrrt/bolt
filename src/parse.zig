@@ -123,14 +123,17 @@ pub fn parseHead(
     max_head_len: usize,
     max_body_len: usize,
 ) ParseOutcome {
-    return parseHeadEx(buf, max_head_len, max_body_len, false);
+    return parseHeadEx(buf, max_head_len, max_body_len, false, true);
 }
 
+/// `canonical_routes` allows the `fast_plaintext` and `fast_document` outcomes, which carry no
+/// headers. Only the benchmark handler may use them.
 pub fn parseHeadEx(
     buf: []const u8,
     max_head_len: usize,
     max_body_len: usize,
     allow_extended_methods: bool,
+    canonical_routes: bool,
 ) ParseOutcome {
     const check_len = @min(buf.len, max_head_len);
     const maybe_end = findHeaderEnd(buf[0..check_len]);
@@ -151,7 +154,7 @@ pub fn parseHeadEx(
 
     // Ultra-fast canonical path for standard keep-alive GET requests with only a Host header:
     // "GET /plaintext HTTP/1.1\r\nHost: ...\r\n\r\n" or "GET /document HTTP/1.1\r\nHost: ...\r\n\r\n"
-    if (head_len >= 32 and head_len <= 64) {
+    if (canonical_routes and head_len >= 32 and head_len <= 64) {
         if (std.mem.eql(u8, head_bytes[0..25], "GET /plaintext HTTP/1.1\r\n")) {
             if (isSingleHostHeaderOnly(head_bytes[25 .. head_len - 2])) {
                 return .{ .fast_plaintext = .{ .head_len = head_len, .is_head = false } };

@@ -27,7 +27,6 @@ const Closer = struct {
             c.incomplete_since_ms = 0;
             self.incomplete.* -= 1;
         }
-        server.cleanupConnStream(self.gpa, slot, c, self.stream_owner);
         server.dropTls(slot);
         server.dropWs(slot);
         server.destroyH2(self.gpa, &self.h2s[slot]);
@@ -42,6 +41,9 @@ const Closer = struct {
 
     fn finish(self: Closer, slot: usize) void {
         const c = &self.slab.metas[slot];
+        // Not earlier: an operation in the ring may still use these buffers.
+        server.cleanupConnStream(self.gpa, slot, c, self.stream_owner);
+        self.slab.exts[slot].drop();
         _ = posix.system.close(c.fd);
         c.fd = -1;
         c.closing = false;
@@ -77,6 +79,7 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
     var ring = linux.IoUring.init(2048, fast_flags) catch
         linux.IoUring.init(2048, linux.IORING_SETUP_COOP_TASKRUN) catch
         linux.IoUring.init(1024, 0) catch {
+        if (server.testBackend() == .io_uring) @panic("this kernel or container does not allow io_uring");
         io_poll.runPollWorker(srv, worker_id);
         return;
     };
@@ -106,11 +109,10 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
         gpa.free(h2s);
     }
     @memset(h2s, null);
-    if (srv.limits.tls) server.armTls(gpa, &srv.tls_identity);
+    if (srv.limits.tls) server.armTls(gpa, &srv.tls_identity, srv.limits);
     defer if (srv.limits.tls) server.disarmTls();
 
-    const stream_cap = srv.limits.max_head_len + srv.limits.max_body_len + 64;
-    const stream_buf = gpa.alloc(u8, stream_cap) catch return;
+    const stream_buf = gpa.alloc(u8, server.streamCap(srv.limits)) catch return;
     defer gpa.free(stream_buf);
     var stream_owner: ?usize = null;
 
@@ -257,18 +259,18 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                     closer.close(slot);
                     continue;
                 }
-                const was_incomplete = (c.incomplete_since_ms != 0);
                 const got: usize = @intCast(cqe.res);
                 const plain_at = c.rlen;
                 c.rlen += got;
                 const active_rbuf = server.activeReadSlice(gpa, slot, c, b, stream_buf, &stream_owner, srv.limits);
-                if (!server.tlsUnwrap(slot, active_rbuf, &c.rlen, plain_at, &b.wbuf, &c.wlen)) {
+                if (!server.tlsUnwrap(slot, c, active_rbuf, plain_at, &b.wbuf)) {
                     closer.close(slot);
                     continue;
                 }
                 if (phases[slot] != 6) {
                     const inbound = server.classifyAndMaybeH2(
                         gpa,
+                        slot,
                         &phases[slot],
                         &h2s[slot],
                         c,
@@ -279,85 +281,24 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                         body_buf,
                     );
                     if (inbound == .close) {
-                        if (c.hasPendingWrite() or c.has_ext_body) {
-                            _ = server.flushWrites(c, &b.wbuf, ext);
+                        if (c.hasPendingWrite() and !c.write_armed) {
+                            _ = server.flushWrites(slot, c, &b.wbuf, ext);
                         }
                         closer.close(slot);
                         continue;
                     }
+                    if (inbound == .http2) server.demoteStream(gpa, slot, c, b, active_rbuf, &stream_owner);
                     if (inbound == .http1) {
-                        var ext_body: []const u8 = "";
-                        const step = conn_mod.processBuffer(
-                            active_rbuf,
-                            &c.rlen,
-                            &b.wbuf,
-                            &c.wlen,
-                            body_buf,
-                            srv.limits,
-                            srv.handler,
-                            use_fast,
-                            &c.sent_continue,
-                            &ext_body,
-                        );
-                        if (!step.keep_open) c.close_after = true;
-                        if (step.websocket) {
-                            if (conn_mod.takeWebSocket()) |path| server.adoptWs(gpa, slot, path);
-                            phases[slot] = 6;
-                            if (c.rlen > 0 and !server.pumpWebSocket(slot, active_rbuf, &c.rlen, &b.wbuf, &c.wlen, srv.handler)) {
-                                c.close_after = true;
-                            }
-                        }
-                        if (ext_body.len > 0) {
-                            ext.slice = ext_body;
-                            ext.off = 0;
-                            c.has_ext_body = true;
-                        }
-                        if (c.rlen == 0 or c.close_after) {
-                            server.cleanupConnStream(gpa, slot, c, &stream_owner);
-                        }
+                        server.processHttp1(gpa, slot, c, b, ext, active_rbuf, body_buf, &stream_owner, srv.limits, srv.handler, use_fast, &phases[slot]);
                     }
                 } else if (!server.pumpWebSocket(slot, active_rbuf, &c.rlen, &b.wbuf, &c.wlen, srv.handler)) {
                     closer.close(slot);
                     continue;
                 }
 
-                if (!server.sealOutgoing(&b.wbuf, &c.wlen)) {
+                if (!server.sealOutgoing(slot, c, &b.wbuf)) {
                     closer.close(slot);
                     continue;
-                }
-
-                if ((phases[slot] == 2 or phases[slot] == 5 or c.rlen > 0) and !c.close_after) {
-                    c.incomplete_since_ms = server.monotonicMs();
-                    if (!was_incomplete) incomplete_count += 1;
-                    if (!timer_armed) {
-                        if (ring.timeout(tag_timer, &ts_kernel, 0, 0)) |_| {
-                            timer_armed = true;
-                        } else |_| {}
-                    }
-                } else if (was_incomplete) {
-                    c.incomplete_since_ms = 0;
-                    incomplete_count -= 1;
-                }
-
-                if (c.has_ext_body) {
-                    if (!server.flushWrites(c, &b.wbuf, ext)) {
-                        closer.close(slot);
-                        continue;
-                    }
-                }
-
-                const next_rbuf = server.activeReadSlice(gpa, slot, c, b, stream_buf, &stream_owner, srv.limits);
-                if (c.hasPendingWrite() and !c.write_armed) {
-                    c.write_armed = true;
-                    const slice = if (c.woff < c.wlen) b.wbuf[c.woff..c.wlen] else ext.slice[ext.off..];
-                    queueSend(&ring, c, slot, slice);
-                    if (c.rlen > 0 and !c.close_after and c.rlen < next_rbuf.len) {
-                        queueRecv(&ring, c, slot, next_rbuf[c.rlen..]);
-                    }
-                } else if (!c.close_after and c.rlen < next_rbuf.len) {
-                    queueRecv(&ring, c, slot, next_rbuf[c.rlen..]);
-                } else if (!c.hasPendingWrite()) {
-                    closer.close(slot);
                 }
             } else if ((cqe.user_data & tag_write) != 0) {
                 if (cqe.res <= 0) {
@@ -370,26 +311,69 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                 } else if (ext.off < ext.slice.len) {
                     ext.off += sent;
                 }
-                if (c.woff < c.wlen) {
-                    queueSend(&ring, c, slot, b.wbuf[c.woff..c.wlen]);
-                } else if (ext.off < ext.slice.len) {
-                    queueSend(&ring, c, slot, ext.slice[ext.off..]);
-                } else {
-                    c.woff = 0;
-                    c.wlen = 0;
-                    ext.slice = "";
-                    ext.off = 0;
-                    c.has_ext_body = false;
-                    c.write_armed = false;
-                    if (c.close_after) {
+                if (c.woff < c.wlen or ext.off < ext.slice.len) {
+                    const next = server.nextOutput(slot, c, &b.wbuf, ext) orelse {
                         closer.close(slot);
-                    } else if (c.incomplete_since_ms == 0 or phases[slot] == 2 or phases[slot] == 5) {
-                        const next_rbuf = server.activeReadSlice(gpa, slot, c, b, stream_buf, &stream_owner, srv.limits);
-                        if (c.rlen < next_rbuf.len) {
-                            queueRecv(&ring, c, slot, next_rbuf[c.rlen..]);
-                        }
-                    }
+                        continue;
+                    };
+                    queueSend(&ring, c, slot, next);
+                    continue;
                 }
+                server.outputSent(c, ext);
+                c.write_armed = false;
+            } else continue;
+
+            // At most one recv and one send are in the ring, so anything beyond the send is the recv.
+            const recv_queued = c.pending > @intFromBool(c.write_armed);
+            const was_blocked = c.inputBlocked();
+
+            // A send in the ring owns the output until it completes.
+            if (!c.write_armed and was_blocked) {
+                if (!server.flushAndResume(gpa, slot, c, b, ext, body_buf, stream_buf, &stream_owner, srv.limits, srv.handler, use_fast, &phases[slot], h2s[slot])) {
+                    closer.close(slot);
+                    continue;
+                }
+            }
+
+            if ((cqe.user_data & tag_read) != 0 or was_blocked) {
+                const was_incomplete = (c.incomplete_since_ms != 0);
+                if ((phases[slot] == 2 or phases[slot] == 5 or (c.rlen > 0 and !c.inputBlocked())) and !c.close_after) {
+                    c.incomplete_since_ms = server.monotonicMs();
+                    if (!was_incomplete) incomplete_count += 1;
+                    if (!timer_armed) {
+                        if (ring.timeout(tag_timer, &ts_kernel, 0, 0)) |_| {
+                            timer_armed = true;
+                        } else |_| {}
+                    }
+                } else if (was_incomplete) {
+                    c.incomplete_since_ms = 0;
+                    incomplete_count -= 1;
+                }
+            }
+
+            if (c.hasPendingWrite()) {
+                if (!c.write_armed) {
+                    const next = server.nextOutput(slot, c, &b.wbuf, ext) orelse {
+                        closer.close(slot);
+                        continue;
+                    };
+                    c.write_armed = true;
+                    queueSend(&ring, c, slot, next);
+                }
+                // Only an unfinished request is worth reading more for before the output is sent.
+                if (c.rlen == 0 or c.inputBlocked()) continue;
+            }
+            if (c.close_after) {
+                if (!c.hasPendingWrite()) closer.close(slot);
+                continue;
+            }
+            if (recv_queued) continue;
+            const next_rbuf = server.activeReadSlice(gpa, slot, c, b, stream_buf, &stream_owner, srv.limits);
+            const space = server.readSpace(slot, c, next_rbuf);
+            if (space > 0) {
+                queueRecv(&ring, c, slot, next_rbuf[c.rlen..][0..space]);
+            } else if (!c.hasPendingWrite()) {
+                closer.close(slot);
             }
         }
     }

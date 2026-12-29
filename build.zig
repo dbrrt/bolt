@@ -172,6 +172,14 @@ pub fn build(b: *std.Build) void {
     // A run step that will run the test executable.
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
+    // The same tests on `poll`. The live-socket tests use fixed ports, so the runs do not overlap.
+    const run_poll_tests = b.addRunArtifact(mod_tests);
+    run_poll_tests.setEnvironmentVariable("BOLT_TEST_BACKEND", "poll");
+    run_poll_tests.step.dependOn(&run_mod_tests.step);
+    const os_tag = target.result.os.tag;
+    if (os_tag == .linux) run_mod_tests.setEnvironmentVariable("BOLT_TEST_BACKEND", "io_uring");
+    if (os_tag == .macos) run_mod_tests.setEnvironmentVariable("BOLT_TEST_BACKEND", "kqueue");
+
     // Creates an executable that will run `test` blocks from the executable's
     // root module. Note that test executables only test one module at a time,
     // hence why we have to create two separate ones.
@@ -187,6 +195,7 @@ pub fn build(b: *std.Build) void {
     // make the two of them run in parallel.
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
+    test_step.dependOn(&run_poll_tests.step);
     test_step.dependOn(&run_exe_tests.step);
 
     // Dependents that import this package never fetch the linter.

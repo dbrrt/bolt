@@ -23,7 +23,10 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
     defer gpa.free(bufs);
 
     var exts = gpa.alloc(server.ExtBody, cap) catch return;
-    defer gpa.free(exts);
+    defer {
+        for (exts) |*e| e.drop();
+        gpa.free(exts);
+    }
     for (exts) |*e| e.* = .{};
 
     var pfds = gpa.alloc(posix.pollfd, cap + 3) catch return;
@@ -41,11 +44,10 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
         gpa.free(h2s);
     }
     @memset(h2s, null);
-    if (srv.limits.tls) server.armTls(gpa, &srv.tls_identity);
+    if (srv.limits.tls) server.armTls(gpa, &srv.tls_identity, srv.limits);
     defer if (srv.limits.tls) server.disarmTls();
 
-    const stream_cap = srv.limits.max_head_len + srv.limits.max_body_len + 64;
-    const stream_buf = gpa.alloc(u8, stream_cap) catch return;
+    const stream_buf = gpa.alloc(u8, server.streamCap(srv.limits)) catch return;
     defer gpa.free(stream_buf);
 
     var owned_udp: posix.fd_t = -1;
@@ -78,7 +80,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
 
     while (!srv.stop_flag.load(.acquire)) {
         for (0..count) |i| {
-            var ev: i16 = posix.POLL.IN;
+            var ev: i16 = if (metas[i].inputBlocked()) 0 else posix.POLL.IN;
             if (metas[i].hasPendingWrite()) ev |= posix.POLL.OUT;
             pfds[i + 3] = .{ .fd = metas[i].fd, .events = ev, .revents = 0 };
         }
@@ -161,8 +163,8 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
             const ext = &exts[i];
             var dead = (rev & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0;
 
-            if (!dead and (rev & posix.POLL.IN) != 0) {
-                const was_incomplete = (c.incomplete_since_ms != 0);
+            const readable = !dead and (rev & posix.POLL.IN) != 0;
+            if (readable) {
                 if (!server.readAndProcessConn(
                     gpa,
                     i,
@@ -180,23 +182,41 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                 )) {
                     dead = true;
                 }
+            } else if (!dead and c.incomplete_since_ms != 0 and (check_now - c.incomplete_since_ms) >= timeout_ms) {
+                dead = true;
+            }
 
+            const settle = readable or c.inputBlocked();
+            if (c.hasPendingWrite()) {
+                if (!server.flushAndResume(
+                    gpa,
+                    i,
+                    c,
+                    b,
+                    ext,
+                    body_buf,
+                    stream_buf,
+                    &stream_owner,
+                    srv.limits,
+                    srv.handler,
+                    use_fast,
+                    &phases[i],
+                    h2s[i],
+                )) dead = true;
+            }
+
+            if (settle) {
+                const was_incomplete = (c.incomplete_since_ms != 0);
                 if ((phases[i] == 2 or phases[i] == 5) and !dead and !c.close_after) {
                     c.incomplete_since_ms = server.monotonicMs();
                     if (!was_incomplete) incomplete_count += 1;
-                } else if (c.rlen > 0 and !c.close_after and !dead) {
+                } else if (c.rlen > 0 and !c.inputBlocked() and !c.close_after and !dead) {
                     c.incomplete_since_ms = server.monotonicMs();
                     if (!was_incomplete) incomplete_count += 1;
                 } else if (was_incomplete) {
                     c.incomplete_since_ms = 0;
                     incomplete_count -= 1;
                 }
-            } else if (!dead and c.incomplete_since_ms != 0 and (check_now - c.incomplete_since_ms) >= timeout_ms) {
-                dead = true;
-            }
-
-            if (c.hasPendingWrite()) {
-                if (!server.flushWrites(c, &b.wbuf, ext)) dead = true;
             }
 
             if (c.close_after and !c.hasPendingWrite()) dead = true;
@@ -207,6 +227,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
                     incomplete_count -= 1;
                 }
                 server.cleanupConnStream(gpa, i, c, &stream_owner);
+                ext.drop();
                 server.dropTls(i);
                 server.dropWs(i);
                 server.destroyH2(gpa, &h2s[i]);

@@ -378,6 +378,28 @@ pub fn serializeResponse(
     return pos;
 }
 
+/// Serializes the whole response into memory the caller frees. `null` when there is no memory.
+pub fn serializeAlloc(gpa: std.mem.Allocator, resp: *const Response, is_head_method: bool, keep_alive: bool) ?[]u8 {
+    // The status line, the framing headers and the last chunk fit in the first 512 bytes.
+    var need: usize = 512 + resp.body.len;
+    for (resp.headers_buf[0..resp.headers_len]) |h| need += h.name.len + h.value.len + 4;
+    if (resp.trailers_len > 0) {
+        for (resp.trailers_buf[0..resp.trailers_len]) |h| need += h.name.len + h.value.len + 4;
+    }
+    if (resp.streaming) {
+        for (resp.stream_chunks[0..resp.stream_count]) |chunk| need += chunk.len + 24;
+    }
+    const buf = gpa.alloc(u8, need) catch return null;
+    const n = serializeResponse(buf, resp, is_head_method, keep_alive) orelse {
+        gpa.free(buf);
+        return null;
+    };
+    return gpa.realloc(buf, n) catch {
+        gpa.free(buf);
+        return null;
+    };
+}
+
 /// Serializes only the HTTP response status line and headers (including
 /// `Content-Length` from `resp.body.len`) into `dst`, leaving `resp.body` to be
 /// sent zero-copy via vectored I/O (`writev`).

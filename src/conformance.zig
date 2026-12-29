@@ -569,6 +569,12 @@ fn h2Get(buf: []u8, method: []const u8, path: []const u8, authority: []const u8,
     return pos;
 }
 
+/// Change the `:scheme` of a request built by `h2Get` to `https`.
+fn h2UseHttps(built: []u8) void {
+    const at = std.mem.find(u8, built, &.{ 0x82, 0x86 }).?;
+    built[at + 1] = 0x87;
+}
+
 fn h2Serve(input: []const u8, limits: conn.Limits, handler: conn.Handler, out: []u8) !h2.ServeResult {
     const gpa = std.testing.allocator;
     const body = try gpa.alloc(u8, @max(limits.requestBodyCap(), 64));
@@ -2859,6 +2865,7 @@ test "TLS listen rejects a bad certificate and serves HTTP/1.1 and HTTP/2" {
         if (h2client.ready and !sent) {
             var built: [512]u8 = undefined;
             const bn = h2Get(&built, "GET", "/plaintext", "localhost", &.{}, 1, true);
+            h2UseHttps(built[0..bn]);
             var sealed: [1024]u8 = undefined;
             const sn = try h2client.seal(built[0..bn], &sealed);
             try writeAllFd(fd2, sealed[0..sn]);
@@ -2866,4 +2873,218 @@ test "TLS listen rejects a bad certificate and serves HTTP/1.1 and HTTP/2" {
         }
     }
     try std.testing.expect(std.mem.find(u8, plain[0..pn], conn.plaintext_body) != null);
+}
+
+const live_body_len = 1 << 20;
+
+/// Byte `i` of the `/big` body. The period is not a power of two, so a lost or repeated piece shows.
+fn liveByte(i: usize) u8 {
+    return @truncate(i % 251);
+}
+
+var live_body: [live_body_len]u8 = undefined;
+
+fn liveHandler(req: *const conn.Request, resp: *conn.Response) void {
+    if (std.mem.eql(u8, req.target, "/big")) {
+        resp.body = &live_body;
+    } else if (std.mem.eql(u8, req.target, "/echo")) {
+        resp.body = req.body;
+    } else {
+        _ = resp.formatBody("{s} host={s}", .{ req.target, req.header("host") orelse "-" });
+    }
+}
+
+/// A server with one worker, so every connection of a test shares its buffers.
+const LiveServer = struct {
+    srv: server.Server,
+    th: std.Thread,
+    port: u16,
+
+    fn start(self: *LiveServer, tls: bool) !void {
+        for (&live_body, 0..) |*byte, i| byte.* = liveByte(i);
+        self.srv = server.Server.init("127.0.0.1", 0, liveHandler, .{
+            .workers = 1,
+            .tls = tls,
+            .tls_cert_pem = h3_fixture.cert_pem,
+            .tls_key_pem = h3_fixture.key_pem,
+        });
+        try self.srv.listen();
+        self.port = std.mem.bigToNative(u16, self.srv.bound_addr.port);
+        self.th = try std.Thread.spawn(.{}, runTestServer, .{&self.srv});
+    }
+
+    fn stop(self: *LiveServer) void {
+        self.srv.stop();
+        self.th.join();
+    }
+};
+
+/// Collects what a connection receives and takes responses from it in order.
+const LiveClient = struct {
+    fd: posix.fd_t,
+    got: std.ArrayList(u8) = .empty,
+    off: usize = 0,
+    tls: ?tls_mod.Session = null,
+
+    fn connect(port: u16) !LiveClient {
+        const fd = try tcpConnect(port);
+        // A small window makes the server wait for this reader.
+        const small: c_int = 16384;
+        try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, std.mem.asBytes(&small));
+        return .{ .fd = fd };
+    }
+
+    fn connectTls(port: u16, seed: u8) !LiveClient {
+        var self = try connect(port);
+        errdefer self.close();
+        self.tls = try tls_mod.Session.initClient([_]u8{seed} ** 32, [_]u8{seed + 1} ** 32, .http1);
+        var hello: [512]u8 = undefined;
+        const n = try self.tls.?.clientHello(&hello);
+        try writeAllFd(self.fd, hello[0..n]);
+        while (!self.tls.?.ready) try self.fill();
+        return self;
+    }
+
+    fn close(self: *LiveClient) void {
+        _ = posix.system.close(self.fd);
+        self.got.deinit(std.testing.allocator);
+        if (self.tls) |*session| session.deinit();
+    }
+
+    fn send(self: *LiveClient, bytes: []const u8) !void {
+        const session = if (self.tls) |*s| s else return writeAllFd(self.fd, bytes);
+        var rec: [tls_mod.max_record]u8 = undefined;
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const take = @min(bytes.len - off, tls_mod.max_plain);
+            const n = try session.seal(bytes[off..][0..take], &rec);
+            try writeAllFd(self.fd, rec[0..n]);
+            off += take;
+        }
+    }
+
+    fn fill(self: *LiveClient) !void {
+        const gpa = std.testing.allocator;
+        var pfd = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
+        if (try posix.poll(&pfd, 5000) == 0) return error.Timeout;
+        var buf: [8192]u8 = undefined;
+        const rc = posix.system.read(self.fd, &buf, buf.len);
+        if (posix.errno(rc) != .SUCCESS) return error.Read;
+        if (rc == 0) return error.EndOfStream;
+        const bytes = buf[0..@intCast(rc)];
+        const session = if (self.tls) |*s| s else return self.got.appendSlice(gpa, bytes);
+        var flight: [4096]u8 = undefined;
+        var plain: [buf.len + tls_mod.max_plain]u8 = undefined;
+        const pushed = try session.push(bytes, &flight, &plain);
+        if (pushed.written > 0) try writeAllFd(self.fd, flight[0..pushed.written]);
+        try self.got.appendSlice(gpa, plain[0..pushed.plain_len]);
+    }
+
+    /// The body of the next response. It is valid until the next call.
+    fn body(self: *LiveClient) ![]const u8 {
+        const end = while (true) {
+            if (std.mem.find(u8, self.got.items[self.off..], "\r\n\r\n")) |at| break self.off + at + 4;
+            try self.fill();
+        };
+        const head = self.got.items[self.off..end];
+        try std.testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200"));
+        const name = "content-length: ";
+        const at = std.mem.find(u8, head, name).? + name.len;
+        const len = try std.fmt.parseInt(usize, head[at..][0..std.mem.find(u8, head[at..], "\r\n").?], 10);
+        while (self.got.items.len < end + len) try self.fill();
+        self.off = end + len;
+        return self.got.items[end..][0..len];
+    }
+};
+
+fn pauseMs(ms: u32) void {
+    var ts: posix.timespec = .{ .sec = 0, .nsec = @as(i64, ms) * std.time.ns_per_ms };
+    _ = posix.system.nanosleep(&ts, null);
+}
+
+test "a custom handler sees Host on the benchmark targets" {
+    var live: LiveServer = undefined;
+    try live.start(false);
+    defer live.stop();
+    var client = try LiveClient.connect(live.port);
+    defer client.close();
+    try client.send("GET /plaintext HTTP/1.1\r\nHost: one.example\r\n\r\nGET /document HTTP/1.1\r\nHost: two.example\r\n\r\n");
+    try std.testing.expectEqualStrings("/plaintext host=one.example", try client.body());
+    try std.testing.expectEqualStrings("/document host=two.example", try client.body());
+}
+
+test "live-socket pipelining past a full output buffer answers every request in order" {
+    var live: LiveServer = undefined;
+    try live.start(false);
+    defer live.stop();
+    var client = try LiveClient.connect(live.port);
+    defer client.close();
+
+    const gpa = std.testing.allocator;
+    var reqs: std.ArrayList(u8) = .empty;
+    defer reqs.deinit(gpa);
+    for (0..300) |i| try reqs.print(gpa, "GET /item/{d} HTTP/1.1\r\nHost: a\r\n\r\n", .{i});
+    for (0..3) |i| try reqs.print(gpa, "GET /big HTTP/1.1\r\nHost: a\r\n\r\nGET /after/{d} HTTP/1.1\r\nHost: a\r\n\r\n", .{i});
+    try client.send(reqs.items);
+    pauseMs(20);
+
+    var want: [64]u8 = undefined;
+    for (0..300) |i| {
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "/item/{d} host=a", .{i}), try client.body());
+    }
+    for (0..3) |i| {
+        try std.testing.expect(std.mem.eql(u8, &live_body, try client.body()));
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "/after/{d} host=a", .{i}), try client.body());
+    }
+}
+
+test "live-socket slow TLS readers each get a whole body" {
+    var live: LiveServer = undefined;
+    try live.start(true);
+    defer live.stop();
+    var clients: [2]LiveClient = undefined;
+    clients[0] = try LiveClient.connectTls(live.port, 0x11);
+    defer clients[0].close();
+    clients[1] = try LiveClient.connectTls(live.port, 0x31);
+    defer clients[1].close();
+    for (&clients) |*client| try client.send("GET /big HTTP/1.1\r\nHost: a\r\n\r\nGET /after HTTP/1.1\r\nHost: a\r\n\r\n");
+    pauseMs(20);
+    // Take turns, so the server moves between the two sessions while both are blocked.
+    for (0..32) |_| for (&clients) |*client| try client.fill();
+    for (&clients) |*client| {
+        try std.testing.expect(std.mem.eql(u8, &live_body, try client.body()));
+        try std.testing.expectEqualStrings("/after host=a", try client.body());
+    }
+}
+
+test "live-socket echo to a slow reader is exact while another connection uploads" {
+    const gpa = std.testing.allocator;
+    const len = 1_000_000;
+    const upload = try gpa.alloc(u8, len);
+    defer gpa.free(upload);
+    const head = std.fmt.comptimePrint("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: {d}\r\n\r\n", .{len});
+
+    for ([_]bool{ false, true }) |tls| {
+        var live: LiveServer = undefined;
+        try live.start(tls);
+        defer live.stop();
+        var clients: [3]LiveClient = undefined;
+        var open: usize = 0;
+        defer for (clients[0..open]) |*client| client.close();
+        for (&clients, 0..) |*client, i| {
+            const seed: u8 = @intCast(0x11 + 2 * i);
+            client.* = if (tls) try LiveClient.connectTls(live.port, seed) else try LiveClient.connect(live.port);
+            open += 1;
+        }
+        for (&clients, 0..) |*client, i| {
+            for (upload, 0..) |*byte, at| byte.* = liveByte(at + i * 100);
+            try client.send(head);
+            try client.send(upload);
+            pauseMs(10);
+        }
+        for (&clients, 0..) |*client, i| {
+            for (upload, 0..) |*byte, at| byte.* = liveByte(at + i * 100);
+            try std.testing.expect(std.mem.eql(u8, upload, try client.body()));
+        }
+    }
 }

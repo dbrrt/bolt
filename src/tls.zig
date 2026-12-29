@@ -18,6 +18,11 @@ pub const Push = struct {
     alpn: Alpn = .http1,
 };
 
+/// Largest plaintext in one record, and largest record on the wire. RFC 8446, sections 5.1 and 5.2.
+pub const max_plain = 16384;
+const max_fragment = max_plain + 256;
+pub const max_record = 5 + max_fragment;
+
 const Stage = enum { hello, flight, open };
 
 /// TLS 1.3 on TCP. X25519, AES-128-GCM or ChaCha20-Poly1305, one certificate.
@@ -27,6 +32,8 @@ pub const Session = struct {
     identity: ?*const quic_tls.Identity = null,
     suite: quic_tls.Suite = .aes_128_gcm,
     alpn: Alpn = .http1,
+    /// Server: the client offered ALPN, so the answer carries it.
+    alpn_offered: bool = false,
     stage: Stage = .hello,
     x_secret: [32]u8 = [_]u8{0} ** 32,
     x_public: [32]u8 = [_]u8{0} ** 32,
@@ -49,7 +56,10 @@ pub const Session = struct {
     read_app: bool = false,
     write_app: bool = false,
     hs_keys: bool = false,
-    rec: [5120]u8 = undefined,
+    /// Start of a record whose end has not arrived. A record that does not fit in `rec` is kept in
+    /// `big`, which is allocated for the first one.
+    rec: [4608]u8 = undefined,
+    big: []u8 = &.{},
     rec_len: usize = 0,
     hs_acc: [3072]u8 = undefined,
     hs_len: usize = 0,
@@ -93,6 +103,12 @@ pub const Session = struct {
             .sid = random_bytes,
             .sid_len = 32,
         };
+    }
+
+    pub fn deinit(self: *Session) void {
+        if (self.big.len > 0) std.heap.page_allocator.free(self.big);
+        self.big = &.{};
+        self.rec_len = 0;
     }
 
     pub fn clientHello(self: *Session, out: []u8) Error!usize {
@@ -145,67 +161,86 @@ pub const Session = struct {
     /// Feed handshake or application records. Handshake output lands in `out`.
     /// Decrypted application data lands in `plain`.
     pub fn push(self: *Session, input: []const u8, out: []u8, plain: []u8) Error!Push {
-        if (self.rec_len + input.len > self.rec.len) return error.Protocol;
-        @memcpy(self.rec[self.rec_len..][0..input.len], input);
-        self.rec_len += input.len;
-        if (self.rec_len >= 5) {
-            const declared = std.mem.readInt(u16, self.rec[3..5], .big);
-            if (declared > 4500) return error.Protocol;
-        }
-        var written: usize = 0;
-        var plain_len: usize = 0;
-        while (self.fullRecord()) |rec_len| {
-            const ty = self.rec[0];
-            const frag_len = rec_len - 5;
-            var frag_buf: [4608]u8 = undefined;
-            if (frag_len > frag_buf.len) return error.Protocol;
-            @memcpy(frag_buf[0..frag_len], self.rec[5..rec_len]);
-            self.consumeRec(rec_len);
-            if (ty == 20) continue;
-            if (ty == 21) return error.Protocol;
-            if (ty == 22) {
-                try self.handshakePlain(frag_buf[0..frag_len], out, &written);
-                continue;
+        var got: Push = .{};
+        var rest = input;
+        while (rest.len > 0) {
+            if (self.rec_len == 0) {
+                if (try recordLen(rest)) |total| {
+                    if (rest.len >= total) {
+                        try self.onRecord(rest[0..total], out, plain, &got);
+                        rest = rest[total..];
+                        continue;
+                    }
+                }
             }
-            if (ty != 23) return error.Protocol;
-            var inner: [4608]u8 = undefined;
-            const n = try self.openRecord(frag_buf[0..frag_len], &inner);
-            const body = try stripInner(inner[0..n]);
-            if (body.ty == 22) {
-                try self.handshakePlain(body.data, out, &written);
-            } else if (body.ty == 23) {
-                if (plain_len + body.data.len > plain.len) return error.NoSpace;
-                @memcpy(plain[plain_len..][0..body.data.len], body.data);
-                plain_len += body.data.len;
-            } else return error.Protocol;
+            // A record in pieces: its header first, then as much as the header declares.
+            const total = try recordLen(self.hold()[0..self.rec_len]) orelse 5;
+            if (total > self.hold().len) try self.growHold();
+            const take = @min(total - self.rec_len, rest.len);
+            @memcpy(self.hold()[self.rec_len..][0..take], rest[0..take]);
+            self.rec_len += take;
+            rest = rest[take..];
+            const whole = try recordLen(self.hold()[0..self.rec_len]) orelse continue;
+            if (self.rec_len < whole) continue;
+            self.rec_len = 0;
+            try self.onRecord(self.hold()[0..whole], out, plain, &got);
         }
-        return .{
-            .written = written,
-            .plain_len = plain_len,
-            .ready = self.ready,
-            .alpn = self.alpn,
-        };
+        got.ready = self.ready;
+        got.alpn = self.alpn;
+        return got;
+    }
+
+    fn hold(self: *Session) []u8 {
+        return if (self.big.len > 0) self.big else &self.rec;
+    }
+
+    fn growHold(self: *Session) Error!void {
+        const big = std.heap.page_allocator.alloc(u8, max_record) catch return error.NoSpace;
+        @memcpy(big[0..self.rec_len], self.rec[0..self.rec_len]);
+        self.big = big;
+    }
+
+    fn onRecord(self: *Session, rec: []const u8, out: []u8, plain: []u8, got: *Push) Error!void {
+        const frag = rec[5..];
+        switch (rec[0]) {
+            20 => return,
+            22 => return self.handshakePlain(frag, out, &got.written),
+            23 => {},
+            else => return error.Protocol,
+        }
+        const room = plain[got.plain_len..];
+        if (frag.len > room.len + 16) return self.onLargeRecord(frag, out, room, got);
+        const n = try self.openRecord(frag, room);
+        const body = try stripInner(room[0..n]);
+        try self.onInner(body, out, got);
+        if (body.ty == 23) got.plain_len += body.data.len;
+    }
+
+    /// For a caller whose `plain` is smaller than the padded record.
+    fn onLargeRecord(self: *Session, frag: []const u8, out: []u8, room: []u8, got: *Push) Error!void {
+        var inner: [max_fragment]u8 = undefined;
+        const n = try self.openRecord(frag, &inner);
+        const body = try stripInner(inner[0..n]);
+        try self.onInner(body, out, got);
+        if (body.ty != 23) return;
+        if (body.data.len > room.len) return error.NoSpace;
+        @memcpy(room[0..body.data.len], body.data);
+        got.plain_len += body.data.len;
+    }
+
+    fn onInner(self: *Session, body: Inner, out: []u8, got: *Push) Error!void {
+        if (body.data.len > max_plain) return error.Protocol;
+        switch (body.ty) {
+            22 => try self.handshakePlain(body.data, out, &got.written),
+            23 => {},
+            else => return error.Protocol,
+        }
     }
 
     /// Encrypt application data. The handshake must be finished.
     pub fn seal(self: *Session, data: []const u8, out: []u8) Error!usize {
         if (!self.ready or !self.write_app) return error.Crypto;
         return self.writeApp(out, 23, data);
-    }
-
-    fn fullRecord(self: *const Session) ?usize {
-        if (self.rec_len < 5) return null;
-        const len = std.mem.readInt(u16, self.rec[3..5], .big);
-        if (len > 4500) return null;
-        const total = 5 + @as(usize, len);
-        if (self.rec_len < total) return null;
-        return total;
-    }
-
-    fn consumeRec(self: *Session, n: usize) void {
-        const rest = self.rec_len - n;
-        if (rest > 0) std.mem.copyForwards(u8, self.rec[0..rest], self.rec[n..self.rec_len]);
-        self.rec_len = rest;
     }
 
     fn handshakePlain(self: *Session, frag: []const u8, out: []u8, written: *usize) Error!void {
@@ -282,6 +317,7 @@ pub const Session = struct {
         }
         if (findExt(exts, 0x0010)) |alpn| {
             self.alpn = chooseAlpn(alpn) orelse return error.Crypto;
+            self.alpn_offered = true;
         } else self.alpn = .http1;
         self.append(msg);
         self.shared = std.crypto.dh.X25519.scalarmult(self.x_secret, self.peer_x) catch return error.Crypto;
@@ -329,7 +365,9 @@ pub const Session = struct {
             const eat = try f.startMsg(8);
             const alpn_at = f.n;
             try f.putU16(0);
-            if (self.alpn == .h2) {
+            if (!self.alpn_offered) {
+                // An extension the client did not send must not be answered.
+            } else if (self.alpn == .h2) {
                 try putExt(&f, 0x0010, &[_]u8{ 0x00, 0x03, 0x02, 'h', '2' });
             } else {
                 try putExt(&f, 0x0010, &[_]u8{ 0x00, 0x09, 0x08, 'h', 't', 't', 'p', '/', '1', '.', '1' });
@@ -565,16 +603,16 @@ pub const Session = struct {
     fn writeApp(self: *Session, out: []u8, inner_ty: u8, data: []const u8) Error!usize {
         const plain_len = data.len + 1;
         if (5 + plain_len + 16 > out.len) return error.NoSpace;
-        var plain: [4608]u8 = undefined;
-        if (plain_len > plain.len) return error.Protocol;
-        @memcpy(plain[0..data.len], data);
-        plain[data.len] = inner_ty;
+        if (data.len > max_plain) return error.Protocol;
+        const text = out[5 .. 5 + plain_len];
+        @memcpy(text[0..data.len], data);
+        text[data.len] = inner_ty;
         out[0] = 23;
         std.mem.writeInt(u16, out[1..3], 0x0303, .big);
         std.mem.writeInt(u16, out[3..5], @intCast(plain_len + 16), .big);
         const nonce = xorNonce(self.write_iv, self.write_seq);
         var tag: [16]u8 = undefined;
-        encrypt(self.suite, out[5 .. 5 + plain_len], &tag, plain[0..plain_len], out[0..5], nonce, self.write_key);
+        encrypt(self.suite, text, &tag, text, out[0..5], nonce, self.write_key);
         @memcpy(out[5 + plain_len ..][0..16], &tag);
         self.write_seq += 1;
         return 5 + plain_len + 16;
@@ -611,6 +649,15 @@ fn decrypt(suite: quic_tls.Suite, plain: []u8, cipher: []const u8, tag: [16]u8, 
     }
 }
 
+/// Length of the record that starts at `bytes`, or `null` when its header is not complete.
+fn recordLen(bytes: []const u8) Error!?usize {
+    if (bytes.len < 5) return null;
+    const len = std.mem.readInt(u16, bytes[3..5], .big);
+    const cap: usize = if (bytes[0] == 23) max_fragment else max_plain;
+    if (len > cap) return error.Protocol;
+    return 5 + @as(usize, len);
+}
+
 const Inner = struct { ty: u8, data: []u8 };
 
 fn stripInner(plain: []u8) Error!Inner {
@@ -632,7 +679,7 @@ fn xorNonce(iv: [12]u8, seq: u64) [12]u8 {
 fn writePlainRecord(out: []u8, ty: u8, data: []const u8) Error!usize {
     if (out.len < 5 + data.len) return error.NoSpace;
     out[0] = ty;
-    std.mem.writeInt(u16, out[1..3], 0x0301, .big);
+    std.mem.writeInt(u16, out[1..3], 0x0303, .big);
     std.mem.writeInt(u16, out[3..5], @intCast(data.len), .big);
     @memcpy(out[5..][0..data.len], data);
     return 5 + data.len;
@@ -921,4 +968,107 @@ test "tls key update lets later application data decrypt" {
     const sn = try client.seal("ping", &a);
     const got = try server.push(a[0..sn], &b, &plain);
     try std.testing.expectEqualStrings("ping", plain[0..got.plain_len]);
+}
+
+/// A client and a server session that have finished the handshake.
+fn finishedPair(id: *const quic_tls.Identity, server: *Session, client: *Session) !void {
+    server.* = try Session.initServer(id, [_]u8{0x11} ** 32, [_]u8{0x21} ** 32);
+    client.* = try Session.initClient([_]u8{0x31} ** 32, [_]u8{0x41} ** 32, .http1);
+    var a: [4096]u8 = undefined;
+    var b: [4096]u8 = undefined;
+    var plain: [256]u8 = undefined;
+    const hello_n = try client.clientHello(&a);
+    const flight = try server.push(a[0..hello_n], &b, &plain);
+    const back = try client.push(b[0..flight.written], &a, &plain);
+    _ = try server.push(a[0..back.written], &b, &plain);
+    try std.testing.expect(client.ready and server.ready);
+}
+
+test "every record of both flights carries version 0x0303" {
+    const id = try quic_tls.loadIdentity(@import("h3_fixture.zig").cert_pem, @import("h3_fixture.zig").key_pem);
+    var server = try Session.initServer(&id, [_]u8{0x11} ** 32, [_]u8{0x21} ** 32);
+    var client = try Session.initClient([_]u8{0x31} ** 32, [_]u8{0x41} ** 32, .http1);
+    var a: [4096]u8 = undefined;
+    var b: [4096]u8 = undefined;
+    var plain: [256]u8 = undefined;
+    const hello_n = try client.clientHello(&a);
+    const flight = try server.push(a[0..hello_n], &b, &plain);
+    for ([_][]const u8{ a[0..hello_n], b[0..flight.written] }) |bytes| {
+        var at: usize = 0;
+        while (at < bytes.len) {
+            try std.testing.expectEqualSlices(u8, &.{ 0x03, 0x03 }, bytes[at + 1 ..][0..2]);
+            at += (try recordLen(bytes[at..])).?;
+        }
+        try std.testing.expectEqual(bytes.len, at);
+    }
+}
+
+test "the largest legal record is read whole or in pieces, and one byte more fails" {
+    const id = try quic_tls.loadIdentity(@import("h3_fixture.zig").cert_pem, @import("h3_fixture.zig").key_pem);
+    const gpa = std.testing.allocator;
+    const sent = try gpa.alloc(u8, max_plain);
+    defer gpa.free(sent);
+    for (sent, 0..) |*byte, i| byte.* = @truncate(i *% 31);
+    const wire = try gpa.alloc(u8, max_record);
+    defer gpa.free(wire);
+    const plain = try gpa.alloc(u8, max_record);
+    defer gpa.free(plain);
+    var out: [512]u8 = undefined;
+
+    for ([_]usize{ max_record, 1000, 1 }) |piece| {
+        var server: Session = undefined;
+        var client: Session = undefined;
+        try finishedPair(&id, &server, &client);
+        defer server.deinit();
+        const n = try client.seal(sent, wire);
+        var got: usize = 0;
+        var at: usize = 0;
+        while (at < n) {
+            const take = @min(piece, n - at);
+            got += (try server.push(wire[at..][0..take], &out, plain[got..])).plain_len;
+            at += take;
+        }
+        try std.testing.expectEqualSlices(u8, sent, plain[0..got]);
+    }
+
+    var server: Session = undefined;
+    var client: Session = undefined;
+    try finishedPair(&id, &server, &client);
+    defer server.deinit();
+    // The header alone declares more than section 5.2 allows.
+    const over = [_]u8{ 23, 0x03, 0x03 } ++ std.mem.toBytes(std.mem.nativeToBig(u16, max_fragment + 1));
+    try std.testing.expectError(error.Protocol, server.push(&over, &out, plain));
+
+    // 16385 content bytes in a record whose length is legal.
+    try finishedPair(&id, &server, &client);
+    const inner = max_plain + 2;
+    @memset(wire[5..][0..inner], 'x');
+    wire[5 + inner - 1] = 23;
+    wire[0..3].* = .{ 23, 0x03, 0x03 };
+    std.mem.writeInt(u16, wire[3..5], inner + 16, .big);
+    var tag: [16]u8 = undefined;
+    encrypt(client.suite, wire[5..][0..inner], &tag, wire[5..][0..inner], wire[0..5], xorNonce(client.write_iv, client.write_seq), client.write_key);
+    @memcpy(wire[5 + inner ..][0..16], &tag);
+    try std.testing.expectError(error.Protocol, server.push(wire[0 .. 5 + inner + 16], &out, plain));
+}
+
+test "ALPN is answered only when the client offers it" {
+    const id = try quic_tls.loadIdentity(@import("h3_fixture.zig").cert_pem, @import("h3_fixture.zig").key_pem);
+    var client = try Session.initClient([_]u8{0x31} ** 32, [_]u8{0x41} ** 32, .http1);
+    var hello: [4096]u8 = undefined;
+    const hello_n = try client.clientHello(&hello);
+    var out: [4096]u8 = undefined;
+    var plain: [256]u8 = undefined;
+    var offered = try Session.initServer(&id, [_]u8{0x11} ** 32, [_]u8{0x21} ** 32);
+    const with = try offered.push(hello[0..hello_n], &out, &plain);
+    try std.testing.expect(offered.alpn_offered);
+
+    // Renumber the ALPN extension to one the server does not know.
+    const name = std.mem.find(u8, hello[0..hello_n], "http/1.1").?;
+    const kind = std.mem.findLast(u8, hello[0..name], &.{ 0x00, 0x10 }).?;
+    hello[kind..][0..2].* = .{ 0xfa, 0xfa };
+    var silent = try Session.initServer(&id, [_]u8{0x11} ** 32, [_]u8{0x21} ** 32);
+    const without = try silent.push(hello[0..hello_n], &out, &plain);
+    try std.testing.expect(!silent.alpn_offered);
+    try std.testing.expect(without.written < with.written);
 }

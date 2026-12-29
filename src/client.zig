@@ -100,6 +100,7 @@ pub const Client = struct {
             _ = posix.system.close(self.fd);
             self.fd = -1;
         }
+        if (self.session_live) self.session.deinit();
         self.session_live = false;
         self.h2_open = false;
         self.next_stream = 1;
@@ -159,6 +160,7 @@ pub const Client = struct {
                     self.session.ticket_nonce = self.ticket_nonce;
                 }
                 handshake(&stream, &self.session) catch |err| {
+                    self.session.deinit();
                     self.deinit();
                     return err;
                 };
@@ -224,7 +226,7 @@ const Stream = struct {
     fd: posix.fd_t,
     session: ?*tls.Session = null,
     timeout_ms: u64 = 0,
-    plain: [8192]u8 = undefined,
+    plain: [tls.max_record + 8192]u8 = undefined,
     plain_len: usize = 0,
     plain_off: usize = 0,
 
@@ -770,7 +772,7 @@ fn encodeH2Call(dst: []u8, call: Call) Error!usize {
     } else {
         n += hpack.writeLiteral(dst[n..], 2, "", method);
     }
-    n += hpack.writeIndexed(dst[n..], 6);
+    n += hpack.writeIndexed(dst[n..], if (call.protocol == .https) 7 else 6);
     n += hpack.writeLiteral(dst[n..], 4, "", call.target);
     var authority_buf: [280]u8 = undefined;
     const authority = try writeAuthority(&authority_buf, call.host, call.port);

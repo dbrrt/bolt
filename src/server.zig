@@ -30,7 +30,7 @@ pub const Backend = enum {
     io_uring,
 };
 
-/// Compact connection metadata (exactly 64 bytes = 1 cache line) separated from
+/// Compact connection metadata (72 bytes on 64-bit targets) separated from
 /// the 32 KiB I/O buffers so hot event loops stay in L1D cache.
 pub const ConnMeta = struct {
     fd: posix.fd_t = -1,
@@ -48,9 +48,20 @@ pub const ConnMeta = struct {
     pending: u8 = 0,
     /// io_uring: the connection is over but `pending` operations still hold the socket.
     closing: bool = false,
+    /// Requests or HTTP/2 output are held back until the waiting output has been sent.
+    output_full: bool = false,
+    /// kqueue: the read filter is disabled because `inputBlocked` was true.
+    read_paused: bool = false,
+    /// TLS: bytes at the start of `wbuf` that are already records.
+    sealed: u16 = 0,
 
     pub inline fn hasPendingWrite(self: *const ConnMeta) bool {
         return self.woff < self.wlen or self.has_ext_body;
+    }
+
+    /// Reads stop while this is true, so responses stay in order and the buffers bounded.
+    pub inline fn inputBlocked(self: *const ConnMeta) bool {
+        return self.output_full or self.has_ext_body;
     }
 };
 
@@ -64,6 +75,13 @@ pub const ConnBufs = struct {
 pub const ExtBody = struct {
     slice: []const u8 = "",
     off: usize = 0,
+    /// Set when `slice` is a copy that has to be freed.
+    owner: ?std.mem.Allocator = null,
+
+    pub fn drop(self: *ExtBody) void {
+        if (self.owner) |gpa| gpa.free(self.slice);
+        self.* = .{};
+    }
 };
 
 /// Growable per-worker connection slab. Preallocates `max_conns` (512) slots
@@ -106,7 +124,8 @@ pub const ConnSlab = struct {
     }
 
     pub fn deinit(self: *ConnSlab) void {
-        for (self.metas) |c| {
+        for (self.metas, self.exts) |c, *ext| {
+            ext.drop();
             if (c.extra_stream_buf) |eb| self.gpa.free(eb);
             if (c.fd >= 0) _ = posix.system.close(c.fd);
         }
@@ -369,8 +388,15 @@ pub fn monotonicMs() i64 {
     }
 }
 
+/// `zig build test` runs the suite once per backend and names the backend in the environment.
+pub fn testBackend() ?Backend {
+    if (!builtin.is_test) return null;
+    const name = std.c.getenv("BOLT_TEST_BACKEND") orelse return null;
+    return std.meta.stringToEnum(Backend, std.mem.span(name)) orelse @panic("unknown BOLT_TEST_BACKEND");
+}
+
 fn workerEntry(srv: *Server, worker_id: usize) void {
-    const chosen: Backend = switch (srv.backend) {
+    const chosen: Backend = switch (testBackend() orelse srv.backend) {
         .auto => switch (builtin.os.tag) {
             .macos => .kqueue,
             .linux => .io_uring,
@@ -607,6 +633,12 @@ pub fn dispatchToWorker(srv: *Server, target_worker: usize, cfd: posix.fd_t) boo
     return posix.errno(rc) == .SUCCESS and rc == 4;
 }
 
+/// Bytes a buffer for one whole request needs. Over TLS there is also room for one more record,
+/// since a record is decrypted only when all of it has arrived.
+pub fn streamCap(limits: conn_mod.Limits) usize {
+    return limits.max_head_len + limits.max_body_len + 64 + if (limits.tls) @as(usize, tls_mod.max_record) else 0;
+}
+
 /// Returns the active receive buffer for connection `c`, promoting from the
 /// 16 KiB `b.rbuf` to the worker's 1 MiB `stream_buf` when an incomplete body
 /// exceeds `read_cap`.
@@ -621,7 +653,7 @@ pub inline fn activeReadSlice(
 ) []u8 {
     if (c.using_worker_stream) return stream_buf;
     if (c.extra_stream_buf) |eb| return eb;
-    if (c.rlen < read_cap) return &b.rbuf;
+    if (c.rlen + tlsHeld(slot) < read_cap) return &b.rbuf;
 
     // Promote 16 KiB buffer to the worker's preallocated 1 MiB stream buffer
     if (stream_owner.* == null) {
@@ -631,11 +663,33 @@ pub inline fn activeReadSlice(
         return stream_buf;
     }
 
-    const cap = limits.max_head_len + limits.max_body_len + 64;
-    const eb = gpa.alloc(u8, cap) catch return &b.rbuf;
+    const eb = gpa.alloc(u8, streamCap(limits)) catch return &b.rbuf;
     @memcpy(eb[0..c.rlen], b.rbuf[0..c.rlen]);
     c.extra_stream_buf = eb;
     return eb;
+}
+
+/// How much can be read into `rslice`. The part of a TLS record that is already held becomes
+/// plaintext in the same buffer, so its room is left free.
+pub inline fn readSpace(slot: usize, c: *const ConnMeta, rslice: []const u8) usize {
+    return rslice.len -| c.rlen -| tlsHeld(slot);
+}
+
+/// Goes back to the 16 KiB buffer once what is left fits in it.
+pub fn demoteStream(
+    gpa: std.mem.Allocator,
+    slot: usize,
+    c: *ConnMeta,
+    b: *ConnBufs,
+    rslice: []const u8,
+    stream_owner: *?usize,
+) void {
+    if ((c.using_worker_stream or c.extra_stream_buf != null) and c.rlen <= read_cap) {
+        if (c.rlen > 0 and !c.close_after) {
+            @memcpy(b.rbuf[0..c.rlen], rslice[0..c.rlen]);
+        }
+        cleanupConnStream(gpa, slot, c, stream_owner);
+    }
 }
 
 pub inline fn cleanupConnStream(
@@ -659,42 +713,46 @@ pub inline fn cleanupConnStream(
 pub const Inbound = enum { http1, pending, close, http2 };
 
 const BufTx = struct {
-    fd: posix.fd_t,
+    slot: usize,
+    c: *ConnMeta,
     buf: []u8,
-    len: *usize,
-    off: *usize,
 
-    pub fn write(self: *BufTx, bytes: []const u8) error{ NoSpaceLeft, Closed }!void {
-        var rest = bytes;
-        const reserve: usize = if (tls_on) 128 else 0;
-        while (rest.len > 0) {
-            if (self.len.* + reserve >= self.buf.len) {
+    /// Returns how many bytes were taken. Fewer than all means the buffer and the socket are full.
+    pub fn put(self: *BufTx, bytes: []const u8) error{Closed}!usize {
+        const c = self.c;
+        const cap = if (tls_on) self.buf.len - tls_overhead else self.buf.len;
+        var off: usize = 0;
+        while (off < bytes.len) {
+            if (c.wlen >= cap) {
                 if (!self.flush()) return error.Closed;
+                if (c.wlen >= cap) break;
             }
-            const space = if (self.buf.len > self.len.* + reserve) self.buf.len - self.len.* - reserve else 0;
-            if (space == 0) return error.NoSpaceLeft;
-            const n = @min(space, rest.len);
-            @memcpy(self.buf[self.len.*..][0..n], rest[0..n]);
-            self.len.* += n;
-            rest = rest[n..];
+            const n = @min(cap - c.wlen, bytes.len - off);
+            @memcpy(self.buf[c.wlen..][0..n], bytes[off..][0..n]);
+            c.wlen += n;
+            off += n;
         }
+        return off;
     }
 
     fn flush(self: *BufTx) bool {
-        if (!sealOutgoing(self.buf, self.len)) return false;
-        while (self.off.* < self.len.*) {
-            const slice = self.buf[self.off.*..self.len.*];
-            const rc = posix.system.write(self.fd, slice.ptr, slice.len);
+        const c = self.c;
+        if (!sealOutgoing(self.slot, c, self.buf)) return false;
+        // A send in the ring, or one that found the socket full, comes first.
+        if (c.write_armed) return true;
+        while (c.woff < c.wlen) {
+            const slice = self.buf[c.woff..c.wlen];
+            const rc = posix.system.write(c.fd, slice.ptr, slice.len);
             switch (posix.errno(rc)) {
-                .SUCCESS => self.off.* += @intCast(rc),
+                .SUCCESS => c.woff += @intCast(rc),
                 .INTR => continue,
                 .AGAIN => return true,
                 else => return false,
             }
         }
-        self.off.* = 0;
-        self.len.* = 0;
-        tls_seal_from = 0;
+        c.woff = 0;
+        c.wlen = 0;
+        c.sealed = 0;
         return true;
     }
 };
@@ -716,7 +774,7 @@ pub fn createH2(gpa: std.mem.Allocator) ?*h2.Conn {
 
 pub fn destroyH2(gpa: std.mem.Allocator, slot: *?*h2.Conn) void {
     if (slot.*) |conn| {
-        if (conn.body_owned) gpa.free(conn.body_buf);
+        conn.deinit();
         slot.* = null;
         if (h2_spare_len < h2_spare.len) {
             h2_spare[h2_spare_len] = conn;
@@ -734,6 +792,17 @@ pub fn drainH2Spare(gpa: std.mem.Allocator) void {
     }
 }
 
+/// Plaintext bytes sealed into one TLS record.
+const tls_chunk = 4000;
+/// Bytes a record adds: header, inner content type and tag.
+const tls_record_extra = 22;
+/// Space left free in a write buffer so that all of it can still be sealed in place.
+const tls_overhead = 128;
+comptime {
+    std.debug.assert((write_cap / tls_chunk + 1) * tls_record_extra <= tls_overhead);
+    std.debug.assert(write_cap <= std.math.maxInt(u16));
+}
+
 const WsHold = struct {
     path: [256]u8 = undefined,
     len: u16 = 0,
@@ -745,18 +814,22 @@ threadlocal var tls_broken: bool = false;
 threadlocal var tls_id: ?*const quic_tls.Identity = null;
 threadlocal var tls_gpa: std.mem.Allocator = std.heap.page_allocator;
 threadlocal var tls_table: []?*tls_mod.Session = &.{};
-threadlocal var tls_index: ?usize = null;
-threadlocal var tls_seal_from: usize = 0;
+/// Decrypted data of the read being processed.
+threadlocal var tls_plain: []u8 = &.{};
 threadlocal var ws_table: []WsHold = &.{};
 threadlocal var ws_gpa: std.mem.Allocator = std.heap.page_allocator;
 
 /// Allocate the per-worker TLS table. Call once at worker start when `Limits.tls` is set.
-pub fn armTls(gpa: std.mem.Allocator, identity: *const quic_tls.Identity) void {
+pub fn armTls(gpa: std.mem.Allocator, identity: *const quic_tls.Identity, limits: conn_mod.Limits) void {
     tls_on = true;
     tls_id = identity;
     tls_gpa = gpa;
     tls_broken = false;
     if (tls_table.len != 0) return;
+    tls_plain = gpa.alloc(u8, streamCap(limits)) catch {
+        tls_broken = true;
+        return;
+    };
     tls_table = gpa.alloc(?*tls_mod.Session, max_dynamic_conns) catch {
         tls_broken = true;
         return;
@@ -768,13 +841,13 @@ pub fn disarmTls() void {
     for (tls_table) |*slot| dropTlsPtr(slot);
     if (tls_table.len != 0) tls_gpa.free(tls_table);
     tls_table = &.{};
+    if (tls_plain.len != 0) tls_gpa.free(tls_plain);
+    tls_plain = &.{};
     if (ws_table.len != 0) ws_gpa.free(ws_table);
     ws_table = &.{};
     tls_on = false;
     tls_broken = false;
     tls_id = null;
-    tls_index = null;
-    tls_seal_from = 0;
 }
 
 pub fn dropTls(slot: usize) void {
@@ -784,6 +857,7 @@ pub fn dropTls(slot: usize) void {
 
 fn dropTlsPtr(slot: *?*tls_mod.Session) void {
     if (slot.*) |session| {
+        session.deinit();
         tls_gpa.destroy(session);
         slot.* = null;
     }
@@ -806,13 +880,15 @@ pub fn swapSide(a: usize, b: usize) void {
     }
 }
 
-pub fn noteTlsSlot(slot: usize) void {
-    tls_index = slot;
-}
-
 fn sessionAt(slot: usize) ?*tls_mod.Session {
     if (slot >= tls_table.len) return null;
     return tls_table[slot];
+}
+
+inline fn tlsHeld(slot: usize) usize {
+    if (!tls_on) return 0;
+    const session = sessionAt(slot) orelse return 0;
+    return session.rec_len;
 }
 
 fn ensureTls(slot: usize) ?*tls_mod.Session {
@@ -832,11 +908,10 @@ fn ensureTls(slot: usize) ?*tls_mod.Session {
 }
 
 /// Decrypt ciphertext that was appended at `plain_at`. Handshake records are appended to `wbuf`.
-pub fn tlsUnwrap(slot: usize, rbuf: []u8, rlen: *usize, plain_at: usize, wbuf: []u8, wlen: *usize) bool {
-    tls_index = slot;
+pub fn tlsUnwrap(slot: usize, c: *ConnMeta, rbuf: []u8, plain_at: usize, wbuf: []u8) bool {
     if (!tls_on) return true;
-    if (tls_broken or plain_at > rlen.*) return false;
-    const cipher_len = rlen.* - plain_at;
+    if (tls_broken or plain_at > c.rlen) return false;
+    const cipher_len = c.rlen - plain_at;
     var session = sessionAt(slot);
     if (session == null) {
         if (cipher_len == 0) return true;
@@ -844,44 +919,59 @@ pub fn tlsUnwrap(slot: usize, rbuf: []u8, rlen: *usize, plain_at: usize, wbuf: [
         session = ensureTls(slot);
         if (session == null) return false;
     }
-    var plain: [read_cap]u8 = undefined;
-    const pushed = session.?.push(rbuf[plain_at..][0..cipher_len], wbuf[wlen.*..], &plain) catch return false;
-    wlen.* += pushed.written;
-    tls_seal_from = wlen.*;
+    const pushed = session.?.push(rbuf[plain_at..][0..cipher_len], wbuf[c.wlen..], tls_plain) catch return false;
+    if (pushed.plain_len > rbuf.len - plain_at) return false;
+    c.wlen += pushed.written;
+    c.sealed = @intCast(c.wlen);
     if (pushed.plain_len > 0) {
-        @memcpy(rbuf[plain_at..][0..pushed.plain_len], plain[0..pushed.plain_len]);
+        @memcpy(rbuf[plain_at..][0..pushed.plain_len], tls_plain[0..pushed.plain_len]);
     }
-    rlen.* = plain_at + pushed.plain_len;
+    c.rlen = plain_at + pushed.plain_len;
     return true;
 }
 
-pub fn sealOutgoing(buf: []u8, len: *usize) bool {
+/// Turn the plaintext at the end of `buf` into TLS records, in place.
+pub fn sealOutgoing(slot: usize, c: *ConnMeta, buf: []u8) bool {
     if (!tls_on) return true;
-    const idx = tls_index orelse return true;
-    const session = sessionAt(idx) orelse return true;
+    const session = sessionAt(slot) orelse return true;
     if (!session.ready or !session.write_app) return true;
-    if (tls_seal_from >= len.*) return true;
-    const nplain = len.* - tls_seal_from;
+    if (c.sealed >= c.wlen) return true;
+    const nplain = c.wlen - c.sealed;
     var copy: [write_cap]u8 = undefined;
     if (nplain > copy.len) return false;
-    @memcpy(copy[0..nplain], buf[tls_seal_from..][0..nplain]);
-    var out_pos = tls_seal_from;
+    @memcpy(copy[0..nplain], buf[c.sealed..][0..nplain]);
+    var out_pos: usize = c.sealed;
     var in_pos: usize = 0;
     while (in_pos < nplain) {
-        const take = @min(@as(usize, 4000), nplain - in_pos);
+        const take = @min(@as(usize, tls_chunk), nplain - in_pos);
         if (out_pos >= buf.len) return false;
         const n = session.seal(copy[in_pos..][0..take], buf[out_pos..]) catch return false;
         out_pos += n;
         in_pos += take;
     }
-    len.* = out_pos;
-    tls_seal_from = out_pos;
+    c.wlen = out_pos;
+    c.sealed = @intCast(out_pos);
     return true;
 }
 
-fn bumpTlsPhase(phase: *u8) void {
-    const idx = tls_index orelse return;
-    const session = sessionAt(idx) orelse return;
+/// Fill the empty write buffer with records made from the next part of the external body. A record
+/// stays there until the socket has taken all of it, since its sequence number cannot be used again.
+fn sealExt(slot: usize, c: *ConnMeta, wbuf: []u8, ext: *ExtBody) bool {
+    const session = sessionAt(slot) orelse return false;
+    var pos: usize = 0;
+    while (ext.off < ext.slice.len and wbuf.len - pos > tls_record_extra) {
+        const take = @min(tls_chunk, ext.slice.len - ext.off, wbuf.len - pos - tls_record_extra);
+        pos += session.seal(ext.slice[ext.off..][0..take], wbuf[pos..]) catch return false;
+        ext.off += take;
+    }
+    c.woff = 0;
+    c.wlen = pos;
+    c.sealed = @intCast(pos);
+    return true;
+}
+
+fn bumpTlsPhase(slot: usize, phase: *u8) void {
+    const session = sessionAt(slot) orelse return;
     if (!session.ready) return;
     if (phase.* == 1) phase.* = 4 else if (phase.* == 2) phase.* = 5;
 }
@@ -915,6 +1005,7 @@ pub fn pumpWebSocket(slot: usize, rbuf: []u8, rlen: *usize, wbuf: []u8, wlen: *u
 /// protocol; the HTTP/2 preface is still the first decrypted application data.
 pub fn classifyAndMaybeH2(
     gpa: std.mem.Allocator,
+    slot: usize,
     phase: *u8,
     h2_slot: *?*h2.Conn,
     c: *ConnMeta,
@@ -937,21 +1028,23 @@ pub fn classifyAndMaybeH2(
             },
             .http1 => {
                 phase.* = 1;
-                bumpTlsPhase(phase);
+                bumpTlsPhase(slot, phase);
                 return .http1;
             },
             .http2 => {
                 const conn = createH2(gpa) orelse return .close;
                 conn.* = h2.Conn.init(limits, handler, &.{});
                 conn.gpa = gpa;
+                conn.out_gpa = gpa;
+                conn.tls = tls_on;
                 h2_slot.* = conn;
                 phase.* = 2;
-                bumpTlsPhase(phase);
+                bumpTlsPhase(slot, phase);
             },
         }
     }
     const conn = h2_slot.* orelse return .close;
-    var tx = BufTx{ .fd = c.fd, .buf = wbuf, .len = &c.wlen, .off = &c.woff };
+    var tx = BufTx{ .slot = slot, .c = c, .buf = wbuf };
     if ((phase.* == 2 or phase.* == 5) and conn.preface_got == 0) {
         conn.start(&tx) catch {
             c.close_after = true;
@@ -965,6 +1058,7 @@ pub fn classifyAndMaybeH2(
             return if (c.wlen > c.woff) .http2 else .close;
         };
         if (fast) {
+            c.output_full = conn.backlogged();
             if (conn.closed) c.close_after = true;
             if (c.close_after and c.wlen == c.woff) return .close;
             return .http2;
@@ -976,9 +1070,25 @@ pub fn classifyAndMaybeH2(
         };
         c.rlen = 0;
     }
+    c.output_full = conn.backlogged();
     if (conn.closed) c.close_after = true;
     if (c.close_after and c.wlen == c.woff) return .close;
     return .http2;
+}
+
+/// Serve a cleartext HTTP/2 connection straight from its socket.
+pub fn blastH2(slot: usize, c: *ConnMeta, b: *ConnBufs, conn: *h2.Conn) bool {
+    if (c.inputBlocked()) return true;
+    if (!conn.blast(c.fd)) return false;
+    return !conn.backlogged() or resumeH2(slot, c, &b.wbuf, conn);
+}
+
+fn resumeH2(slot: usize, c: *ConnMeta, wbuf: []u8, conn: *h2.Conn) bool {
+    var tx = BufTx{ .slot = slot, .c = c, .buf = wbuf };
+    conn.resumeOutput(&tx) catch return false;
+    c.output_full = conn.backlogged();
+    if (conn.closed) c.close_after = true;
+    return sealOutgoing(slot, c, wbuf);
 }
 
 /// Reads available socket bytes into the connection's active receive buffer
@@ -999,15 +1109,17 @@ pub inline fn readAndProcessConn(
     phase: *u8,
     h2_slot: *?*h2.Conn,
 ) bool {
+    if (c.inputBlocked()) return true;
     var dead = false;
     const plain_at = c.rlen;
     var rslice = activeReadSlice(gpa, slot, c, b, stream_buf, stream_owner, limits);
     while (true) {
-        if (c.rlen >= rslice.len) {
+        var space = readSpace(slot, c, rslice);
+        if (space == 0) {
             rslice = activeReadSlice(gpa, slot, c, b, stream_buf, stream_owner, limits);
-            if (c.rlen >= rslice.len) break;
+            space = readSpace(slot, c, rslice);
+            if (space == 0) break;
         }
-        const space = rslice.len - c.rlen;
         const rc = posix.system.read(c.fd, rslice[c.rlen..].ptr, space);
         switch (posix.errno(rc)) {
             .SUCCESS => {
@@ -1028,15 +1140,15 @@ pub inline fn readAndProcessConn(
         }
     }
 
-    if (!tlsUnwrap(slot, rslice, &c.rlen, plain_at, &b.wbuf, &c.wlen)) return false;
+    if (!tlsUnwrap(slot, c, rslice, plain_at, &b.wbuf)) return false;
     if (phase.* == 6) {
         if (!pumpWebSocket(slot, rslice, &c.rlen, &b.wbuf, &c.wlen, handler)) c.close_after = true;
-        if (!sealOutgoing(&b.wbuf, &c.wlen)) return false;
+        if (!sealOutgoing(slot, c, &b.wbuf)) return false;
         return !dead and !c.close_after;
     }
 
     if (!dead or c.rlen > 0) {
-        switch (classifyAndMaybeH2(gpa, phase, h2_slot, c, &b.wbuf, rslice, limits, handler, body_buf)) {
+        switch (classifyAndMaybeH2(gpa, slot, phase, h2_slot, c, &b.wbuf, rslice, limits, handler, body_buf)) {
             .pending => return !dead,
             .close => {
                 destroyH2(gpa, h2_slot);
@@ -1049,17 +1161,46 @@ pub inline fn readAndProcessConn(
                     phase.* = 0;
                     return false;
                 }
+                demoteStream(gpa, slot, c, b, rslice, stream_owner);
                 return true;
             },
             .http1 => {},
         }
     } else return false;
 
+    processHttp1(gpa, slot, c, b, ext, rslice, body_buf, stream_owner, limits, handler, use_fast, phase);
+    if (!sealOutgoing(slot, c, &b.wbuf)) return false;
+    return !dead;
+}
+
+/// Answers the HTTP/1.1 requests in `rslice`, as far as there is room for the responses. Sets
+/// `output_full` when requests are left that have to wait for the output to be sent.
+pub fn processHttp1(
+    gpa: std.mem.Allocator,
+    slot: usize,
+    c: *ConnMeta,
+    b: *ConnBufs,
+    ext: *ExtBody,
+    rslice: []u8,
+    body_buf: []u8,
+    stream_owner: *?usize,
+    limits: conn_mod.Limits,
+    handler: conn_mod.Handler,
+    use_fast: bool,
+    phase: *u8,
+) void {
+    const cap: usize = if (tls_on) write_cap - tls_overhead else write_cap;
+    if (c.wlen >= cap) {
+        c.output_full = c.rlen > 0;
+        return;
+    }
     var ext_body: []const u8 = "";
-    const step = conn_mod.processBuffer(
+    var ext_owned = false;
+    const step = conn_mod.processBufferAlloc(
+        gpa,
         rslice,
         &c.rlen,
-        &b.wbuf,
+        b.wbuf[0..cap],
         &c.wlen,
         body_buf,
         limits,
@@ -1067,7 +1208,9 @@ pub inline fn readAndProcessConn(
         use_fast,
         &c.sent_continue,
         &ext_body,
+        &ext_owned,
     );
+    c.output_full = step.output_full;
     if (!step.keep_open) c.close_after = true;
     if (step.websocket) {
         if (conn_mod.takeWebSocket()) |path| adoptWs(gpa, slot, path);
@@ -1075,62 +1218,82 @@ pub inline fn readAndProcessConn(
         if (c.rlen > 0 and !pumpWebSocket(slot, rslice, &c.rlen, &b.wbuf, &c.wlen, handler)) c.close_after = true;
     }
     if (ext_body.len > 0) {
-        ext.slice = ext_body;
-        ext.off = 0;
+        ext.* = .{ .slice = ext_body, .owner = if (ext_owned) gpa else null };
         c.has_ext_body = true;
     }
 
-    // If the large message finished or left <= read_cap bytes, demote back to b.rbuf
-    if ((c.using_worker_stream or c.extra_stream_buf != null) and c.rlen <= read_cap) {
-        if (c.rlen > 0 and !c.close_after) {
-            @memcpy(b.rbuf[0..c.rlen], rslice[0..c.rlen]);
-        }
-        cleanupConnStream(gpa, slot, c, stream_owner);
-    }
-
-    if (!sealOutgoing(&b.wbuf, &c.wlen)) return false;
-    return !dead;
+    demoteStream(gpa, slot, c, b, rslice, stream_owner);
 }
 
-pub fn flushWrites(c: *ConnMeta, wbuf: *[write_cap]u8, ext: *ExtBody) bool {
-    if (!sealOutgoing(wbuf, &c.wlen)) return false;
-    if (!c.has_ext_body) {
-        while (c.woff < c.wlen) {
-            const slice = wbuf[c.woff..c.wlen];
-            const rc = posix.system.write(c.fd, slice.ptr, slice.len);
-            switch (posix.errno(rc)) {
-                .SUCCESS => {
-                    c.woff += @intCast(rc);
-                },
-                .INTR => continue,
-                .AGAIN => return true,
-                else => return false,
-            }
+/// Sends the waiting output. Each time that empties the buffers, the requests or HTTP/2 frames held
+/// back by `output_full` are next. Returns `false` if the connection is broken.
+pub fn flushAndResume(
+    gpa: std.mem.Allocator,
+    slot: usize,
+    c: *ConnMeta,
+    b: *ConnBufs,
+    ext: *ExtBody,
+    body_buf: []u8,
+    stream_buf: []u8,
+    stream_owner: *?usize,
+    limits: conn_mod.Limits,
+    handler: conn_mod.Handler,
+    use_fast: bool,
+    phase: *u8,
+    h2_conn: ?*h2.Conn,
+) bool {
+    while (true) {
+        if (!flushWrites(slot, c, &b.wbuf, ext)) return false;
+        if (c.hasPendingWrite()) {
+            // HTTP/2 reads wait for the socket too, since its input produces output.
+            if (h2_conn != null) c.output_full = true;
+            return true;
         }
-        c.woff = 0;
-        c.wlen = 0;
-        tls_seal_from = 0;
-        return true;
+        if (!c.output_full) return true;
+        if (h2_conn) |conn| {
+            if (!resumeH2(slot, c, &b.wbuf, conn)) return false;
+            continue;
+        }
+        const rslice = activeReadSlice(gpa, slot, c, b, stream_buf, stream_owner, limits);
+        processHttp1(gpa, slot, c, b, ext, rslice, body_buf, stream_owner, limits, handler, use_fast, phase);
     }
+}
 
-    if (tls_on) {
-        while (c.woff < c.wlen) {
-            const slice = wbuf[c.woff..c.wlen];
-            const rc = posix.system.write(c.fd, slice.ptr, slice.len);
-            switch (posix.errno(rc)) {
-                .SUCCESS => c.woff += @intCast(rc),
-                .INTR => continue,
-                .AGAIN => return true,
-                else => return false,
+/// The next bytes to send, or `null` if they could not be sealed.
+pub fn nextOutput(slot: usize, c: *ConnMeta, wbuf: *[write_cap]u8, ext: *ExtBody) ?[]const u8 {
+    if (c.woff >= c.wlen and tls_on and ext.off < ext.slice.len) {
+        if (!sealExt(slot, c, wbuf, ext)) return null;
+    }
+    if (c.woff < c.wlen) return wbuf[c.woff..c.wlen];
+    return ext.slice[ext.off..];
+}
+
+pub fn outputSent(c: *ConnMeta, ext: *ExtBody) void {
+    c.woff = 0;
+    c.wlen = 0;
+    c.sealed = 0;
+    ext.drop();
+    c.has_ext_body = false;
+}
+
+pub fn flushWrites(slot: usize, c: *ConnMeta, wbuf: *[write_cap]u8, ext: *ExtBody) bool {
+    if (!sealOutgoing(slot, c, wbuf)) return false;
+    if (!c.has_ext_body or tls_on) {
+        while (true) {
+            while (c.woff < c.wlen) {
+                const slice = wbuf[c.woff..c.wlen];
+                const rc = posix.system.write(c.fd, slice.ptr, slice.len);
+                switch (posix.errno(rc)) {
+                    .SUCCESS => c.woff += @intCast(rc),
+                    .INTR => continue,
+                    .AGAIN => return true,
+                    else => return false,
+                }
             }
+            if (!c.has_ext_body or ext.off >= ext.slice.len) break;
+            if (!sealExt(slot, c, wbuf, ext)) return false;
         }
-        if (!writeSealedExt(c, ext)) return false;
-        c.woff = 0;
-        c.wlen = 0;
-        tls_seal_from = 0;
-        ext.slice = "";
-        ext.off = 0;
-        c.has_ext_body = false;
+        outputSent(c, ext);
         return true;
     }
 
@@ -1166,34 +1329,7 @@ pub fn flushWrites(c: *ConnMeta, wbuf: *[write_cap]u8, ext: *ExtBody) bool {
             else => return false,
         }
     }
-    c.woff = 0;
-    c.wlen = 0;
-    tls_seal_from = 0;
-    ext.slice = "";
-    ext.off = 0;
-    c.has_ext_body = false;
-    return true;
-}
-
-fn writeSealedExt(c: *ConnMeta, ext: *ExtBody) bool {
-    const idx = tls_index orelse return false;
-    const session = sessionAt(idx) orelse return false;
-    var rec: [4096]u8 = undefined;
-    while (ext.off < ext.slice.len) {
-        const take = @min(@as(usize, 4000), ext.slice.len - ext.off);
-        const n = session.seal(ext.slice[ext.off..][0..take], &rec) catch return false;
-        var sent: usize = 0;
-        while (sent < n) {
-            const rc = posix.system.write(c.fd, rec[sent..].ptr, n - sent);
-            switch (posix.errno(rc)) {
-                .SUCCESS => sent += @intCast(rc),
-                .INTR => continue,
-                .AGAIN => return sent == 0,
-                else => return false,
-            }
-        }
-        ext.off += take;
-    }
+    outputSent(c, ext);
     return true;
 }
 

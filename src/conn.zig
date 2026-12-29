@@ -155,10 +155,16 @@ const get_document_w0: u64 = @bitCast([8]u8{ 'G', 'E', 'T', ' ', '/', 'd', 'o', 
 const get_document_w1: u64 = @bitCast([8]u8{ 'u', 'm', 'e', 'n', 't', ' ', 'H', 'T' });
 const get_document_w2: u64 = @bitCast([8]u8{ 'T', 'P', '/', '1', '.', '1', '\r', '\n' });
 
+/// Free bytes the write buffer must have before another handler runs in the same batch.
+const response_reserve = 4096;
+
 /// Processes a stream of raw client bytes inside `rbuf[0..*rlen]` and appends
 /// responses into `wbuf[0..*wlen]`, returning `(keep_connection_open, need_more_bytes, ext_body)`.
 /// When a response body is too large to fit in `wbuf`, its headers are written
 /// into `wbuf` and `ext_body` returns the zero-copy body slice for `writev`.
+/// `output_full` means requests are left in `rbuf` and must be processed again once `wbuf` and
+/// `ext_body` have been sent.
+/// Send `ext_body` before `rbuf` or `body_buf` is used again. `processBufferAlloc` lifts that limit.
 pub fn processBuffer(
     rbuf: []u8,
     rlen: *usize,
@@ -170,8 +176,38 @@ pub fn processBuffer(
     use_fast_routes: bool,
     sent_continue: *bool,
     ext_body_out: *[]const u8,
-) struct { keep_open: bool, need_more: bool, websocket: bool } {
+) Step {
+    var owned = false;
+    return processBufferAlloc(null, rbuf, rlen, wbuf, wlen, body_buf, limits, handler, use_fast_routes, sent_continue, ext_body_out, &owned);
+}
+
+pub const Step = struct { keep_open: bool, need_more: bool, websocket: bool, output_full: bool };
+
+fn pointsInto(part: []const u8, whole: []const u8) bool {
+    const at = @intFromPtr(part.ptr);
+    const start = @intFromPtr(whole.ptr);
+    return part.len > 0 and at < start + whole.len and at + part.len > start;
+}
+
+/// `processBuffer` for a caller that keeps `ext_body` across reads. A body inside connection memory,
+/// and a chunked response, are serialized into memory from `gpa`. `ext_owned` is then true and the
+/// caller frees `ext_body`.
+pub fn processBufferAlloc(
+    gpa: ?std.mem.Allocator,
+    rbuf: []u8,
+    rlen: *usize,
+    wbuf: []u8,
+    wlen: *usize,
+    body_buf: []u8,
+    limits: Limits,
+    handler: Handler,
+    use_fast_routes: bool,
+    sent_continue: *bool,
+    ext_body_out: *[]const u8,
+    ext_owned: *bool,
+) Step {
     var cursor: usize = 0;
+    var output_full = false;
     var keep_open = true;
     var websocket = false;
     var scratch_resp_body: [512]u8 = undefined;
@@ -180,7 +216,7 @@ pub fn processBuffer(
         const unread = rbuf[cursor..rlen.*];
 
         // Word-wide u64 inline fast path for canonical keep-alive GET requests
-        if (unread.len >= 32) {
+        if (use_fast_routes and unread.len >= 32) {
             const w0 = std.mem.readInt(u64, unread[0..8], .native);
             const w1 = std.mem.readInt(u64, unread[8..16], .native);
             const w2 = std.mem.readInt(u64, unread[16..24], .native);
@@ -189,25 +225,12 @@ pub fn processBuffer(
                 if (matchSimpleHostHeader(unread[25..])) |hdr_len| {
                     const head_len = 25 + hdr_len;
                     if (head_len <= limits.max_head_len) {
-                        if (use_fast_routes) {
-                            if (wlen.* + plaintext_response_wire.len > wbuf.len) break;
-                            @memcpy(wbuf[wlen.*..][0..plaintext_response_wire.len], plaintext_response_wire);
-                            wlen.* += plaintext_response_wire.len;
-                        } else {
-                            const req: Request = .{
-                                .method = .GET,
-                                .target = "/plaintext",
-                                .version = .http_1_1,
-                                .headers = &.{},
-                                .body = "",
-                                .keep_alive = true,
-                            };
-                            if (!invokeHandler(&req, wbuf, wlen, handler)) {
-                                keep_open = false;
-                                cursor = rlen.*;
-                                break;
-                            }
+                        if (wlen.* + plaintext_response_wire.len > wbuf.len) {
+                            output_full = true;
+                            break;
                         }
+                        @memcpy(wbuf[wlen.*..][0..plaintext_response_wire.len], plaintext_response_wire);
+                        wlen.* += plaintext_response_wire.len;
                         cursor += head_len;
                         sent_continue.* = false;
                         continue;
@@ -217,24 +240,11 @@ pub fn processBuffer(
                 if (matchSimpleHostHeader(unread[24..])) |hdr_len| {
                     const head_len = 24 + hdr_len;
                     if (head_len <= limits.max_head_len) {
-                        if (use_fast_routes) {
-                            if (wlen.* + 128 > wbuf.len) break;
-                            wlen.* += writeFastDocumentResponse(wbuf[wlen.*..]);
-                        } else {
-                            const req: Request = .{
-                                .method = .GET,
-                                .target = "/document",
-                                .version = .http_1_1,
-                                .headers = &.{},
-                                .body = "",
-                                .keep_alive = true,
-                            };
-                            if (!invokeHandler(&req, wbuf, wlen, handler)) {
-                                keep_open = false;
-                                cursor = rlen.*;
-                                break;
-                            }
+                        if (wlen.* + 128 > wbuf.len) {
+                            output_full = true;
+                            break;
                         }
+                        wlen.* += writeFastDocumentResponse(wbuf[wlen.*..]);
                         cursor += head_len;
                         sent_continue.* = false;
                         continue;
@@ -243,54 +253,31 @@ pub fn processBuffer(
             }
         }
 
-        switch (parse.parseHeadEx(unread, limits.max_head_len, limits.max_body_len, limits.allow_extended_methods)) {
+        // Leave room for an ordinary response before the handler runs, so it runs once per request.
+        if (wlen.* > 0 and wbuf.len - wlen.* < @min(response_reserve, wbuf.len / 4)) {
+            output_full = true;
+            break;
+        }
+
+        switch (parse.parseHeadEx(unread, limits.max_head_len, limits.max_body_len, limits.allow_extended_methods, use_fast_routes)) {
             .incomplete => break,
+            // Only returned when `use_fast_routes` is set.
             .fast_plaintext => |fp| {
-                if (use_fast_routes) {
-                    if (wlen.* + plaintext_response_wire.len > wbuf.len) break;
-                    @memcpy(wbuf[wlen.*..][0..plaintext_response_wire.len], plaintext_response_wire);
-                    wlen.* += plaintext_response_wire.len;
-                    cursor += fp.head_len;
-                    sent_continue.* = false;
-                    continue;
-                }
-                const req: Request = .{
-                    .method = .GET,
-                    .target = "/plaintext",
-                    .version = .http_1_1,
-                    .headers = &.{},
-                    .body = "",
-                    .keep_alive = true,
-                };
-                if (!invokeHandler(&req, wbuf, wlen, handler)) {
-                    keep_open = false;
-                    cursor = rlen.*;
+                if (wlen.* + plaintext_response_wire.len > wbuf.len) {
+                    output_full = true;
                     break;
                 }
+                @memcpy(wbuf[wlen.*..][0..plaintext_response_wire.len], plaintext_response_wire);
+                wlen.* += plaintext_response_wire.len;
                 cursor += fp.head_len;
                 sent_continue.* = false;
             },
             .fast_document => |fd| {
-                if (use_fast_routes) {
-                    if (wlen.* + 128 > wbuf.len) break;
-                    wlen.* += writeFastDocumentResponse(wbuf[wlen.*..]);
-                    cursor += fd.head_len;
-                    sent_continue.* = false;
-                    continue;
-                }
-                const req: Request = .{
-                    .method = .GET,
-                    .target = "/document",
-                    .version = .http_1_1,
-                    .headers = &.{},
-                    .body = "",
-                    .keep_alive = true,
-                };
-                if (!invokeHandler(&req, wbuf, wlen, handler)) {
-                    keep_open = false;
-                    cursor = rlen.*;
+                if (wlen.* + 128 > wbuf.len) {
+                    output_full = true;
                     break;
                 }
+                wlen.* += writeFastDocumentResponse(wbuf[wlen.*..]);
                 cursor += fd.head_len;
                 sent_continue.* = false;
             },
@@ -426,6 +413,24 @@ pub fn processBuffer(
                         cursor = rlen.*;
                         break;
                     }
+                } else if (resp.chunked or (gpa != null and
+                    (pointsInto(resp.body, rbuf) or pointsInto(resp.body, body_buf) or pointsInto(resp.body, &scratch_resp_body))))
+                {
+                    const whole = if (gpa) |a| response_mod.serializeAlloc(a, &resp, req.method == .HEAD, req.keep_alive) else null;
+                    ext_body_out.* = whole orelse {
+                        keep_open = false;
+                        cursor = rlen.*;
+                        break;
+                    };
+                    ext_owned.* = true;
+                    cursor += total_consumed;
+                    sent_continue.* = false;
+                    if (!req.keep_alive or resp.close) {
+                        keep_open = false;
+                        cursor = rlen.*;
+                    }
+                    output_full = true;
+                    break;
                 } else {
                     // Fallback to zero-copy vectored body when body exceeds wbuf space
                     const hdr_bytes = response_mod.serializeResponseHead(
@@ -447,6 +452,7 @@ pub fn processBuffer(
                         keep_open = false;
                         cursor = rlen.*;
                     }
+                    output_full = true;
                     break;
                 }
             },
@@ -461,7 +467,7 @@ pub fn processBuffer(
         rlen.* = remain;
     }
 
-    return .{ .keep_open = keep_open, .need_more = keep_open and rlen.* < rbuf.len, .websocket = websocket };
+    return .{ .keep_open = keep_open, .need_more = keep_open and rlen.* < rbuf.len, .websocket = websocket, .output_full = output_full and keep_open and rlen.* > 0 };
 }
 
 threadlocal var pending_ws_path: [256]u8 = undefined;
@@ -560,22 +566,6 @@ fn parseTrailers(src: []const u8, store: *[8]Header, count: *usize) bool {
         count.* += 1;
     }
     return true;
-}
-
-fn invokeHandler(req: *const Request, wbuf: []u8, wlen: *usize, handler: Handler) bool {
-    var scratch_resp_body: [512]u8 = undefined;
-    var resp: Response = undefined;
-    resp.reset(&scratch_resp_body);
-    handler(req, &resp);
-    if (resp.overflowed_headers) return false;
-    const n = response_mod.serializeResponse(
-        wbuf[wlen.*..],
-        &resp,
-        req.method == .HEAD,
-        req.keep_alive,
-    ) orelse return false;
-    wlen.* += n;
-    return !resp.close;
 }
 
 fn appendStatic(wbuf: []u8, wlen: *usize, bytes: []const u8) void {
