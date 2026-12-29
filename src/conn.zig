@@ -74,12 +74,19 @@ pub const Limits = struct {
     grpc_gzip: bool = false,
     /// `::` accepts IPv4-mapped connections when true. Default keeps an IPv6 bind IPv6-only.
     dual_stack: bool = false,
-    /// RFC 8441 WebSocket over HTTP/2. Default off.
+    /// RFC 8441 WebSocket over HTTP/2. Not implemented: `true` fails `listen` with `error.Unsupported`.
     websocket_h2: bool = false,
-    /// TLS 1.3 session tickets. Default off.
+    /// TLS 1.3 session tickets. Not implemented: `true` fails `listen` with `error.Unsupported`.
     tls_resumption: bool = false,
-    /// QPACK dynamic table capacity. `0` keeps the static table only.
+    /// QPACK dynamic table capacity. Not implemented: only `0` is accepted, and any other value fails
+    /// `listen` with `error.Unsupported`.
     qpack_capacity: usize = 0,
+
+    /// True when a field asks for something no code path serves yet. Remove a field here in the
+    /// change that implements it.
+    pub fn hasUnsupported(self: Limits) bool {
+        return self.websocket_h2 or self.tls_resumption or self.qpack_capacity != 0;
+    }
 
     /// Bytes the connection body buffer must hold. The five-byte gRPC prefix is extra.
     pub fn requestBodyCap(self: Limits) usize {

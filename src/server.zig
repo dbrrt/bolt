@@ -235,9 +235,11 @@ pub const Server = struct {
     /// Binds the primary listener socket synchronously. Returns `error.BadAddress`
     /// or `error.AddressInUse` if the address/port cannot be bound. When `http3`
     /// is set, a missing, non-PEM, non-P-256, or mismatched certificate fails
-    /// with `error.Crypto` before the socket is bound.
+    /// with `error.Crypto` before the socket is bound. A limit this version does
+    /// not implement fails with `error.Unsupported` before the socket is bound.
     pub fn listen(self: *Server) !void {
         if (self.bound_lfd >= 0) return;
+        if (self.limits.hasUnsupported()) return error.Unsupported;
         if (self.address_text.len > 0 and self.address_text[0] == '/' and self.limits.http3) return error.BadAddress;
         if (self.limits.http3 and self.http3_identity.cert_len == 0) {
             self.http3_identity = try quic_tls.loadIdentity(self.limits.http3_cert_pem, self.limits.http3_key_pem);

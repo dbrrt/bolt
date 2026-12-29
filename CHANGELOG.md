@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `Server.listen` returns `error.Unsupported` when `websocket_h2`, `tls_resumption`, or `qpack_capacity` is set. These limits had no effect before.
+- CI runs the tests on Linux and macOS, and compiles the ReleaseFast build.
+
+### Fixed
+
+- The docs no longer say that cleartext requests are answered on a TLS port, or that `idle_timeout_ms` closes an idle keep-alive connection.
+
 ## [0.0.4] - 2026-12-27
 
 ### Added

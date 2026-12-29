@@ -302,6 +302,19 @@ test "arbitrary status codes (418, 299) and Server.listen synchronous validation
     try std.testing.expectError(error.BadAddress, bad_srv.listen());
 }
 
+test "listen refuses a limit that is not implemented before bind" {
+    const cases = [_]conn.Limits{
+        .{ .websocket_h2 = true },
+        .{ .tls_resumption = true },
+        .{ .qpack_capacity = 4096 },
+    };
+    for (cases) |limits| {
+        var srv = server.Server.init("127.0.0.1", 0, testHandler, limits);
+        try std.testing.expectError(error.Unsupported, srv.listen());
+        try std.testing.expect(srv.bound_lfd < 0);
+    }
+}
+
 test "live-socket large POST body (>16 KiB read_cap up to 1 MiB) streams into worker stream_buf" {
     const port: u16 = 19192;
     var srv = server.Server.init("127.0.0.1", port, testHandler, .{
@@ -2822,6 +2835,19 @@ test "TLS listen rejects a bad certificate and serves HTTP/1.1 and HTTP/2" {
     defer {
         srv.stop();
         th.join();
+    }
+
+    // A client that does not start TLS is closed without a response.
+    const clear = try tcpConnect(port);
+    defer _ = posix.system.close(clear);
+    try writeAllFd(clear, "GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var clear_buf: [64]u8 = undefined;
+    const clear_rc = posix.system.read(clear, &clear_buf, clear_buf.len);
+    // Closing with unread bytes may surface as a reset instead of an end of stream.
+    switch (posix.errno(clear_rc)) {
+        .SUCCESS => try std.testing.expectEqual(@as(usize, 0), @as(usize, @intCast(clear_rc))),
+        .CONNRESET => {},
+        else => return error.TestUnexpectedResult,
     }
 
     const fd = try tcpConnect(port);
