@@ -16,6 +16,7 @@ pub const transport = @import("transport.zig");
 pub const hpack = @import("hpack.zig");
 pub const h2 = @import("h2.zig");
 pub const quic = @import("quic.zig");
+pub const quic_loss = @import("quic_loss.zig");
 pub const quic_tls = @import("quic_tls.zig");
 pub const tls = @import("tls.zig");
 pub const ws = @import("ws.zig");
@@ -94,6 +95,7 @@ test {
     _ = grpcload;
     _ = conformance;
     _ = quic;
+    _ = quic_loss;
     _ = quic_tls;
     _ = tls;
     _ = ws;

@@ -7,6 +7,7 @@ const h2 = @import("h2.zig");
 const h3 = @import("h3.zig");
 const quic = @import("quic.zig");
 const quic_tls = @import("quic_tls.zig");
+const quic_loss = @import("quic_loss.zig");
 const tls_mod = @import("tls.zig");
 const ws = @import("ws.zig");
 const io_poll = @import("io_poll.zig");
@@ -1207,6 +1208,8 @@ const cid_table_mask = cid_table_cap - 1;
 /// Ids one connection can own: its own, the client's first destination id, and one spare.
 const cids_per_conn = 3;
 const sweep_interval_ms = 1000;
+/// How often a worker with fan-out threads looks for a retransmission that is due.
+const fan_timer_ms = 25;
 const reply_cap = 8192;
 
 const CidEntry = struct {
@@ -1244,6 +1247,8 @@ pub const UdpSlot = struct {
     free_stack: [udp_conn_cap]u16 = undefined,
     free_len: usize = 0,
     next_sweep_ms: i64 = 0,
+    /// Earliest retransmission deadline. Fan-out threads do not update it; `waitMs` polls for them.
+    next_timer_ms: i64 = std.math.maxInt(i64),
     map_mu: std.c.pthread_mutex_t = .{},
     /// Which fan-out worker owns each connection slot. Used only when `fans` is set.
     home: [udp_conn_cap]u8 = [_]u8{0} ** udp_conn_cap,
@@ -1378,12 +1383,15 @@ pub const UdpSlot = struct {
         copy: []u8,
         plain: []u8,
     ) void {
+        const now_ms = monotonicMs();
+        c.rel.lock();
         const flight = quic.recvDatagram(c, .{
             .addr = addrBits(src),
             .port = src.port,
             .idle_timeout_ms = srv.limits.idle_timeout_ms,
         }, dgram, reply) catch 0;
         if (c.discard) {
+            c.rel.unlock();
             if (flight != 0) _ = posix.system.sendto(self.fd, reply.ptr, flight, 0, @ptrCast(&src), slen);
             self.lock();
             if (self.fans == null) {
@@ -1398,15 +1406,24 @@ pub const UdpSlot = struct {
         }
         const src_addr = addrBits(src);
         const on_path = c.path.verified and src_addr == c.path.addr and src.port == c.path.port;
-        var total: usize = flight;
-        if ((dgram[0] & 0x80) == 0 and c.handshake_done and on_path) {
-            total += replyApplication(c, dgram, srv, flight, reply, copy, plain);
+        if (flight != 0) _ = posix.system.sendto(self.fd, reply.ptr, flight, 0, @ptrCast(&src), slen);
+        var payload: []const u8 = "";
+        if (c.handshake_done and on_path) {
+            if (!c.rel.confirmed) c.rel.confirmed = c.rel.send.push(&.{0x1e});
+            if ((dgram[0] & 0x80) == 0) payload = acceptApplication(c, dgram, now_ms, copy, plain);
         }
+        c.rel.unlock();
+        if (payload.len != 0) self.replyPayload(c, payload, srv);
         if (c.early_plain_len > 0 and c.handshake_done and on_path) {
-            const early = c.early_plain[0..c.early_plain_len];
-            total += replyPayload(c, early, srv, total, reply);
+            self.replyPayload(c, c.early_plain[0..c.early_plain_len], srv);
             c.early_plain_len = 0;
         }
+        c.rel.lock();
+        self.sendQueued(c, now_ms);
+        if (self.fans == null) {
+            self.next_timer_ms = @min(self.next_timer_ms, c.rel.deadline(&c.recovery, c.handshake_done));
+        }
+        c.rel.unlock();
         self.lock();
         _ = self.remember(c, &c.local_cid);
         if (c.original_dcid.len != 0) _ = self.remember(c, c.original_dcid.slice());
@@ -1422,41 +1439,83 @@ pub const UdpSlot = struct {
             if (self.closing[i] and self.inflight[i] == 0) self.release(c);
         }
         self.unlock();
-        if (total != 0) _ = posix.system.sendto(self.fd, reply.ptr, total, 0, @ptrCast(&src), slen);
         if (srv.quic_app != null) self.flushQueued();
     }
 
-    fn replyApplication(c: *quic.QuicConn, dgram: []const u8, srv: *Server, at: usize, reply: []u8, copy: []u8, plain: []u8) usize {
-        if (!c.levels[2].installed or c.peer_cid_count == 0) return 0;
-        if (dgram.len > copy.len or at >= reply.len) return 0;
+    /// Open a 1-RTT packet and apply its acknowledgements. Returns the frames that still need an
+    /// answer: nothing for a copy, or when there is no room for the reply. The peer is not told
+    /// about that last packet, so it sends the frames again. The caller holds the connection lock.
+    fn acceptApplication(c: *quic.QuicConn, dgram: []const u8, now_ms: i64, copy: []u8, plain: []u8) []const u8 {
+        if (!c.levels[2].installed or c.peer_cid_count == 0 or dgram.len > copy.len) return "";
         @memcpy(copy[0..dgram.len], dgram);
-        const opened = quic.openShortPayload(copy[0..dgram.len], 8, c.levels[2].client, plain) catch return 0;
+        const opened = quic.openApplication(c, copy[0..dgram.len], plain) catch return "";
         const payload = plain[0..opened.payload_len];
+        const recv = &c.rel.recv[2];
+        const eliciting = quic_loss.needsAck(payload);
+        if (recv.contains(opened.packet_number)) {
+            // The peer missed the acknowledgement of the first copy.
+            if (eliciting) recv.ack_due = true;
+            return "";
+        }
+        c.rel.send.onAcks(&c.recovery, payload, c.spaces[2].next_send, now_ms);
+        if (eliciting and c.rel.send.room() < quic_loss.reply_chunks) return "";
+        _ = recv.add(opened.packet_number);
+        if (eliciting) recv.ack_due = true;
         if (quic.closesConnection(payload)) c.discard = true;
-        return replyPayload(c, payload, srv, at, reply);
+        return payload;
     }
 
-    fn replyPayload(c: *quic.QuicConn, payload: []const u8, srv: *Server, at: usize, reply: []u8) usize {
-        if (!c.levels[2].installed or c.peer_cid_count == 0 or at >= reply.len) return 0;
+    /// Run the handler for `payload` and queue the frames it answers with.
+    fn replyPayload(self: *UdpSlot, c: *quic.QuicConn, payload: []const u8, srv: *Server) void {
+        if (!c.levels[2].installed or c.peer_cid_count == 0) return;
         var frames: [8192]u8 = undefined;
         const framed: usize = if (c.isHttp3()) blk: {
-            const n = h3.serve(c, srv.limits, payload, srv.handler, &frames) catch return 0;
-            if (n == 0) return 0;
+            const n = h3.serve(c, srv.limits, payload, srv.handler, &frames) catch return;
+            if (n == 0) return;
             h3.releaseAnswered(c);
             break :blk n;
         } else blk: {
             c.request_done = true;
             const app = srv.quic_app orelse {
                 c.discard = true;
-                return 0;
+                return;
             };
             break :blk app(c, payload, &frames);
         };
-        if (framed == 0) return 0;
+        if (framed == 0) return;
+        c.rel.lock();
+        defer c.rel.unlock();
+        // CONNECTION_CLOSE is not acknowledged, so it is not kept for another try.
+        if (frames[0] == 0x1c or frames[0] == 0x1d) return self.sendOnce(c, frames[0..framed]);
+        _ = c.rel.send.push(frames[0..framed]);
+    }
+
+    fn sendOnce(self: *UdpSlot, c: *quic.QuicConn, frames: []const u8) void {
+        var pkt: [1500]u8 = undefined;
         const pn = c.spaces[2].next_send;
-        const n = quic.writeShortPacket(reply[at..], c.peer_cids[0].slice(), frames[0..framed], c.levels[2].server, pn) catch return 0;
+        const n = quic.writeShortPacket(&pkt, c.peer_cids[0].slice(), frames, c.levels[2].server, pn) catch return;
         c.spaces[2].next_send = pn + 1;
-        return n;
+        self.sendTo(pkt[0..n], c.path.addr, c.path.port);
+    }
+
+    /// Send every packet the connection has ready. The caller holds the connection lock.
+    fn sendQueued(self: *UdpSlot, c: *quic.QuicConn, now_ms: i64) void {
+        if (!c.path.verified) return;
+        if (c.want_send and c.send_len != 0 and c.rel.send.push(c.send_buf[0..c.send_len])) {
+            c.send_len = 0;
+            c.want_send = false;
+        }
+        var pkt: [1500]u8 = undefined;
+        while (true) {
+            const n = quic.nextPacket(c, now_ms, &pkt);
+            if (n == 0) return;
+            self.sendTo(pkt[0..n], c.path.addr, c.path.port);
+        }
+    }
+
+    fn sendTo(self: *UdpSlot, bytes: []const u8, addr: u32, port: u16) void {
+        const dst = posix.sockaddr.in{ .port = port, .addr = @bitCast(addr) };
+        _ = posix.system.sendto(self.fd, bytes.ptr, bytes.len, 0, @ptrCast(&dst), @sizeOf(posix.sockaddr.in));
     }
 
     fn flushQueued(self: *UdpSlot) void {
@@ -1465,21 +1524,54 @@ pub const UdpSlot = struct {
         var i: usize = 0;
         while (i < self.conn_count) : (i += 1) {
             const c = self.conns[i] orelse continue;
-            if (!c.want_send or c.send_len == 0) continue;
-            if (!c.levels[2].installed or c.peer_cid_count == 0 or !c.path.verified) continue;
-            var pkt: [2048]u8 = undefined;
-            const pn = c.spaces[2].next_send;
-            const n = quic.writeShortPacket(&pkt, c.peer_cids[0].slice(), c.send_buf[0..c.send_len], c.levels[2].server, pn) catch continue;
-            c.spaces[2].next_send = pn + 1;
-            c.send_len = 0;
-            c.want_send = false;
-            const dst = posix.sockaddr.in{
-                .port = c.path.port,
-                .addr = @bitCast(c.path.addr),
-            };
-            _ = posix.system.sendto(self.fd, &pkt, n, 0, @ptrCast(&dst), @sizeOf(posix.sockaddr.in));
+            if (!c.want_send) continue;
+            c.rel.lock();
+            defer c.rel.unlock();
+            self.sendQueued(c, monotonicMs());
+            if (self.fans == null) {
+                self.next_timer_ms = @min(self.next_timer_ms, c.rel.deadline(&c.recovery, c.handshake_done));
+            }
         }
-        self.send_seen = quic.send_epoch.load(.acquire);
+        self.send_seen = epoch;
+    }
+
+    /// Monotonic time at which `tick` has work. `maxInt` when nothing is outstanding.
+    pub fn timerMs(self: *UdpSlot) i64 {
+        if (self.fd < 0) return std.math.maxInt(i64);
+        if (self.fans == null) return self.next_timer_ms;
+        self.lock();
+        defer self.unlock();
+        return if (self.conn_count > self.free_len) monotonicMs() + fan_timer_ms else std.math.maxInt(i64);
+    }
+
+    /// How long the worker may sleep before `tick` has work. Null when nothing is outstanding.
+    pub fn waitMs(self: *UdpSlot) ?i64 {
+        const at = self.timerMs();
+        return if (at == std.math.maxInt(i64)) null else @max(1, at - monotonicMs());
+    }
+
+    /// Send again what has gone unanswered for too long.
+    pub fn tick(self: *UdpSlot) void {
+        if (self.fd < 0) return;
+        const now_ms = monotonicMs();
+        if (self.fans == null and now_ms < self.next_timer_ms) return;
+        self.lock();
+        defer self.unlock();
+        var next: i64 = std.math.maxInt(i64);
+        for (self.conns[0..self.conn_count]) |maybe| {
+            const c = maybe orelse continue;
+            // The thread that holds it is about to send for this connection itself.
+            if (!c.rel.mu.tryLock()) continue;
+            defer c.rel.unlock();
+            c.rel.onTimer(&c.recovery, c.handshake_done, now_ms);
+            if (c.rel.flight_due) {
+                var out: [4096]u8 = undefined;
+                const n = quic.writeFlight(c, &out) catch 0;
+                if (n != 0) self.sendTo(out[0..n], c.rel.peer_addr, c.rel.peer_port);
+            } else self.sendQueued(c, now_ms);
+            next = @min(next, c.rel.deadline(&c.recovery, c.handshake_done));
+        }
+        self.next_timer_ms = next;
     }
 
     /// Free connections whose idle timer ran out. Runs at most once per `sweep_interval_ms`, and only

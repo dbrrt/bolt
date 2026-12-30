@@ -2,6 +2,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const posix = std.posix;
 const quic_tls = @import("quic_tls.zig");
+const quic_loss = @import("quic_loss.zig");
 
 pub const Error = error{
     Packet,
@@ -45,6 +46,9 @@ pub const Recovery = struct {
     min_rtt_ms: i64 = 0,
     smoothed_rtt_ms: i64 = 333,
     rttvar_ms: i64 = 166,
+    /// The round-trip fields hold a measurement and not the starting estimate.
+    sampled: bool = false,
+    /// When a packet that later ones overtook counts as lost. 0 when no packet waits for that.
     loss_time_ms: i64 = 0,
     pto_count: u8 = 0,
 };
@@ -74,9 +78,12 @@ pub const QuicConn = struct {
     spaces: [3]PnSpace = [_]PnSpace{.{}} ** 3,
     levels: [3]quic_tls.LevelKeys = [_]quic_tls.LevelKeys{.{}} ** 3,
     recovery: Recovery = .{},
+    rel: quic_loss.Reliable = .{},
     amp_recv: u64 = 0,
     amp_sent: u64 = 0,
     handshake_done: bool = false,
+    /// HTTP/3 opened its control and QPACK streams.
+    server_streams_open: bool = false,
     streams: [max_streams]StreamSlot = [_]StreamSlot{.{}} ** max_streams,
     stream_count: u16 = 0,
     header_arena: [64 * 1024]u8 = undefined,
@@ -122,6 +129,7 @@ pub const QuicConn = struct {
         self.header_arena_used = 0;
         self.used = false;
         self.handshake_done = false;
+        self.server_streams_open = false;
         self.closed = false;
         self.discard = false;
         self.request_done = false;
@@ -136,6 +144,7 @@ pub const QuicConn = struct {
         self.stream_count = 0;
         self.path = .{};
         self.recovery = .{};
+        self.rel.reset();
         self.hs = .{};
         self.probe_addr = 0;
         self.probe_port = 0;
@@ -254,6 +263,10 @@ pub fn startServer(
 pub fn recvDatagram(conn: *QuicConn, source: Source, datagram: []const u8, out: []u8) Error!usize {
     if (!conn.used or conn.discard or datagram.len == 0) return 0;
     conn.amp_recv +|= datagram.len;
+    if (!conn.handshake_done) {
+        conn.rel.peer_addr = source.addr;
+        conn.rel.peer_port = source.port;
+    }
     if (idleExpired(conn)) {
         conn.discard = true;
         conn.closed = true;
@@ -317,7 +330,7 @@ pub fn recvDatagram(conn: *QuicConn, source: Source, datagram: []const u8, out: 
     return n;
 }
 
-fn monotonicMs() i64 {
+pub fn monotonicMs() i64 {
     var ts: posix.timespec = undefined;
     switch (posix.errno(posix.system.clock_gettime(.MONOTONIC, &ts))) {
         .SUCCESS => return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000),
@@ -426,13 +439,22 @@ fn ingestLong(conn: *QuicConn, source: Source, hdr: Header, packet: []const u8) 
     };
     var crypto_buf: [2048]u8 = undefined;
     const n = try readCrypto(plain[0..opened.payload_len], &crypto_buf);
+    _ = conn.rel.recv[if (hdr.kind == .initial) 0 else 1].add(opened.packet_number);
     if (hdr.kind == .initial) {
-        if (conn.hs.got_ch) return;
+        if (conn.hs.got_ch) {
+            // A client that repeats its ClientHello did not get the answer.
+            if (n != 0 and !conn.handshake_done) conn.rel.flight_due = true;
+            return;
+        }
         conn.hs.acceptInitial(crypto_buf[0..n]) catch return error.Protocol;
     } else {
+        // A copy of the client's Finished. HANDSHAKE_DONE is what stops them.
+        if (conn.handshake_done) return;
         conn.hs.acceptHandshake(crypto_buf[0..n]) catch return error.Protocol;
         if (conn.hs.done) {
             conn.handshake_done = true;
+            // A repeated flight does not say which copy was answered.
+            if (conn.rel.flight_tries == 0 and conn.rel.flight_ms != 0) onRtt(&conn.recovery, monotonicMs() - conn.rel.flight_ms);
             conn.path = .{ .addr = source.addr, .port = source.port, .verified = true };
             conn.alpn_len = conn.hs.chosen_len;
             if (conn.hs.chosen_len != 0) {
@@ -467,21 +489,57 @@ fn rememberPeer(conn: *QuicConn, cid: []const u8) void {
     conn.peer_cid_count += 1;
 }
 
-fn writeFlight(conn: *QuicConn, out: []u8) Error!usize {
+/// The server's Initial and Handshake packets, once, and again whenever `rel.flight_due` is set.
+pub fn writeFlight(conn: *QuicConn, out: []u8) Error!usize {
+    if (conn.handshake_done) return 0;
+    const again = conn.rel.flight_due;
+    conn.rel.flight_due = false;
     var n: usize = 0;
-    if (conn.spaces[0].next_send == 0 and conn.hs.initial_send_len > 0) {
+    if ((again or conn.spaces[0].next_send == 0) and conn.hs.initial_send_len > 0) {
         n += try sealFlight(conn, 0, .initial, conn.hs.initial_send[0..conn.hs.initial_send_len], out[n..]);
     }
-    if (conn.spaces[1].next_send == 0 and conn.hs.handshake_send_len > 0 and conn.levels[1].installed) {
+    if ((again or conn.spaces[1].next_send == 0) and conn.hs.handshake_send_len > 0 and conn.levels[1].installed) {
         n += try sealFlight(conn, 1, .handshake, conn.hs.handshake_send[0..conn.hs.handshake_send_len], out[n..]);
     }
+    if (n != 0) conn.rel.flight_ms = monotonicMs();
     return n;
+}
+
+/// Open a 1-RTT packet from the client. Its packet number is decoded against the ones received so far.
+pub fn openApplication(conn: *const QuicConn, packet: []u8, out: []u8) Error!quic_tls.Opened {
+    return quic_tls.openShortAfter(packet, 8, conn.levels[2].client, out, conn.rel.recv[2].largest()) catch |e| return mapTls(e);
+}
+
+/// Seal the next 1-RTT packet: an ACK frame when one is due, then the oldest queued frames the
+/// congestion window allows. 0 when there is nothing to send.
+pub fn nextPacket(conn: *QuicConn, now_ms: i64, out: []u8) usize {
+    if (!conn.handshake_done or !conn.levels[2].installed or conn.peer_cid_count == 0) return 0;
+    const q = &conn.rel.send;
+    const recv = &conn.rel.recv[2];
+    const pick = q.next(&conn.recovery);
+    if (pick == null and !recv.ack_due) return 0;
+    var plain: [quic_loss.max_ack_len + quic_loss.chunk_cap]u8 = undefined;
+    var n: usize = if (recv.ack_due) recv.writeAck(plain[0..quic_loss.max_ack_len]) else 0;
+    if (pick) |i| {
+        const frames = q.bytes[i][0..q.len[i]];
+        @memcpy(plain[n..][0..frames.len], frames);
+        n += frames.len;
+    }
+    // Header protection samples 16 bytes that start 4 bytes after the packet number.
+    while (n < 4) : (n += 1) plain[n] = 0;
+    const pn = conn.spaces[2].next_send;
+    const written = writeShortPacket(out, conn.peer_cids[0].slice(), plain[0..n], conn.levels[2].server, pn) catch return 0;
+    conn.spaces[2].next_send = pn + 1;
+    recv.ack_due = false;
+    if (pick) |i| q.markSent(&conn.recovery, i, pn, written, now_ms);
+    return written;
 }
 
 fn sealFlight(conn: *QuicConn, space: usize, kind: LongKind, crypto: []const u8, out: []u8) Error!usize {
     if (conn.peer_cid_count == 0) return 0;
     var frame: [3072]u8 = undefined;
-    const flen = try writeCrypto(&frame, crypto);
+    const acked = conn.rel.recv[space].writeAck(&frame);
+    const flen = acked + try writeCrypto(frame[acked..], crypto);
     var sealed: [4096]u8 = undefined;
     const keys = if (space == 0) conn.levels[0].server else conn.levels[1].server;
     const peer = conn.peer_cids[0].slice();
@@ -683,7 +741,7 @@ fn ingestShort(conn: *QuicConn, source: Source, packet: []const u8) void {
     var copy: [2048]u8 = undefined;
     @memcpy(copy[0..packet.len], packet);
     var plain: [2048]u8 = undefined;
-    const opened = openShortPayload(copy[0..packet.len], 8, conn.levels[2].client, &plain) catch return;
+    const opened = openApplication(conn, copy[0..packet.len], &plain) catch return;
     const payload = plain[0..opened.payload_len];
     var pos: usize = 0;
     while (pos < payload.len) {
@@ -1213,22 +1271,28 @@ pub fn probeTimeout(r: Recovery) i64 {
     return r.smoothed_rtt_ms + gran + 25;
 }
 
-pub fn onPacketSent(r: *Recovery, bytes: u64, now_ms: i64) void {
+pub fn onPacketSent(r: *Recovery, bytes: u64) void {
     r.bytes_in_flight +|= bytes;
-    if (r.loss_time_ms == 0) r.loss_time_ms = now_ms + @divTrunc(r.smoothed_rtt_ms * 9, 8);
 }
 
-pub fn onAck(r: *Recovery, bytes: u64, sent_ms: i64, now_ms: i64) void {
-    r.bytes_in_flight -|= bytes;
-    if (r.bytes_in_flight == 0) r.loss_time_ms = 0;
-    const latest = now_ms - sent_ms;
-    if (latest >= 0) {
-        if (r.min_rtt_ms == 0 or latest < r.min_rtt_ms) r.min_rtt_ms = latest;
-        const delta: i64 = if (r.smoothed_rtt_ms > latest) r.smoothed_rtt_ms - latest else latest - r.smoothed_rtt_ms;
-        r.rttvar_ms = @divTrunc(3 * r.rttvar_ms + delta, 4);
-        r.smoothed_rtt_ms = @divTrunc(7 * r.smoothed_rtt_ms + latest, 8);
+/// One round-trip measurement. RFC 9002 section 5.3.
+pub fn onRtt(r: *Recovery, latest: i64) void {
+    if (latest < 0) return;
+    if (!r.sampled) {
+        r.sampled = true;
+        r.min_rtt_ms = latest;
+        r.smoothed_rtt_ms = latest;
+        r.rttvar_ms = @divTrunc(latest, 2);
+        return;
     }
-    r.pto_count = 0;
+    r.min_rtt_ms = @min(r.min_rtt_ms, latest);
+    const delta: i64 = if (r.smoothed_rtt_ms > latest) r.smoothed_rtt_ms - latest else latest - r.smoothed_rtt_ms;
+    r.rttvar_ms = @divTrunc(3 * r.rttvar_ms + delta, 4);
+    r.smoothed_rtt_ms = @divTrunc(7 * r.smoothed_rtt_ms + latest, 8);
+}
+
+pub fn onAck(r: *Recovery, bytes: u64) void {
+    r.bytes_in_flight -|= bytes;
     if (r.cwnd < r.ssthresh) {
         r.cwnd +|= bytes;
     } else if (r.cwnd != 0) {
@@ -1240,8 +1304,6 @@ pub fn onLoss(r: *Recovery, bytes: u64) void {
     r.bytes_in_flight -|= bytes;
     r.ssthresh = @max(min_window, r.cwnd / 2);
     r.cwnd = r.ssthresh;
-    r.pto_count +|= 1;
-    r.loss_time_ms = 0;
 }
 
 pub const PipeOp = enum { deliver, drop, duplicate, hold };
@@ -1308,14 +1370,14 @@ test "NewReno uses the initial window and halves it on loss" {
     var r = Recovery{};
     try std.testing.expectEqual(@as(u64, 12000), r.cwnd);
     try std.testing.expectEqual(@as(i64, 1022), probeTimeout(r));
-    onPacketSent(&r, 1200, 0);
+    onPacketSent(&r, 1200);
     try std.testing.expectEqual(@as(u64, 1200), r.bytes_in_flight);
     onLoss(&r, 1200);
     try std.testing.expectEqual(@as(u64, 6000), r.cwnd);
     try std.testing.expectEqual(@as(u64, 6000), r.ssthresh);
     try std.testing.expectEqual(@as(u64, 0), r.bytes_in_flight);
-    onPacketSent(&r, 1200, 10);
-    onAck(&r, 1200, 10, 20);
+    onPacketSent(&r, 1200);
+    onAck(&r, 1200);
     // cwnd equals ssthresh, so the ack grows the window by max_datagram² / cwnd.
     try std.testing.expectEqual(@as(u64, 6240), r.cwnd);
 }

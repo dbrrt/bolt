@@ -87,9 +87,12 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
         pfds[2].revents = 0;
 
         const poll_timeout: i32 = if (incomplete_count > 0) @intCast(@min(@as(i64, 1000), @max(@as(i64, 1), timeout_ms))) else -1;
-        _ = posix.poll(pfds[0 .. count + 3], poll_timeout) catch continue;
+        const udp_wait: i32 = if (udp.waitMs()) |ms| @intCast(@min(ms, 60_000)) else -1;
+        const wait = if (poll_timeout < 0) udp_wait else if (udp_wait < 0) poll_timeout else @min(poll_timeout, udp_wait);
+        _ = posix.poll(pfds[0 .. count + 3], wait) catch continue;
 
         if (udp.fd >= 0 and (pfds[2].revents & posix.POLL.IN) != 0) udp.pump(srv);
+        udp.tick();
 
         if (pfds[1].revents != 0) {
             if ((pfds[1].revents & posix.POLL.HUP) != 0 and srv.stop_flag.load(.acquire)) return;

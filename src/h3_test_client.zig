@@ -6,6 +6,7 @@ const h3 = @import("h3.zig");
 const loadgen = @import("loadgen.zig");
 const h3_fixture = @import("h3_fixture.zig");
 const quic = @import("quic.zig");
+const quic_loss = @import("quic_loss.zig");
 const quic_tls = @import("quic_tls.zig");
 
 pub const PipeMode = enum {
@@ -16,6 +17,8 @@ pub const PipeMode = enum {
 pub const Fetch = struct {
     status: u16,
     body: []const u8,
+    /// Times the client gave up waiting and sent everything again.
+    timeouts: usize = 0,
 };
 
 /// One GET on a private in-process QUIC v1 connection. `body_buf` receives the response body.
@@ -135,13 +138,13 @@ fn lossyBatch(qconn: *quic.QuicConn, handler: conn.Handler, recovery: *quic.Reco
     var have = [3]bool{ false, false, false };
     const ops = [_]quic.PipeOp{ .drop, .hold, .deliver };
     for (ops, 0..) |op, step| {
-        quic.onPacketSent(recovery, rn, @intCast(step));
+        quic.onPacketSent(recovery, rn);
         var primary: [2048]u8 = undefined;
         var secondary: [2048]u8 = undefined;
         const d = pipe.push(op, req[0..rn], &primary, &secondary);
         if (op == .drop) quic.onLoss(recovery, rn);
         if (d.first == 0 and d.second == 0) continue;
-        quic.onAck(recovery, @intCast(d.first), @intCast(step), @intCast(step + 1));
+        quic.onAck(recovery, @intCast(d.first));
         const response = try answerFrames(qconn, handler, primary[0..d.first], &cached, &cached_len);
         if (d.second != 0) _ = try answerFrames(qconn, handler, secondary[0..d.second], &cached, &cached_len);
         const back = pipe.push(if (step == 2) .duplicate else .deliver, response, &primary, &secondary);
@@ -191,17 +194,22 @@ fn takeBodies(payload: []const u8, have: *[3]bool) !void {
 
 /// One GET against an HTTP/3 server already listening on `127.0.0.1:port`.
 pub fn fetch(port: u16, path: []const u8, authority: []const u8, body_buf: []u8) !Fetch {
-    return fetchWith("127.0.0.1", port, path, authority, body_buf, true, null, null, "");
+    return fetchWith("127.0.0.1", port, path, authority, body_buf, true, null, null, "", patience_ms);
+}
+
+/// `fetch` by a client that waits `wait_ms` in silence before it repeats anything.
+pub fn fetchPatient(port: u16, path: []const u8, body_buf: []u8, wait_ms: i32) !Fetch {
+    return fetchWith("127.0.0.1", port, path, "localhost", body_buf, true, null, null, "", wait_ms);
 }
 
 /// One request to `host`:`port`. `expect_der` is the certificate the handshake must present.
 pub fn fetchPublic(host: []const u8, port: u16, path: []const u8, authority: []const u8, body_buf: []u8, expect_der: []const u8) !Fetch {
-    return fetchWith(host, port, path, authority, body_buf, true, null, null, expect_der);
+    return fetchWith(host, port, path, authority, body_buf, true, null, null, expect_der, patience_ms);
 }
 
 /// Handshake with `alpn`, send `frames` as one 1-RTT packet, and return the server's 1-RTT payload.
 pub fn fetchFrames(port: u16, alpn: []const u8, frames: []const u8, out: []u8) ![]const u8 {
-    const got = try fetchWith("127.0.0.1", port, "/", "localhost", out, false, alpn, frames, "");
+    const got = try fetchWith("127.0.0.1", port, "/", "localhost", out, false, alpn, frames, "", patience_ms);
     return got.body;
 }
 
@@ -217,6 +225,7 @@ fn fetchWith(
     alpn: ?[]const u8,
     raw: ?[]const u8,
     expect_der: []const u8,
+    wait_ms: i32,
 ) !Fetch {
     const fd = try udpSocket();
     defer _ = posix.system.close(fd);
@@ -246,63 +255,113 @@ fn fetchWith(
     var plain: [4096]u8 = undefined;
     var server_cid: [8]u8 = [_]u8{0} ** 8;
     var have_server = false;
-    var sent_fin = false;
-    var sent_get = false;
     var initial_re: CryptoReasm = .{};
     var hs_re: CryptoReasm = .{};
     var resp_re: StreamReasm = .{};
+    var app: App = .{ .fd = fd, .host = host, .port = port, .server_cid = &server_cid };
+    var hs_pn: u64 = 0;
+    var req: [512]u8 = undefined;
+    const req_bytes = if (raw) |frames| frames else req[0..try h3.writeGet(&req, path, authority)];
 
-    var attempt: usize = 0;
-    while (attempt < 16) : (attempt += 1) {
-        const got = recvUdp(fd, &recv_buf) catch |err| {
-            if (err == error.Timeout and !sent_fin) {
-                try sendUdp(fd, host, port, packet[0..pn]);
-                continue;
-            }
-            return err;
+    // Each timeout is `wait_ms` without a datagram. Everything unanswered is sent again.
+    var timeouts: usize = 0;
+    while (timeouts < 16) {
+        const received: ?[]u8 = recvUdpFor(fd, &recv_buf, wait_ms) catch |err| blk: {
+            if (err != error.Timeout) return err;
+            timeouts += 1;
+            break :blk null;
         };
-        if ((got[0] & 0x80) != 0) {
-            try ingestServer(&client, &server_cid, &have_server, &initial_re, &hs_re, got, &plain);
-            if (client.done and have_server and !sent_fin) {
-                const fin_crypto = try quic.writeCrypto(&frame, client.handshake_send[0..client.handshake_send_len]);
-                const hs_keys = quic_tls.quicKeys(client.client_hs_secret, client.suite);
-                const fin_n = try quic.writeLongPacket(&packet, .handshake, &server_cid, &local, frame[0..fin_crypto], hs_keys, 0, 0);
-                try sendUdp(fd, host, port, packet[0..fin_n]);
-                sent_fin = true;
-            }
-            if (sent_fin and !sent_get) {
-                var req: [512]u8 = undefined;
-                const req_bytes = if (raw) |frames| frames else blk: {
-                    const req_n = try h3.writeGet(&req, path, authority);
-                    break :blk req[0..req_n];
-                };
-                const app_c = quic_tls.quicKeys(client.client_app_secret, client.suite);
-                const app_n = try quic.writeShortPacket(&packet, &server_cid, req_bytes, app_c, 0);
-                try sendUdp(fd, host, port, packet[0..app_n]);
-                sent_get = true;
-            }
+        const long = if (received) |got| (got[0] & 0x80) != 0 else false;
+        if (long) try ingestServer(&client, &server_cid, &have_server, &initial_re, &hs_re, received.?, &plain);
+        if (!(client.done and have_server)) {
+            if (received == null) try sendUdp(fd, host, port, packet[0..pn]);
             continue;
         }
-        if (!sent_get or !client.app_keys_ready) return error.Packet;
-        const app_s = quic_tls.quicKeys(client.server_app_secret, client.suite);
-        const opened = try quic.openShortPayload(got, 8, app_s, &plain);
-        if (raw != null) {
-            if (opened.payload_len > body_buf.len) return error.NoSpace;
-            @memcpy(body_buf[0..opened.payload_len], plain[0..opened.payload_len]);
-            return .{ .status = 200, .body = body_buf[0..opened.payload_len] };
+        if (long or received == null) {
+            // The first flight, a repeated one because Finished was lost, or silence.
+            app.send_keys = quic_tls.quicKeys(client.client_app_secret, client.suite);
+            const fin_crypto = try quic.writeCrypto(&frame, client.handshake_send[0..client.handshake_send_len]);
+            const hs_keys = quic_tls.quicKeys(client.client_hs_secret, client.suite);
+            var fin: [1500]u8 = undefined;
+            const fin_n = try quic.writeLongPacket(&fin, .handshake, &server_cid, &local, frame[0..fin_crypto], hs_keys, hs_pn, 0);
+            hs_pn += 1;
+            try sendUdp(fd, host, port, fin[0..fin_n]);
+            try app.send(req_bytes);
+            continue;
         }
-        if (!try pushStream0(&resp_re, plain[0..opened.payload_len])) continue;
+        const app_s = quic_tls.quicKeys(client.server_app_secret, client.suite);
+        const opened = quic.openShortPayload(received.?, 8, app_s, &plain) catch continue;
+        const payload = plain[0..opened.payload_len];
+        app.note(opened.packet_number, payload);
+        if (raw != null) {
+            if (!hasStream(payload)) continue;
+            if (payload.len > body_buf.len) return error.NoSpace;
+            @memcpy(body_buf[0..payload.len], payload);
+            app.send(&close_frame) catch {};
+            return .{ .status = 200, .body = body_buf[0..payload.len] };
+        }
+        if (!try pushStream0(&resp_re, payload)) {
+            try app.acknowledge();
+            continue;
+        }
         var wrapped: [4096]u8 = undefined;
         const wn = try wrapStream(&wrapped, resp_re.buf[0..resp_re.have]);
         const reply = try h3.readReply(wrapped[0..wn], body_buf);
-        const close_frame = [_]u8{ 0x1c, 0x00, 0x00, 0x00 };
-        const app_c = quic_tls.quicKeys(client.client_app_secret, client.suite);
-        if (quic.writeShortPacket(&packet, &server_cid, &close_frame, app_c, 1)) |close_n| {
-            sendUdp(fd, host, port, packet[0..close_n]) catch {};
-        } else |_| {}
-        return .{ .status = reply.status, .body = body_buf[0..reply.body_len] };
+        app.send(&close_frame) catch {};
+        return .{ .status = reply.status, .body = body_buf[0..reply.body_len], .timeouts = timeouts };
     }
     return error.Timeout;
+}
+
+/// How long the client waits for a datagram.
+const patience_ms = 500;
+
+const close_frame = [_]u8{ 0x1c, 0x00, 0x00, 0x00 };
+
+/// The client's 1-RTT packet number space.
+const App = struct {
+    fd: posix.fd_t,
+    host: []const u8,
+    port: u16,
+    server_cid: *const [8]u8,
+    send_keys: quic_tls.DirectionalKeys = .{},
+    pn: u64 = 0,
+    recv: quic_loss.RecvSpace = .{},
+
+    fn note(self: *App, pn: u64, payload: []const u8) void {
+        _ = self.recv.add(pn);
+        if (quic_loss.needsAck(payload)) self.recv.ack_due = true;
+    }
+
+    /// One packet: an ACK frame when anything was received, then `frames`.
+    fn send(self: *App, frames: []const u8) !void {
+        var plain: [4096]u8 = undefined;
+        var n = self.recv.writeAck(plain[0..quic_loss.max_ack_len]);
+        if (n + frames.len > plain.len) return error.NoSpace;
+        @memcpy(plain[n..][0..frames.len], frames);
+        n += frames.len;
+        var packet: [4200]u8 = undefined;
+        const len = try quic.writeShortPacket(&packet, self.server_cid, plain[0..n], self.send_keys, self.pn);
+        self.pn += 1;
+        self.recv.ack_due = false;
+        try sendUdp(self.fd, self.host, self.port, packet[0..len]);
+    }
+
+    fn acknowledge(self: *App) !void {
+        if (self.recv.ack_due) try self.send(&.{});
+    }
+};
+
+fn hasStream(payload: []const u8) bool {
+    const Seen = struct {
+        fn visit(ctx: *anyopaque, _: quic.StreamSlice) void {
+            const seen: *bool = @ptrCast(ctx);
+            seen.* = true;
+        }
+    };
+    var seen = false;
+    quic.readStreams(payload, &seen, Seen.visit);
+    return seen;
 }
 
 const CryptoReasm = struct {
@@ -314,6 +373,9 @@ const CryptoReasm = struct {
 const StreamReasm = struct {
     buf: [4096]u8 = undefined,
     have: usize = 0,
+    got: std.StaticBitSet(4096) = .initEmpty(),
+    /// Stream length. Known once a frame with FIN arrives.
+    end: ?usize = null,
 };
 
 pub const LoadResult = struct {
@@ -398,7 +460,7 @@ fn loadWorker(w: *LoadWorker) void {
     var body: [64]u8 = undefined;
     while (monoNs() < w.end_ns) {
         const t0 = monoNs();
-        const got = fetchWith("127.0.0.1", w.port, "/plaintext", "localhost", &body, false, null, null, "") catch |err| {
+        const got = fetchWith("127.0.0.1", w.port, "/plaintext", "localhost", &body, false, null, null, "", patience_ms) catch |err| {
             if (monoNs() >= w.warmup_ns) {
                 if (w.errors == 0) std.log.err("h3 fetch: {s}", .{@errorName(err)});
                 w.errors += 1;
@@ -439,8 +501,24 @@ const Session = struct {
     port: u16,
     client: quic_tls.Handshake,
     server_cid: [8]u8,
+    recv: quic_loss.RecvSpace = .{},
     pn: u64 = 0,
     next_id: u64 = 0,
+
+    /// Seal and send `frames` with an ACK frame for everything received so far.
+    fn send(self: *Session, frames: []const u8) !void {
+        var app: App = .{
+            .fd = self.fd,
+            .host = "127.0.0.1",
+            .port = self.port,
+            .server_cid = &self.server_cid,
+            .send_keys = quic_tls.quicKeys(self.client.client_app_secret, self.client.suite),
+            .pn = self.pn,
+            .recv = self.recv,
+        };
+        try app.send(frames);
+        self.pn = app.pn;
+    }
 };
 
 /// One handshake, then one stream and eight streams on that connection.
@@ -592,7 +670,10 @@ fn openSession(port: u16) !Session {
 }
 
 fn closeSession(session: *Session) void {
-    if (session.fd >= 0) _ = posix.system.close(session.fd);
+    if (session.fd >= 0) {
+        session.send(&close_frame) catch {};
+        _ = posix.system.close(session.fd);
+    }
     session.fd = -1;
 }
 
@@ -605,11 +686,7 @@ fn exchange(session: *Session, depth: usize, body: []u8) !usize {
     };
     var req: [2048]u8 = undefined;
     const req_n = try h3.writeGets(req[0..], paths[0..nstream], "localhost", session.next_id, session.next_id == 0);
-    var packet: [4096]u8 = undefined;
-    const app_c = quic_tls.quicKeys(session.client.client_app_secret, session.client.suite);
-    const app_n = try quic.writeShortPacket(&packet, &session.server_cid, req[0..req_n], app_c, session.pn);
-    session.pn += 1;
-    try sendUdp(session.fd, "127.0.0.1", session.port, packet[0..app_n]);
+    try session.send(req[0..req_n]);
 
     var seen = [_]bool{ false, false, false, false, false, false, false, false };
     var good: usize = 0;
@@ -623,7 +700,8 @@ fn exchange(session: *Session, depth: usize, body: []u8) !usize {
         };
         if ((got[0] & 0x80) != 0) continue;
         const app_s = quic_tls.quicKeys(session.client.server_app_secret, session.client.suite);
-        const opened = quic.openShortPayload(got, 8, app_s, &plain) catch return error.Packet;
+        const opened = quic_tls.openShortAfter(got, 8, app_s, &plain, session.recv.largest()) catch return error.Packet;
+        _ = session.recv.add(opened.packet_number);
         var j: usize = 0;
         while (j < nstream) : (j += 1) {
             if (seen[j]) continue;
@@ -697,9 +775,9 @@ fn feedCrypto(re: *CryptoReasm, payload: []const u8) ![]const u8 {
     return out;
 }
 
+/// True once every byte of stream 0 up to its FIN has arrived.
 fn pushStream0(re: *StreamReasm, payload: []const u8) !bool {
     var pos: usize = 0;
-    var fin = false;
     while (pos < payload.len) {
         if (try quic.skipAuxFrame(payload, &pos)) continue;
         if (pos >= payload.len) break;
@@ -718,11 +796,13 @@ fn pushStream0(re: *StreamReasm, payload: []const u8) !bool {
             if (start + n > re.buf.len) return error.NoSpace;
             @memcpy(re.buf[start..][0..n], payload[pos..][0..n]);
             re.have = @max(re.have, start + n);
-            if (frame_fin) fin = true;
+            re.got.setRangeValue(.{ .start = start, .end = start + n }, true);
+            if (frame_fin) re.end = start + n;
         }
         pos += n;
     }
-    return fin;
+    const end = re.end orelse return false;
+    return re.got.count() == end;
 }
 
 fn wrapStream(dst: []u8, data: []const u8) !usize {
@@ -765,8 +845,12 @@ fn sendUdp(fd: posix.fd_t, host: []const u8, port: u16, bytes: []const u8) !void
 }
 
 fn recvUdp(fd: posix.fd_t, buf: []u8) ![]u8 {
+    return recvUdpFor(fd, buf, patience_ms);
+}
+
+fn recvUdpFor(fd: posix.fd_t, buf: []u8, wait_ms: i32) ![]u8 {
     var pfd = [1]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-    const ready = posix.poll(&pfd, 500) catch return error.Socket;
+    const ready = posix.poll(&pfd, wait_ms) catch return error.Socket;
     if (ready == 0) return error.Timeout;
     var src: posix.sockaddr.in = undefined;
     var slen: posix.socklen_t = @sizeOf(posix.sockaddr.in);

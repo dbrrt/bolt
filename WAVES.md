@@ -11,7 +11,7 @@ Each wave is one shippable slice. Later waves wait on the depends line. A wave t
 - HTTP/1.1 on TCP, with keep-alive, pipelining, chunked bodies, `Expect: 100-continue`, and smuggling rejection.
 - Cleartext HTTP/2 on the same port, HPACK with a 4096-byte dynamic table, and the same handler.
 - Opt-in TLS 1.3 on TCP (`Limits.tls`). ALPN `h2` selects HTTP/2. Suites are AES-128-GCM and ChaCha20-Poly1305. X25519. ECDSA P-256. `server_name` is read, and `KeyUpdate` is answered. One certificate, sent without its chain. No resumption, no early data, no client certificates, no SNI selection.
-- Opt-in HTTP/3 (`Limits.http3`). QUIC v1, QPACK with dynamic-table capacity 0, no loss recovery on the wire, one-shot 0-RTT when early keys were installed, Retry when `http3_retry` is true, and path migration after `PATH_RESPONSE`.
+- Opt-in HTTP/3 (`Limits.http3`). QUIC v1, QPACK with dynamic-table capacity 0, loss recovery with a NewReno window, one-shot 0-RTT when early keys were installed, Retry when `http3_retry` is true, and path migration after `PATH_RESPONSE`.
 - Opt-in gRPC on HTTP/2 and HTTP/3: unary, server-streaming, client-streaming, and bidirectional. Up to 32 messages each way, and the handler runs once. `grpc_gzip` accepts gzip on one message.
 - `resp.setStream` (up to 8 chunks), `resp.acceptWebSocket` (HTTP/1.1, fragmented messages, payload cap 1 MiB), `resp.html`, `resp.json`, `cache`, and `notModified`.
 - `bolt.protobuf` singular, repeated, optional, oneof, and map fields, and a proto3 reader that writes Zig structs.
@@ -485,7 +485,7 @@ An idle TCP connection is closed, and an HTTP/2 client cannot reset streams with
 
 ### 059 — QUIC loss recovery
 
-A lost datagram is retransmitted. RFC 9002. The `Recovery` arithmetic exists, but neither the server nor the client calls it.
+A lost datagram is retransmitted. RFC 9002. In `src/`: acknowledgements, loss detection, probe timeouts, retransmission, and the congestion window on the server, and acknowledgement and repetition on the client. Still open: a response body larger than the reply buffer, which also needs the peer's flow-control limits.
 
 - In: sent-packet tracking, ACK processing, loss detection, probe timeouts, retransmission of CRYPTO and STREAM data, and the congestion window, on the server and on the HTTP/3 client.
 - Out: CUBIC, BBR, pacing, ECN.
