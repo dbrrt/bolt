@@ -207,6 +207,21 @@ pub fn sealShort(clear_header: []const u8, pn_offset: usize, payload: []const u8
 }
 
 pub fn openShort(packet: []u8, dcid_len: usize, keys: DirectionalKeys, out: []u8) Error!Opened {
+    return openShortAfter(packet, dcid_len, keys, out, null);
+}
+
+/// Restore a packet number sent in `len` bytes, given the largest one received. RFC 9000 appendix A.3.
+fn fullPacketNumber(short: u64, len: usize, largest: ?u64) u64 {
+    const expected = if (largest) |n| n + 1 else return short;
+    const window = @as(u64, 1) << @intCast(8 * len);
+    const candidate = (expected & ~(window - 1)) | short;
+    if (candidate + window / 2 <= expected) return candidate + window;
+    if (candidate > expected + window / 2 and candidate >= window) return candidate - window;
+    return candidate;
+}
+
+/// `openShort` for a connection that already received `largest`.
+pub fn openShortAfter(packet: []u8, dcid_len: usize, keys: DirectionalKeys, out: []u8, largest: ?u64) Error!Opened {
     if (dcid_len > 20 or packet.len < 1 + dcid_len + 20 or packet[0] & 0xc0 != 0x40) return error.Packet;
     const pn_offset = 1 + dcid_len;
     if (pn_offset + 4 + 16 > packet.len) return error.Packet;
@@ -221,6 +236,7 @@ pub fn openShort(packet: []u8, dcid_len: usize, keys: DirectionalKeys, out: []u8
     var pn: u64 = 0;
     i = 0;
     while (i < pn_len) : (i += 1) pn = (pn << 8) | packet[pn_offset + i];
+    pn = fullPacketNumber(pn, pn_len, largest);
     const header_len = pn_offset + pn_len;
     const ct_len = packet.len - header_len - 16;
     if (out.len < ct_len) return error.Packet;
@@ -1154,6 +1170,14 @@ fn writeVarintRaw(dst: []u8, value: u64) usize {
     std.mem.writeInt(u32, dst[0..4], @intCast(value), .big);
     dst[0] |= 0x80;
     return 4;
+}
+
+test "a truncated packet number is restored from the largest received" {
+    // RFC 9000 appendix A.3.
+    try std.testing.expectEqual(@as(u64, 0xa82f9b32), fullPacketNumber(0x9b32, 2, 0xa82f30ea));
+    try std.testing.expectEqual(@as(u64, 7), fullPacketNumber(7, 1, null));
+    try std.testing.expectEqual(@as(u64, 256), fullPacketNumber(0, 1, 255));
+    try std.testing.expectEqual(@as(u64, 254), fullPacketNumber(254, 1, 256));
 }
 
 test "p256 fixture matches its private key" {

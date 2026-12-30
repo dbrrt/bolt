@@ -101,10 +101,18 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
     };
 
     while (!srv.stop_flag.load(.acquire)) {
-        const ts_ptr: ?*const posix.timespec = if (incomplete_count > 0) &ts_storage else null;
+        var ts_ptr: ?*const posix.timespec = if (incomplete_count > 0) &ts_storage else null;
+        var udp_ts: posix.timespec = undefined;
+        if (udp.waitMs()) |ms| {
+            if (ts_ptr == null or ms < timeout_ms) {
+                udp_ts = .{ .sec = @intCast(@divTrunc(ms, 1000)), .nsec = @intCast(@mod(ms, 1000) * 1_000_000) };
+                ts_ptr = &udp_ts;
+            }
+        }
 
         const n = std.Io.Kqueue.kevent(kq, changes[0..change_len], &events, ts_ptr) catch continue;
         change_len = 0;
+        udp.tick();
 
         for (events[0..n]) |ev| {
             if (ev.udata == server.udp_tag) {

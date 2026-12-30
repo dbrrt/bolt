@@ -120,6 +120,7 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
     const tag_inbox: u64 = 1 << 59;
     const tag_timer: u64 = 1 << 58;
     const tag_udp: u64 = 1 << 57;
+    const tag_udp_timer: u64 = 1 << 56;
     const use_fast = (srv.handler == &conn_mod.benchmarkHandler);
 
     const timeout_ms: i64 = @intCast(srv.limits.idle_timeout_ms);
@@ -162,8 +163,20 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
         _ = ring.poll_add(tag_udp, ufd, posix.POLL.IN) catch {};
     }
 
+    // Earliest retransmission wakeup already asked of the ring. The kernel copies the timespec on submit.
+    var udp_wake_ms: i64 = std.math.maxInt(i64);
+    var udp_ts: linux.kernel_timespec = undefined;
+
     var cqes: [256]linux.io_uring_cqe = undefined;
     while (!srv.stop_flag.load(.acquire)) {
+        const udp_due = udp.timerMs();
+        if (udp_due < udp_wake_ms) {
+            const ms = @max(1, udp_due - server.monotonicMs());
+            udp_ts = .{ .sec = @divTrunc(ms, 1000), .nsec = @mod(ms, 1000) * 1_000_000 };
+            if (ring.timeout(tag_udp_timer, &udp_ts, 0, 0)) |_| {
+                udp_wake_ms = udp_due;
+            } else |_| {}
+        }
         _ = ring.submit_and_wait(1) catch continue;
         const count = ring.copy_cqes(&cqes, 0) catch continue;
 
@@ -173,6 +186,11 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
                 if (ufd >= 0 and !srv.stop_flag.load(.acquire)) {
                     _ = ring.poll_add(tag_udp, ufd, posix.POLL.IN) catch {};
                 }
+                continue;
+            }
+            if (cqe.user_data == tag_udp_timer) {
+                udp_wake_ms = std.math.maxInt(i64);
+                udp.tick();
                 continue;
             }
             if (cqe.user_data == tag_inbox) {

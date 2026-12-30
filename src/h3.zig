@@ -163,7 +163,6 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
     }
 
     var n: usize = 0;
-    var wrote_ctrl = false;
     for (ids[0..nids]) |req_id| {
         if (answered(qconn, req_id)) continue;
         if (frameCancels(payload, req_id)) {
@@ -312,15 +311,7 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
                 },
             }
             http.state = .responding;
-            if (!wrote_ctrl) {
-                _ = try ensureStream(qconn, 3, true);
-                _ = try ensureStream(qconn, 7, true);
-                _ = try ensureStream(qconn, 11, true);
-                n += try writeStream(dst[n..], 3, &[_]u8{ 0x00, 0x04, 0x00 }, true);
-                n += try writeStream(dst[n..], 7, &[_]u8{0x02}, true);
-                n += try writeStream(dst[n..], 11, &[_]u8{0x03}, true);
-                wrote_ctrl = true;
-            }
+            n += try openServerStreams(qconn, dst[n..]);
             const streamed = resp.grpc_stream and !resp.grpc_overflow;
             const grpc_payload: ?[]const u8 = if (resp.grpc_overflow) null else if (streamed) resp.grpc_framed else grpc_body;
             n += try writeGrpcAnswer(dst[n..], req_id, &resp, grpc_payload, status_text, message, streamed);
@@ -400,15 +391,7 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
             }
         } else if (send_body.len != 0) flen += try writeH3(framed[flen..], 0x00, send_body);
 
-        if (!wrote_ctrl) {
-            _ = try ensureStream(qconn, 3, true);
-            _ = try ensureStream(qconn, 7, true);
-            _ = try ensureStream(qconn, 11, true);
-            n += try writeStream(dst[n..], 3, &[_]u8{ 0x00, 0x04, 0x00 }, true);
-            n += try writeStream(dst[n..], 7, &[_]u8{0x02}, true);
-            n += try writeStream(dst[n..], 11, &[_]u8{0x03}, true);
-            wrote_ctrl = true;
-        }
+        n += try openServerStreams(qconn, dst[n..]);
         n += try writeStream(dst[n..], req_id, framed[0..flen], true);
         http.state = .closed;
         http.active = false;
@@ -426,6 +409,7 @@ pub fn releaseAnswered(qconn: *quic.QuicConn) void {
     while (i < qconn.stream_count) {
         const s = qconn.streams[i];
         if (!s.unidirectional and s.send_off != 0) {
+            qconn.rel.finished.add(s.id);
             qconn.streams[i] = qconn.streams[qconn.stream_count - 1];
             qconn.stream_count -= 1;
             continue;
@@ -446,7 +430,20 @@ fn handlerBusy(qconn: *const quic.QuicConn) bool {
     return false;
 }
 
+/// The control and QPACK streams, with the first reply. They stay open for the whole connection:
+/// closing one is H3_CLOSED_CRITICAL_STREAM. RFC 9114 section 6.2.1.
+fn openServerStreams(qconn: *quic.QuicConn, dst: []u8) Error!usize {
+    if (qconn.server_streams_open) return 0;
+    for ([_]u64{ 3, 7, 11 }) |id| _ = try ensureStream(qconn, id, true);
+    var n = try writeStream(dst, 3, &[_]u8{ 0x00, 0x04, 0x00 }, false);
+    n += try writeStream(dst[n..], 7, &[_]u8{0x02}, false);
+    n += try writeStream(dst[n..], 11, &[_]u8{0x03}, false);
+    qconn.server_streams_open = true;
+    return n;
+}
+
 fn answered(qconn: *const quic.QuicConn, id: u64) bool {
+    if (qconn.rel.finished.contains(id)) return true;
     for (qconn.streams[0..qconn.stream_count]) |s| {
         if (s.id == id and s.send_off != 0) return true;
     }
