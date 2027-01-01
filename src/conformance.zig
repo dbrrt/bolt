@@ -1527,6 +1527,56 @@ test "HTTP/3 UDP retrieval and TCP on the same port stays HTTP/1.1" {
     try std.testing.expect(std.mem.endsWith(u8, buf[0..n], conn.plaintext_body));
 }
 
+/// 5 MiB with no short period, so a chunk at the wrong offset shows.
+var h3_large: [5 * 1024 * 1024]u8 = undefined;
+
+fn h3Large(req: *const conn.Request, resp: *conn.Response) void {
+    resp.body = if (std.mem.eql(u8, req.target, "/large")) &h3_large else conn.plaintext_body;
+}
+
+test "HTTP/3 body larger than the peer's credit arrives whole with 1% loss" {
+    for (&h3_large, 0..) |*b, i| b.* = @truncate((i *% 2654435761) >> 11);
+    var srv = server.Server.init("127.0.0.1", 0, h3Large, .{
+        .workers = 1,
+        .http3 = true,
+        .http3_cert_pem = h3_fixture.cert_pem,
+        .http3_key_pem = h3_fixture.key_pem,
+    });
+    try srv.listen();
+    const port = std.mem.bigToNative(u16, srv.bound_addr.port);
+    const th = try std.Thread.spawn(.{}, runTestServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+    const body = try std.testing.allocator.alloc(u8, h3_large.len);
+    defer std.testing.allocator.free(body);
+
+    // The client refuses a byte past either limit, so each case shows that limit held.
+    const small = 16 * 1024;
+    const wide = 8 * 1024 * 1024;
+    const cases = [_]h3_test_client.Net{
+        .{ .max_data = wide, .max_stream = small },
+        .{ .max_data = small, .max_stream = wide },
+        .{ .max_data = small, .max_stream = small, .lose_one_in = 100 },
+        .{ .max_data = wide, .max_stream = wide, .lose_one_in = 100 },
+    };
+    for (cases) |case| {
+        var net = case;
+        @memset(body, 0);
+        const got = try h3_test_client.fetchOver(port, "/large", body, &net);
+        try std.testing.expectEqual(@as(u16, 200), got.status);
+        try std.testing.expect(std.mem.eql(u8, &h3_large, got.body));
+        if (case.lose_one_in != 0) try std.testing.expect(net.lost >= 40);
+    }
+
+    // Nothing follows the lost packet, so only the server's timer can bring it back.
+    var net: h3_test_client.Net = .{ .lose_fin = true };
+    const got = try h3_test_client.fetchOver(port, "/small", body, &net);
+    try std.testing.expectEqualStrings(conn.plaintext_body, got.body);
+    try std.testing.expectEqual(@as(usize, 1), net.lost);
+}
+
 fn moqEcho(_: *quic.QuicConn, payload: []const u8, out: []u8) usize {
     const Box = struct {
         var bytes: [32]u8 = undefined;

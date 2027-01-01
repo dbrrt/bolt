@@ -6,6 +6,7 @@ const h3 = @import("h3.zig");
 const loadgen = @import("loadgen.zig");
 const h3_fixture = @import("h3_fixture.zig");
 const quic = @import("quic.zig");
+const quic_link = @import("quic_link.zig");
 const quic_tls = @import("quic_tls.zig");
 
 pub const PipeMode = enum {
@@ -191,33 +192,68 @@ fn takeBodies(payload: []const u8, have: *[3]bool) !void {
 
 /// One GET against an HTTP/3 server already listening on `127.0.0.1:port`.
 pub fn fetch(port: u16, path: []const u8, authority: []const u8, body_buf: []u8) !Fetch {
-    return fetchWith("127.0.0.1", port, path, authority, body_buf, true, null, null, "");
+    return fetchWith("127.0.0.1", port, path, authority, body_buf, .{});
+}
+
+/// The credit this client offers and the packets it loses on purpose.
+pub const Net = struct {
+    max_data: u64 = 1_048_576,
+    max_stream: u64 = 1_048_576,
+    /// Lose one 1-RTT packet in this many, each way. 0 loses none.
+    lose_one_in: usize = 0,
+    /// Lose the first packet that ends the response.
+    lose_fin: bool = false,
+    /// Set by the fetch: packets lost on purpose, and the ones that arrived or left.
+    lost: usize = 0,
+    passed: usize = 0,
+
+    fn loses(self: *Net) bool {
+        if (self.lose_one_in != 0 and (self.lost + self.passed) % self.lose_one_in == self.lose_one_in / 2) {
+            self.lost += 1;
+            return true;
+        }
+        self.passed += 1;
+        return false;
+    }
+};
+
+/// `fetch` over a network with the given credit and loss.
+pub fn fetchOver(port: u16, path: []const u8, body_buf: []u8, net: *Net) !Fetch {
+    return fetchWith("127.0.0.1", port, path, "localhost", body_buf, .{ .net = net });
 }
 
 /// One request to `host`:`port`. `expect_der` is the certificate the handshake must present.
 pub fn fetchPublic(host: []const u8, port: u16, path: []const u8, authority: []const u8, body_buf: []u8, expect_der: []const u8) !Fetch {
-    return fetchWith(host, port, path, authority, body_buf, true, null, null, expect_der);
+    return fetchWith(host, port, path, authority, body_buf, .{ .expect_der = expect_der });
 }
 
 /// Handshake with `alpn`, send `frames` as one 1-RTT packet, and return the server's 1-RTT payload.
 pub fn fetchFrames(port: u16, alpn: []const u8, frames: []const u8, out: []u8) ![]const u8 {
-    const got = try fetchWith("127.0.0.1", port, "/", "localhost", out, false, alpn, frames, "");
+    const got = try fetchWith("127.0.0.1", port, "/", "localhost", out, .{ .verify_cert = false, .alpn = alpn, .raw = frames });
     return got.body;
 }
 
-/// `fetch`, with the choice of checking the certificate's own signature. Load generators turn it off
-/// so the measurement is the server's handshake and not a second P-256 verification in the client.
+const Options = struct {
+    /// Check the certificate's own signature. Load generators turn it off so the measurement is
+    /// the server's handshake and not a second P-256 verification in the client.
+    verify_cert: bool = true,
+    expect_der: []const u8 = "",
+    alpn: ?[]const u8 = null,
+    /// Frames to send in place of the GET. The first 1-RTT payload is the result.
+    raw: ?[]const u8 = null,
+    net: ?*Net = null,
+};
+
 fn fetchWith(
     host: []const u8,
     port: u16,
     path: []const u8,
     authority: []const u8,
     body_buf: []u8,
-    verify_cert: bool,
-    alpn: ?[]const u8,
-    raw: ?[]const u8,
-    expect_der: []const u8,
+    opts: Options,
 ) !Fetch {
+    var plain_net: Net = .{};
+    const net = opts.net orelse &plain_net;
     const fd = try udpSocket();
     defer _ = posix.system.close(fd);
 
@@ -230,9 +266,11 @@ fn fetchWith(
     quic.randomBytes(&local);
     quic.randomBytes(&original);
     var client = try quic_tls.Handshake.initClient(seed, random_bytes, local, original);
-    client.verify_cert_signature = verify_cert;
-    client.expect_der = expect_der;
-    if (alpn) |name| try client.setAlpn(&.{name});
+    client.verify_cert_signature = opts.verify_cert;
+    client.expect_der = opts.expect_der;
+    client.max_data = net.max_data;
+    client.max_stream = net.max_stream;
+    if (opts.alpn) |name| try client.setAlpn(&.{name});
     try client.writeClientHello();
 
     var frame: [1200]u8 = undefined;
@@ -250,7 +288,6 @@ fn fetchWith(
     var sent_get = false;
     var initial_re: CryptoReasm = .{};
     var hs_re: CryptoReasm = .{};
-    var resp_re: StreamReasm = .{};
 
     var attempt: usize = 0;
     while (attempt < 16) : (attempt += 1) {
@@ -271,13 +308,13 @@ fn fetchWith(
                 sent_fin = true;
             }
             if (sent_fin and !sent_get) {
-                var req: [512]u8 = undefined;
-                const req_bytes = if (raw) |frames| frames else blk: {
+                const frames = opts.raw orelse {
+                    var req: [512]u8 = undefined;
                     const req_n = try h3.writeGet(&req, path, authority);
-                    break :blk req[0..req_n];
+                    return receive(fd, host, port, &client, server_cid, req[0..req_n], body_buf, net);
                 };
                 const app_c = quic_tls.quicKeys(client.client_app_secret, client.suite);
-                const app_n = try quic.writeShortPacket(&packet, &server_cid, req_bytes, app_c, 0);
+                const app_n = try quic.writeShortPacket(&packet, &server_cid, frames, app_c, 0);
                 try sendUdp(fd, host, port, packet[0..app_n]);
                 sent_get = true;
             }
@@ -286,34 +323,213 @@ fn fetchWith(
         if (!sent_get or !client.app_keys_ready) return error.Packet;
         const app_s = quic_tls.quicKeys(client.server_app_secret, client.suite);
         const opened = try quic.openShortPayload(got, 8, app_s, &plain);
-        if (raw != null) {
-            if (opened.payload_len > body_buf.len) return error.NoSpace;
-            @memcpy(body_buf[0..opened.payload_len], plain[0..opened.payload_len]);
-            return .{ .status = 200, .body = body_buf[0..opened.payload_len] };
-        }
-        if (!try pushStream0(&resp_re, plain[0..opened.payload_len])) continue;
-        var wrapped: [4096]u8 = undefined;
-        const wn = try wrapStream(&wrapped, resp_re.buf[0..resp_re.have]);
-        const reply = try h3.readReply(wrapped[0..wn], body_buf);
-        const close_frame = [_]u8{ 0x1c, 0x00, 0x00, 0x00 };
-        const app_c = quic_tls.quicKeys(client.client_app_secret, client.suite);
-        if (quic.writeShortPacket(&packet, &server_cid, &close_frame, app_c, 1)) |close_n| {
-            sendUdp(fd, host, port, packet[0..close_n]) catch {};
-        } else |_| {}
-        return .{ .status = reply.status, .body = body_buf[0..reply.body_len] };
+        if (opened.payload_len > body_buf.len) return error.NoSpace;
+        @memcpy(body_buf[0..opened.payload_len], plain[0..opened.payload_len]);
+        return .{ .status = 200, .body = body_buf[0..opened.payload_len] };
     }
     return error.Timeout;
 }
+
+/// Response head and frame headers that may come on top of the caller's body buffer.
+const head_room = 16 * 1024;
+/// A server that says nothing for this long is gone.
+const quiet_ms = 5000;
+
+/// Send `request` and collect the response on stream 0. Acknowledges, grants credit, and repeats what was lost.
+fn receive(
+    fd: posix.fd_t,
+    host: []const u8,
+    port: u16,
+    client: *const quic_tls.Handshake,
+    server_cid: [8]u8,
+    request: []const u8,
+    body_buf: []u8,
+    net: *Net,
+) !Fetch {
+    const app_c = quic_tls.quicKeys(client.client_app_secret, client.suite);
+    const app_s = quic_tls.quicKeys(client.server_app_secret, client.suite);
+    var link: quic_link.Link = .{ .auto_grant = false, .blob = request, .blob_due = true };
+    var pn: u64 = 0;
+    var re: Reassembly = .{ .limit = body_buf.len + head_room, .data_credit = net.max_data, .stream_credit = net.max_stream };
+    defer re.deinit();
+    var lose_fin = net.lose_fin;
+    var out: [quic.max_datagram]u8 = undefined;
+    var recv_buf: [4096]u8 = undefined;
+    var plain: [4096]u8 = undefined;
+    var heard = nowMs();
+    while (!re.complete()) {
+        var now = nowMs();
+        if (now - heard >= quiet_ms) return error.Timeout;
+        link.onTimer(now);
+        while (link.nextPacket(&server_cid, app_c, &pn, now, &out)) |n| {
+            if (!net.loses()) try sendUdp(fd, host, port, out[0..n]);
+        }
+        var wait = heard + quiet_ms - now;
+        const due = link.deadline();
+        if (due != 0) wait = @min(wait, @max(due - now, 0));
+        for (0..32) |_| {
+            const got = recvUdpFor(fd, &recv_buf, @intCast(wait)) catch |err| {
+                if (err == error.Timeout) break;
+                return err;
+            };
+            wait = 0;
+            if ((got[0] & 0x80) != 0) continue;
+            const opened = quic.openShortNext(got, 8, app_s, link.recv.next(), &plain) catch continue;
+            const payload = plain[0..opened.payload_len];
+            if (net.loses()) continue;
+            if (lose_fin and endsReply(payload)) {
+                lose_fin = false;
+                net.lost += 1;
+                continue;
+            }
+            now = nowMs();
+            heard = now;
+            if (link.recv.has(opened.packet_number)) {
+                link.ack_due = true;
+                continue;
+            }
+            // Without room to keep it, the packet counts as lost and the server sends it again.
+            if (!try re.take(payload)) continue;
+            _ = link.recv.add(opened.packet_number);
+            try link.take(payload, now, pn);
+        }
+        if (re.nextCredit(net)) link.grant(re.data_credit, 0, re.stream_credit);
+    }
+    const reply = try h3.readReplyStream(re.bytes[0..re.whole], body_buf);
+    const close_frame = [_]u8{ 0x1c, 0x00, 0x00, 0x00 };
+    if (quic.writeShortPacket(&out, &server_cid, &close_frame, app_c, pn)) |n| {
+        sendUdp(fd, host, port, out[0..n]) catch {};
+    } else |_| {}
+    return .{ .status = reply.status, .body = body_buf[0..reply.body_len] };
+}
+
+fn endsReply(payload: []const u8) bool {
+    var pos: usize = 0;
+    while (pos < payload.len) {
+        if (payload[pos] & 0xf8 == 0x08) {
+            const s = quic.readStream(payload, &pos) catch return false;
+            if (s.id == 0 and s.fin) return true;
+        } else if (!(quic.skipAuxFrame(payload, &pos) catch return false)) return false;
+    }
+    return false;
+}
+
+/// Stream 0 put back in order, and the credit the server has for it. A server that sends past its credit is refused.
+const Reassembly = struct {
+    const Span = struct { lo: usize, hi: usize };
+
+    limit: usize,
+    data_credit: u64,
+    stream_credit: u64,
+    bytes: []u8 = &.{},
+    /// Bytes from the start with no hole.
+    whole: usize = 0,
+    end: ?usize = null,
+    /// What arrived past the first hole. No two spans touch.
+    spans: [64]Span = undefined,
+    span_count: usize = 0,
+    /// Highest offset on stream 0 and on the server's three unidirectional streams.
+    tops: [4]u64 = [_]u64{0} ** 4,
+
+    fn deinit(self: *Reassembly) void {
+        std.heap.smp_allocator.free(self.bytes);
+    }
+
+    fn complete(self: *const Reassembly) bool {
+        return self.end != null and self.whole == self.end.?;
+    }
+
+    fn received(self: *const Reassembly) u64 {
+        var sum: u64 = 0;
+        for (self.tops) |t| sum += t;
+        return sum;
+    }
+
+    /// Raise both limits once half of either window is used. RFC 9000 section 4.2.
+    fn nextCredit(self: *Reassembly, net: *const Net) bool {
+        const used = self.whole + self.tops[1] + self.tops[2] + self.tops[3];
+        if (self.data_credit -| used >= net.max_data / 2 and self.stream_credit -| self.whole >= net.max_stream / 2) return false;
+        const data = @max(self.data_credit, used + net.max_data);
+        const stream = @max(self.stream_credit, self.whole + net.max_stream);
+        if (data == self.data_credit and stream == self.stream_credit) return false;
+        self.data_credit = data;
+        self.stream_credit = stream;
+        return true;
+    }
+
+    /// False when there is no room to keep all of `payload`.
+    fn take(self: *Reassembly, payload: []const u8) !bool {
+        var pos: usize = 0;
+        while (pos < payload.len) {
+            const b = payload[pos];
+            if (b & 0xf8 == 0x08) {
+                if (!try self.place(try quic.readStream(payload, &pos))) return false;
+                continue;
+            }
+            if (b == 0x1c or b == 0x1d) return error.Protocol;
+            if (b == 0x04) {
+                var at = pos + 1;
+                if (try quic.readVarint(payload, &at) == 0) return error.Protocol;
+            }
+            if (!try quic.skipAuxFrame(payload, &pos)) return error.Packet;
+        }
+        return true;
+    }
+
+    fn place(self: *Reassembly, s: quic.StreamSlice) !bool {
+        const top = s.offset + s.data.len;
+        const which: usize = if (s.id == 0) 0 else switch (s.id) {
+            3, 7, 11 => @intCast((s.id >> 2) + 1),
+            else => return error.Protocol,
+        };
+        self.tops[which] = @max(self.tops[which], top);
+        if (self.received() > self.data_credit) return error.Protocol;
+        if (which != 0) {
+            // The control and QPACK streams stay open. RFC 9114 section 6.2.1.
+            if (s.fin) return error.Protocol;
+            return true;
+        }
+        if (top > self.stream_credit) return error.Protocol;
+        if (top > self.limit) return error.NoSpace;
+        var span: Span = .{ .lo = @intCast(s.offset), .hi = @intCast(top) };
+        if (s.fin) {
+            if (self.end) |end| if (end != span.hi) return error.Protocol;
+            self.end = span.hi;
+        }
+        if (self.end) |end| if (self.tops[0] > end) return error.Protocol;
+        if (span.hi <= self.whole) return true;
+        if (span.lo > self.whole and self.span_count == self.spans.len) return false;
+        if (span.hi > self.bytes.len) {
+            const size = @min(self.limit, @max(span.hi, 2 * self.bytes.len, 4096));
+            self.bytes = std.heap.smp_allocator.realloc(self.bytes, size) catch return error.NoSpace;
+        }
+        @memcpy(self.bytes[span.lo..span.hi], s.data);
+        if (span.lo <= self.whole) span.lo = 0;
+        var i: usize = 0;
+        while (i < self.span_count) {
+            const other = self.spans[i];
+            if (other.lo > span.hi or other.hi < span.lo) {
+                i += 1;
+                continue;
+            }
+            span = .{ .lo = @min(span.lo, other.lo), .hi = @max(span.hi, other.hi) };
+            self.span_count -= 1;
+            self.spans[i] = self.spans[self.span_count];
+        }
+        if (span.lo == 0) {
+            self.whole = span.hi;
+        } else {
+            self.spans[self.span_count] = span;
+            self.span_count += 1;
+        }
+        return true;
+    }
+};
 
 const CryptoReasm = struct {
     buf: [8192]u8 = undefined,
     contig: usize = 0,
     fed: usize = 0,
-};
-
-const StreamReasm = struct {
-    buf: [4096]u8 = undefined,
-    have: usize = 0,
 };
 
 pub const LoadResult = struct {
@@ -398,7 +614,7 @@ fn loadWorker(w: *LoadWorker) void {
     var body: [64]u8 = undefined;
     while (monoNs() < w.end_ns) {
         const t0 = monoNs();
-        const got = fetchWith("127.0.0.1", w.port, "/plaintext", "localhost", &body, false, null, null, "") catch |err| {
+        const got = fetchWith("127.0.0.1", w.port, "/plaintext", "localhost", &body, .{ .verify_cert = false }) catch |err| {
             if (monoNs() >= w.warmup_ns) {
                 if (w.errors == 0) std.log.err("h3 fetch: {s}", .{@errorName(err)});
                 w.errors += 1;
@@ -428,6 +644,10 @@ fn monoNs() i128 {
     }
 }
 
+fn nowMs() i64 {
+    return @intCast(@divTrunc(monoNs(), std.time.ns_per_ms));
+}
+
 fn percentile(sorted: []const u64, pct: usize) u64 {
     if (sorted.len == 0) return 0;
     const idx = @min(sorted.len - 1, sorted.len * pct / 100);
@@ -441,6 +661,9 @@ const Session = struct {
     server_cid: [8]u8,
     pn: u64 = 0,
     next_id: u64 = 0,
+    link: quic_link.Link = .{},
+    /// The last request packet's frames, kept until the server acknowledges them.
+    req: [1100]u8 = undefined,
 };
 
 /// One handshake, then one stream and eight streams on that connection.
@@ -603,13 +826,16 @@ fn exchange(session: *Session, depth: usize, body: []u8) !usize {
         "/plaintext", "/plaintext", "/plaintext", "/plaintext",
         "/plaintext", "/plaintext", "/plaintext", "/plaintext",
     };
-    var req: [2048]u8 = undefined;
-    const req_n = try h3.writeGets(req[0..], paths[0..nstream], "localhost", session.next_id, session.next_id == 0);
-    var packet: [4096]u8 = undefined;
+    const link = &session.link;
+    const req_n = try h3.writeGets(&session.req, paths[0..nstream], "localhost", session.next_id, session.next_id == 0);
+    var packet: [quic.max_datagram]u8 = undefined;
     const app_c = quic_tls.quicKeys(session.client.client_app_secret, session.client.suite);
-    const app_n = try quic.writeShortPacket(&packet, &session.server_cid, req[0..req_n], app_c, session.pn);
-    session.pn += 1;
-    try sendUdp(session.fd, "127.0.0.1", session.port, packet[0..app_n]);
+    link.blob = session.req[0..req_n];
+    link.blob_due = true;
+    // The ACK for the last responses goes in the same packet.
+    while (link.nextPacket(&session.server_cid, app_c, &session.pn, nowMs(), &packet)) |n| {
+        try sendUdp(session.fd, "127.0.0.1", session.port, packet[0..n]);
+    }
 
     var seen = [_]bool{ false, false, false, false, false, false, false, false };
     var good: usize = 0;
@@ -623,7 +849,12 @@ fn exchange(session: *Session, depth: usize, body: []u8) !usize {
         };
         if ((got[0] & 0x80) != 0) continue;
         const app_s = quic_tls.quicKeys(session.client.server_app_secret, session.client.suite);
-        const opened = quic.openShortPayload(got, 8, app_s, &plain) catch return error.Packet;
+        const opened = quic.openShortNext(got, 8, app_s, link.recv.next(), &plain) catch return error.Packet;
+        if (!link.recv.add(opened.packet_number)) {
+            link.ack_due = true;
+            continue;
+        }
+        try link.take(plain[0..opened.payload_len], nowMs(), session.pn);
         var j: usize = 0;
         while (j < nstream) : (j += 1) {
             if (seen[j]) continue;
@@ -697,44 +928,6 @@ fn feedCrypto(re: *CryptoReasm, payload: []const u8) ![]const u8 {
     return out;
 }
 
-fn pushStream0(re: *StreamReasm, payload: []const u8) !bool {
-    var pos: usize = 0;
-    var fin = false;
-    while (pos < payload.len) {
-        if (try quic.skipAuxFrame(payload, &pos)) continue;
-        if (pos >= payload.len) break;
-        const b = payload[pos];
-        if (b & 0xf8 != 0x08) return error.Packet;
-        const frame_fin = (b & 0x01) != 0;
-        pos += 1;
-        const sid = try quic.readVarint(payload, &pos);
-        const off: u64 = if ((b & 0x04) != 0) try quic.readVarint(payload, &pos) else 0;
-        const rest = payload.len - pos;
-        const len: u64 = if ((b & 0x02) != 0) try quic.readVarint(payload, &pos) else rest;
-        if (pos + len > payload.len) return error.Packet;
-        const n: usize = @intCast(len);
-        if (sid == 0) {
-            const start: usize = @intCast(off);
-            if (start + n > re.buf.len) return error.NoSpace;
-            @memcpy(re.buf[start..][0..n], payload[pos..][0..n]);
-            re.have = @max(re.have, start + n);
-            if (frame_fin) fin = true;
-        }
-        pos += n;
-    }
-    return fin;
-}
-
-fn wrapStream(dst: []u8, data: []const u8) !usize {
-    if (dst.len < 4 + data.len) return error.NoSpace;
-    dst[0] = 0x0a;
-    var n: usize = 1;
-    n += try quic.writeVarint(dst[n..], 0);
-    n += try quic.writeVarint(dst[n..], data.len);
-    @memcpy(dst[n..][0..data.len], data);
-    return n + data.len;
-}
-
 fn udpSocket() !posix.fd_t {
     const rc = posix.system.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
     if (posix.errno(rc) != .SUCCESS) return error.Socket;
@@ -765,8 +958,12 @@ fn sendUdp(fd: posix.fd_t, host: []const u8, port: u16, bytes: []const u8) !void
 }
 
 fn recvUdp(fd: posix.fd_t, buf: []u8) ![]u8 {
+    return recvUdpFor(fd, buf, 500);
+}
+
+fn recvUdpFor(fd: posix.fd_t, buf: []u8, wait_ms: i32) ![]u8 {
     var pfd = [1]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-    const ready = posix.poll(&pfd, 500) catch return error.Socket;
+    const ready = posix.poll(&pfd, wait_ms) catch return error.Socket;
     if (ready == 0) return error.Timeout;
     var src: posix.sockaddr.in = undefined;
     var slen: posix.socklen_t = @sizeOf(posix.sockaddr.in);

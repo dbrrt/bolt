@@ -95,6 +95,7 @@ test {
     _ = conformance;
     _ = quic;
     _ = quic_tls;
+    _ = @import("quic_link.zig");
     _ = tls;
     _ = ws;
     _ = qpack;

@@ -107,7 +107,20 @@ pub fn runKqueueWorker(srv: *server.Server, worker_id: usize) void {
 
         for (events[0..n]) |ev| {
             if (ev.udata == server.udp_tag) {
-                udp.pump(srv);
+                if (ev.filter == std.c.EVFILT.READ) udp.pump(srv);
+                udp.runTimers();
+                if (udp.waitMs()) |ms| {
+                    // Adding the timer again replaces the one that is set.
+                    const arm = [1]posix.Kevent{.{
+                        .ident = @intCast(ufd),
+                        .filter = std.c.EVFILT.TIMER,
+                        .flags = std.c.EV.ADD | std.c.EV.ENABLE | std.c.EV.ONESHOT,
+                        .fflags = 0,
+                        .data = @intCast(@max(ms, 1)),
+                        .udata = server.udp_tag,
+                    }};
+                    _ = std.Io.Kqueue.kevent(kq, &arm, &.{}, null) catch {};
+                }
                 continue;
             }
             if (ev.udata == server.inbox_tag) {

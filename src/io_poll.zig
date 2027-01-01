@@ -77,6 +77,7 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
     var rr_next: usize = 0;
     const use_fast = (srv.handler == &conn_mod.benchmarkHandler);
     const timeout_ms: i64 = @intCast(srv.limits.idle_timeout_ms);
+    var udp_wait: i32 = -1;
 
     while (!srv.stop_flag.load(.acquire)) {
         for (0..count) |i| {
@@ -88,10 +89,16 @@ pub fn runPollWorker(srv: *server.Server, worker_id: usize) void {
         pfds[1].revents = 0;
         pfds[2].revents = 0;
 
-        const poll_timeout: i32 = if (incomplete_count > 0) @intCast(@min(@as(i64, 1000), @max(@as(i64, 1), timeout_ms))) else -1;
+        const tcp_wait: i32 = if (incomplete_count > 0) @intCast(@min(@as(i64, 1000), @max(@as(i64, 1), timeout_ms))) else -1;
+        // As unsigned numbers, "no timeout" is the largest, so the shorter wait wins.
+        const poll_timeout: i32 = @bitCast(@min(@as(u32, @bitCast(tcp_wait)), @as(u32, @bitCast(udp_wait))));
         _ = posix.poll(pfds[0 .. count + 3], poll_timeout) catch continue;
 
-        if (udp.fd >= 0 and (pfds[2].revents & posix.POLL.IN) != 0) udp.pump(srv);
+        if (udp.fd >= 0) {
+            if ((pfds[2].revents & posix.POLL.IN) != 0) udp.pump(srv);
+            udp.runTimers();
+            udp_wait = if (udp.waitMs()) |ms| @intCast(@min(ms, 60_000)) else -1;
+        }
 
         if (pfds[1].revents != 0) {
             if ((pfds[1].revents & posix.POLL.HUP) != 0 and srv.stop_flag.load(.acquire)) return;

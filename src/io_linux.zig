@@ -122,6 +122,7 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
     const tag_inbox: u64 = 1 << 59;
     const tag_timer: u64 = 1 << 58;
     const tag_udp: u64 = 1 << 57;
+    const tag_udp_timer: u64 = tag_udp | 1;
     const use_fast = (srv.handler == &conn_mod.benchmarkHandler);
 
     const timeout_ms: i64 = @intCast(srv.limits.idle_timeout_ms);
@@ -164,16 +165,35 @@ pub fn runIoUringWorker(srv: *server.Server, worker_id: usize) void {
         _ = ring.poll_add(tag_udp, ufd, posix.POLL.IN) catch {};
     }
 
+    // The kernel reads the timespec at submit, so it outlives the loop body.
+    var udp_ts: linux.kernel_timespec = undefined;
+    var udp_armed_at: i64 = 0;
+
     var cqes: [256]linux.io_uring_cqe = undefined;
     while (!srv.stop_flag.load(.acquire)) {
         _ = ring.submit_and_wait(1) catch continue;
         const count = ring.copy_cqes(&cqes, 0) catch continue;
 
         for (cqes[0..count]) |cqe| {
-            if (cqe.user_data == tag_udp) {
-                if (cqe.res >= 0) udp.pump(srv);
-                if (ufd >= 0 and !srv.stop_flag.load(.acquire)) {
-                    _ = ring.poll_add(tag_udp, ufd, posix.POLL.IN) catch {};
+            if (cqe.user_data | 1 == tag_udp_timer) {
+                if (cqe.user_data == tag_udp_timer) {
+                    udp_armed_at = 0;
+                } else {
+                    if (cqe.res >= 0) udp.pump(srv);
+                    if (ufd >= 0 and !srv.stop_flag.load(.acquire)) {
+                        _ = ring.poll_add(tag_udp, ufd, posix.POLL.IN) catch {};
+                    }
+                }
+                udp.runTimers();
+                if (udp.waitMs()) |ms| {
+                    const at = server.monotonicMs() + ms;
+                    // A timer that fires early finds nothing due and is set again.
+                    if (udp_armed_at == 0 or at < udp_armed_at) {
+                        udp_ts = .{ .sec = @divTrunc(ms, 1000), .nsec = @mod(ms, 1000) * 1_000_000 };
+                        if (ring.timeout(tag_udp_timer, &udp_ts, 0, 0)) |_| {
+                            udp_armed_at = at;
+                        } else |_| {}
+                    }
                 }
                 continue;
             }

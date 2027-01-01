@@ -2,6 +2,8 @@ const std = @import("std");
 const conn = @import("conn.zig");
 const qpack = @import("qpack.zig");
 const quic = @import("quic.zig");
+const quic_link = @import("quic_link.zig");
+const response_mod = @import("response.zig");
 const grpc = @import("grpc.zig");
 
 pub const Error = error{
@@ -139,7 +141,35 @@ pub fn writeReply(limits: conn.Limits, payload: []const u8, handler: conn.Handle
 }
 
 /// Open the server control and QPACK streams, decode one request into `qconn.header_arena`, and run the handler once.
+/// Responses go to `dst`, or to `qconn.link` when it is on. Then `dst` only gets a CONNECTION_CLOSE.
 pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, handler: conn.Handler, dst: []u8) Error!usize {
+    if (qconn.link.gpa == null) return serveAll(qconn, limits, payload, handler, dst);
+    while (true) {
+        return serveAll(qconn, limits, payload, handler, dst) catch |e| {
+            // A response that cannot be built costs its own stream. The rest of the packet is still served.
+            const slot = openRequest(qconn) orelse return e;
+            qconn.link.resetStream(slot.id, 0x102, true) catch {};
+            finish(qconn, slot, 1);
+            continue;
+        };
+    }
+}
+
+fn openRequest(qconn: *quic.QuicConn) ?*quic.StreamSlot {
+    for (qconn.streams[0..qconn.stream_count]) |*s| {
+        if (!s.unidirectional and s.active and s.send_off == 0) return s;
+    }
+    return null;
+}
+
+/// The stream has its answer, so a repeat of its request is ignored.
+fn finish(qconn: *quic.QuicConn, slot: *quic.StreamSlot, sent: u64) void {
+    slot.active = false;
+    slot.send_off = sent;
+    if (qconn.link.gpa != null) _ = qconn.link.served.add(slot.id >> 2);
+}
+
+fn serveAll(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, handler: conn.Handler, dst: []u8) Error!usize {
     if (handlerBusy(qconn)) return error.State;
     if (try scanUni(payload) == .reject) {
         qconn.closed = true;
@@ -161,6 +191,8 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
     for (qconn.streams[0..qconn.stream_count]) |s| {
         if (!s.unidirectional and s.active and s.send_off == 0) open_bidi += 1;
     }
+    const link = &qconn.link;
+    if (link.gpa != null) open_bidi += link.openRequests();
 
     var n: usize = 0;
     var wrote_ctrl = false;
@@ -168,17 +200,21 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
         if (answered(qconn, req_id)) continue;
         if (frameCancels(payload, req_id)) {
             const slot = try ensureStream(qconn, req_id, false);
-            slot.active = false;
             slot.recv_max = 0;
-            slot.send_off = 1;
+            finish(qconn, slot, 1);
             continue;
         }
-        if (open_bidi >= cap) {
-            n += try writeStreamReset(dst[n..], req_id, 0x10b);
+        if (link.gpa != null and !link.hasRoom()) {
+            // The peer opened more streams than it acknowledges.
+            qconn.closed = true;
+            qconn.request_done = true;
+            return writeAppClose(dst, 0x107);
+        }
+        if (open_bidi >= cap or link.held >= quic_link.max_held) {
+            n += try refuse(qconn, dst[n..], req_id, 0x10b);
             const slot = try ensureStream(qconn, req_id, false);
-            slot.active = false;
             slot.recv_max = 0;
-            slot.send_off = 1;
+            finish(qconn, slot, 1);
             continue;
         }
 
@@ -197,10 +233,8 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
                 return writeAppClose(dst, 0x200);
             },
             error.Protocol => {
-                n += try writeStreamReset(dst[n..], req_id, 0x10e);
-                const slot = try ensureStream(qconn, req_id, false);
-                slot.send_off = 1;
-                slot.active = false;
+                n += try refuse(qconn, dst[n..], req_id, 0x10e);
+                finish(qconn, try ensureStream(qconn, req_id, false), 1);
                 continue;
             },
             else => return e,
@@ -313,21 +347,15 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
             }
             http.state = .responding;
             if (!wrote_ctrl) {
-                _ = try ensureStream(qconn, 3, true);
-                _ = try ensureStream(qconn, 7, true);
-                _ = try ensureStream(qconn, 11, true);
-                n += try writeStream(dst[n..], 3, &[_]u8{ 0x00, 0x04, 0x00 }, true);
-                n += try writeStream(dst[n..], 7, &[_]u8{0x02}, true);
-                n += try writeStream(dst[n..], 11, &[_]u8{0x03}, true);
+                n += try openControls(qconn, dst[n..]);
                 wrote_ctrl = true;
             }
             const streamed = resp.grpc_stream and !resp.grpc_overflow;
             const grpc_payload: ?[]const u8 = if (resp.grpc_overflow) null else if (streamed) resp.grpc_framed else grpc_body;
-            n += try writeGrpcAnswer(dst[n..], req_id, &resp, grpc_payload, status_text, message, streamed);
+            n += try writeGrpcAnswer(qconn, dst[n..], req_id, &resp, grpc_payload, status_text, message, streamed);
             http.state = .closed;
             http.active = false;
-            slot.active = false;
-            slot.send_off = 1;
+            finish(qconn, slot, 1);
             if (resp.close) qconn.closed = true;
             continue;
         }
@@ -389,31 +417,22 @@ pub fn serve(qconn: *quic.QuicConn, limits: conn.Limits, payload: []const u8, ha
         }
         var section: [2048]u8 = undefined;
         const slen = qpack.encodeSection(section_fields[0..count], &section) catch return error.Compression;
-        var framed: [8192]u8 = undefined;
-        var flen = try writeH3(framed[0..], 0x01, section[0..slen]);
+        var answer: Answer = .{};
+        try answer.frame(0x01, &.{section[0..slen]});
         if (resp.streaming and view.method != .HEAD) {
-            var si: usize = 0;
-            while (si < resp.stream_count) : (si += 1) {
-                const chunk = resp.stream_chunks[si];
-                if (chunk.len == 0) continue;
-                flen += try writeH3(framed[flen..], 0x00, chunk);
+            for (resp.stream_chunks[0..resp.stream_count]) |chunk| {
+                if (chunk.len != 0) try answer.frame(0x00, &.{chunk});
             }
-        } else if (send_body.len != 0) flen += try writeH3(framed[flen..], 0x00, send_body);
+        } else if (send_body.len != 0) try answer.frame(0x00, &.{send_body});
 
         if (!wrote_ctrl) {
-            _ = try ensureStream(qconn, 3, true);
-            _ = try ensureStream(qconn, 7, true);
-            _ = try ensureStream(qconn, 11, true);
-            n += try writeStream(dst[n..], 3, &[_]u8{ 0x00, 0x04, 0x00 }, true);
-            n += try writeStream(dst[n..], 7, &[_]u8{0x02}, true);
-            n += try writeStream(dst[n..], 11, &[_]u8{0x03}, true);
+            n += try openControls(qconn, dst[n..]);
             wrote_ctrl = true;
         }
-        n += try writeStream(dst[n..], req_id, framed[0..flen], true);
+        n += try answer.send(qconn, dst[n..], req_id);
         http.state = .closed;
         http.active = false;
-        slot.active = false;
-        slot.send_off = flen;
+        finish(qconn, slot, answer.len);
         if (resp.close) qconn.closed = true;
     }
     qconn.request_done = true;
@@ -447,6 +466,7 @@ fn handlerBusy(qconn: *const quic.QuicConn) bool {
 }
 
 fn answered(qconn: *const quic.QuicConn, id: u64) bool {
+    if (qconn.link.gpa != null and qconn.link.served.has(id >> 2)) return true;
     for (qconn.streams[0..qconn.stream_count]) |s| {
         if (s.id == id and s.send_off != 0) return true;
     }
@@ -471,11 +491,16 @@ pub fn readReply(payload: []const u8, body_out: []u8) Error!Reply {
 pub fn readReplyOn(payload: []const u8, id: u64, body_out: []u8) Error!Reply {
     var stream: [4096]u8 = undefined;
     const n = try collectStream(payload, id, &stream);
+    return readReplyStream(stream[0..n], body_out);
+}
+
+/// The status and body in the whole bytes of one response stream.
+pub fn readReplyStream(stream: []const u8, body_out: []u8) Error!Reply {
     var pos: usize = 0;
     var status: u16 = 0;
     var body_len: usize = 0;
-    while (pos < n) {
-        const frame = try readH3(stream[0..n], &pos);
+    while (pos < stream.len) {
+        const frame = try readH3(stream, &pos);
         if (frame.type == 0x01) {
             var headers: [32]qpack.Header = undefined;
             var arena: [1024]u8 = undefined;
@@ -595,6 +620,7 @@ fn isGrpcCall(limits: conn.Limits, method: ?conn.Method, target: []const u8, hea
 }
 
 fn writeGrpcAnswer(
+    qconn: *quic.QuicConn,
     dst: []u8,
     id: u64,
     resp: *const conn.Response,
@@ -626,20 +652,87 @@ fn writeGrpcAnswer(
     }
     var tsection: [512]u8 = undefined;
     const tlen = qpack.encodeSection(trailers[0..tcount], &tsection) catch return error.Compression;
-    var framed: [8192]u8 = undefined;
-    var flen = try writeH3(framed[0..], 0x01, section[0..slen]);
+    var answer: Answer = .{};
+    try answer.frame(0x01, &.{section[0..slen]});
+    var prefix: [5]u8 = undefined;
     if (payload) |bytes| {
         if (preframed) {
-            if (bytes.len != 0) flen += try writeH3(framed[flen..], 0x00, bytes);
+            if (bytes.len != 0) try answer.frame(0x00, &.{bytes});
         } else {
-            var prefix: [5]u8 = undefined;
             grpc.writePrefix(&prefix, bytes.len);
-            flen += try writeH3(framed[flen..], 0x00, &prefix);
-            if (bytes.len != 0) flen += try writeH3(framed[flen..], 0x00, bytes);
+            try answer.frame(0x00, &.{ &prefix, bytes });
         }
     }
-    flen += try writeH3(framed[flen..], 0x01, tsection[0..tlen]);
-    return writeStream(dst, id, framed[0..flen], true);
+    try answer.frame(0x01, &.{tsection[0..tlen]});
+    return answer.send(qconn, dst, id);
+}
+
+/// One response as a list of slices, so a large body is copied once.
+const Answer = struct {
+    const max_frames = response_mod.max_stream_chunks + 2;
+
+    parts: [2 * max_frames][]const u8 = undefined,
+    count: usize = 0,
+    heads: [max_frames][16]u8 = undefined,
+    frames: usize = 0,
+    len: usize = 0,
+
+    fn frame(self: *Answer, ty: u64, data: []const []const u8) Error!void {
+        if (self.frames == self.heads.len or self.count + 1 + data.len > self.parts.len) return error.NoSpace;
+        var total: usize = 0;
+        for (data) |d| total += d.len;
+        const head = &self.heads[self.frames];
+        self.frames += 1;
+        var n = try putVar(head, ty);
+        n += try putVar(head[n..], total);
+        self.parts[self.count] = head[0..n];
+        @memcpy(self.parts[self.count + 1 ..][0..data.len], data);
+        self.count += 1 + data.len;
+        self.len += n + total;
+    }
+
+    /// Queue the stream on the link, or write it as one STREAM frame.
+    fn send(self: *const Answer, qconn: *quic.QuicConn, dst: []u8, id: u64) Error!usize {
+        const parts = self.parts[0..self.count];
+        if (qconn.link.gpa != null) {
+            try qconn.link.sendStream(id, parts, true);
+            return 0;
+        }
+        var n = try streamHead(dst, id, self.len, true);
+        if (n + self.len > dst.len) return error.NoSpace;
+        for (parts) |p| {
+            @memcpy(dst[n..][0..p.len], p);
+            n += p.len;
+        }
+        return n;
+    }
+};
+
+/// Control and QPACK streams. They stay open for the life of the connection. RFC 9114 section 6.2.1.
+fn openControls(qconn: *quic.QuicConn, dst: []u8) Error!usize {
+    const Uni = struct { id: u64, bytes: []const u8 };
+    const streams = [_]Uni{
+        .{ .id = 3, .bytes = &.{ 0x00, 0x04, 0x00 } },
+        .{ .id = 7, .bytes = &.{0x02} },
+        .{ .id = 11, .bytes = &.{0x03} },
+    };
+    for (streams) |s| _ = try ensureStream(qconn, s.id, true);
+    const link = &qconn.link;
+    if (link.gpa != null) {
+        if (link.controls) return 0;
+        for (streams) |s| try link.sendStream(s.id, &.{s.bytes}, false);
+        link.controls = true;
+        return 0;
+    }
+    var n: usize = 0;
+    for (streams) |s| n += try writeStream(dst[n..], s.id, s.bytes, false);
+    return n;
+}
+
+fn refuse(qconn: *quic.QuicConn, dst: []u8, id: u64, code: u64) Error!usize {
+    if (qconn.link.gpa == null) return writeStreamReset(dst, id, code);
+    try qconn.link.resetStream(id, code, true);
+    return 0;
 }
 
 fn lookupMethod(value: []const u8, extended: bool) ?conn.Method {
@@ -792,13 +885,18 @@ fn writeStreamReset(dst: []u8, id: u64, code: u64) Error!usize {
     return n;
 }
 
-fn writeStream(dst: []u8, id: u64, data: []const u8, fin: bool) Error!usize {
+fn streamHead(dst: []u8, id: u64, len: usize, fin: bool) Error!usize {
     if (dst.len < 4) return error.NoSpace;
     dst[0] = 0x0e | @as(u8, @intFromBool(fin));
     var n: usize = 1;
     n += try putVar(dst[n..], id);
     n += try putVar(dst[n..], 0);
-    n += try putVar(dst[n..], data.len);
+    n += try putVar(dst[n..], len);
+    return n;
+}
+
+fn writeStream(dst: []u8, id: u64, data: []const u8, fin: bool) Error!usize {
+    const n = try streamHead(dst, id, data.len, fin);
     if (n + data.len > dst.len) return error.NoSpace;
     @memcpy(dst[n..][0..data.len], data);
     return n + data.len;

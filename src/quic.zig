@@ -2,6 +2,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const posix = std.posix;
 const quic_tls = @import("quic_tls.zig");
+const quic_link = @import("quic_link.zig");
 
 pub const Error = error{
     Packet,
@@ -115,6 +116,8 @@ pub const QuicConn = struct {
     send_buf: [1200]u8 = undefined,
     send_len: u16 = 0,
     want_send: bool = false,
+    /// HTTP/3 stream delivery. The server turns it on after the handshake; in-process callers leave it off.
+    link: quic_link.Link = .{},
 
     pub fn wipe(self: *QuicConn) void {
         self.levels = [_]quic_tls.LevelKeys{.{}} ** 3;
@@ -155,6 +158,7 @@ pub const QuicConn = struct {
         self.alpn_len = 0;
         self.send_len = 0;
         self.want_send = false;
+        self.link.reset();
     }
 
     pub fn negotiatedAlpn(self: *const QuicConn) []const u8 {
@@ -683,7 +687,7 @@ fn ingestShort(conn: *QuicConn, source: Source, packet: []const u8) void {
     var copy: [2048]u8 = undefined;
     @memcpy(copy[0..packet.len], packet);
     var plain: [2048]u8 = undefined;
-    const opened = openShortPayload(copy[0..packet.len], 8, conn.levels[2].client, &plain) catch return;
+    const opened = openShortNext(copy[0..packet.len], 8, conn.levels[2].client, conn.link.recv.next(), &plain) catch return;
     const payload = plain[0..opened.payload_len];
     var pos: usize = 0;
     while (pos < payload.len) {
@@ -863,13 +867,6 @@ pub fn writeVersionNegotiation(dst: []u8, dcid: []const u8, scid: []const u8) Er
 
 pub const LongKind = enum { initial, handshake, zero_rtt };
 
-fn varintSize(value: u64) usize {
-    if (value <= 63) return 1;
-    if (value <= 16383) return 2;
-    if (value <= 1_073_741_823) return 4;
-    return 8;
-}
-
 fn mapTls(err: quic_tls.Error) Error {
     return switch (err) {
         error.Packet => error.Packet,
@@ -995,6 +992,11 @@ pub fn openLongPayload(packet: []u8, keys: quic_tls.DirectionalKeys, out: []u8) 
 
 pub fn openShortPayload(packet: []u8, dcid_len: usize, keys: quic_tls.DirectionalKeys, out: []u8) Error!quic_tls.Opened {
     return quic_tls.openShort(packet, dcid_len, keys, out) catch |e| return mapTls(e);
+}
+
+/// `next_pn` is one past the highest packet number received.
+pub fn openShortNext(packet: []u8, dcid_len: usize, keys: quic_tls.DirectionalKeys, next_pn: u64, out: []u8) Error!quic_tls.Opened {
+    return quic_tls.openShortNext(packet, dcid_len, keys, next_pn, out) catch |e| return mapTls(e);
 }
 
 pub fn writeCrypto(dst: []u8, data: []const u8) Error!usize {
@@ -1126,29 +1128,28 @@ pub const StreamSlice = struct {
     fin: bool,
 };
 
+/// The STREAM frame at `pos`. RFC 9000 section 19.8.
+pub fn readStream(buf: []const u8, pos: *usize) Error!StreamSlice {
+    if (pos.* >= buf.len or buf[pos.*] & 0xf8 != 0x08) return error.Packet;
+    const b = buf[pos.*];
+    pos.* += 1;
+    const id = try readVarint(buf, pos);
+    const off: u64 = if (b & 0x04 != 0) try readVarint(buf, pos) else 0;
+    const len: u64 = if (b & 0x02 != 0) try readVarint(buf, pos) else buf.len - pos.*;
+    if (len > buf.len - pos.*) return error.Packet;
+    const n: usize = @intCast(len);
+    const data = buf[pos.*..][0..n];
+    pos.* += n;
+    return .{ .id = id, .offset = off, .data = data, .fin = b & 0x01 != 0 };
+}
+
 /// Visit each STREAM frame. Other frames are skipped. A malformed frame stops the walk.
 pub fn readStreams(payload: []const u8, ctx: *anyopaque, visit: *const fn (*anyopaque, StreamSlice) void) void {
     var pos: usize = 0;
     while (pos < payload.len) {
-        const b = payload[pos];
-        if (b & 0xf8 == 0x08) {
-            pos += 1;
-            const id = readVarint(payload, &pos) catch return;
-            var off: u64 = 0;
-            if (b & 0x04 != 0) off = readVarint(payload, &pos) catch return;
-            const len: u64 = if (b & 0x02 != 0) readVarint(payload, &pos) catch return else payload.len - pos;
-            if (pos + len > payload.len) return;
-            const n: usize = @intCast(len);
-            visit(ctx, .{
-                .id = id,
-                .offset = off,
-                .data = payload[pos..][0..n],
-                .fin = b & 0x01 != 0,
-            });
-            pos += n;
-            continue;
-        }
-        if (!(skipAuxFrame(payload, &pos) catch return)) return;
+        if (payload[pos] & 0xf8 == 0x08) {
+            visit(ctx, readStream(payload, &pos) catch return);
+        } else if (!(skipAuxFrame(payload, &pos) catch return)) return;
     }
 }
 
@@ -1180,6 +1181,12 @@ pub fn queueFrames(conn: *QuicConn, frames: []const u8) bool {
     return true;
 }
 
+pub fn varintSize(value: u64) usize {
+    if (value <= 63) return 1;
+    if (value <= 16383) return 2;
+    return if (value <= 1_073_741_823) 4 else 8;
+}
+
 pub fn writeVarint(dst: []u8, value: u64) Error!usize {
     if (value <= 63) {
         if (dst.len < 1) return error.NoSpace;
@@ -1205,7 +1212,7 @@ pub fn writeVarint(dst: []u8, value: u64) Error!usize {
 }
 
 pub const max_datagram: u64 = 1200;
-const min_window: u64 = 2 * max_datagram;
+pub const min_window: u64 = 2 * max_datagram;
 
 /// RFC 9002 probe timeout in milliseconds. `max_ack_delay` is 25.
 pub fn probeTimeout(r: Recovery) i64 {

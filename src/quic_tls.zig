@@ -207,6 +207,11 @@ pub fn sealShort(clear_header: []const u8, pn_offset: usize, payload: []const u8
 }
 
 pub fn openShort(packet: []u8, dcid_len: usize, keys: DirectionalKeys, out: []u8) Error!Opened {
+    return openShortNext(packet, dcid_len, keys, 0, out);
+}
+
+/// `next_pn` is one past the highest packet number received. A shortened number is read against it. RFC 9000 appendix A.3.
+pub fn openShortNext(packet: []u8, dcid_len: usize, keys: DirectionalKeys, next_pn: u64, out: []u8) Error!Opened {
     if (dcid_len > 20 or packet.len < 1 + dcid_len + 20 or packet[0] & 0xc0 != 0x40) return error.Packet;
     const pn_offset = 1 + dcid_len;
     if (pn_offset + 4 + 16 > packet.len) return error.Packet;
@@ -221,11 +226,28 @@ pub fn openShort(packet: []u8, dcid_len: usize, keys: DirectionalKeys, out: []u8
     var pn: u64 = 0;
     i = 0;
     while (i < pn_len) : (i += 1) pn = (pn << 8) | packet[pn_offset + i];
+    pn = fullPacketNumber(pn, pn_len, next_pn);
     const header_len = pn_offset + pn_len;
     const ct_len = packet.len - header_len - 16;
     if (out.len < ct_len) return error.Packet;
     aeadOpen(keys, pn, packet[0..header_len], packet[header_len..][0..ct_len], packet[header_len + ct_len ..][0..16], out[0..ct_len]) catch return error.Crypto;
     return .{ .packet_number = pn, .payload_len = ct_len, .header_len = header_len };
+}
+
+fn fullPacketNumber(truncated: u64, pn_len: usize, next_pn: u64) u64 {
+    const win = @as(u64, 1) << @intCast(8 * pn_len);
+    const candidate = (next_pn & ~(win - 1)) | truncated;
+    if (candidate + win / 2 <= next_pn) return candidate + win;
+    if (candidate > next_pn + win / 2 and candidate >= win) return candidate - win;
+    return candidate;
+}
+
+test "a shortened packet number is read against the highest one received" {
+    // RFC 9000 appendix A.3 gives this example.
+    try std.testing.expectEqual(@as(u64, 0xa82f9b32), fullPacketNumber(0x9b32, 2, 0xa82f30eb));
+    try std.testing.expectEqual(@as(u64, 300), fullPacketNumber(300 & 0xff, 1, 298));
+    try std.testing.expectEqual(@as(u64, 250), fullPacketNumber(250, 1, 260));
+    try std.testing.expectEqual(@as(u64, 7), fullPacketNumber(7, 2, 0));
 }
 
 fn xorPn(nonce: *[12]u8, pn: u64) void {
@@ -495,6 +517,13 @@ pub const Handshake = struct {
     verify_cert_signature: bool = true,
     /// When set, the server certificate DER must match these bytes.
     expect_der: []const u8 = "",
+    /// Credit this side offers: the whole connection, and each request stream it opens.
+    max_data: u64 = 1_048_576,
+    max_stream: u64 = 1_048_576,
+    /// Credit the peer offered. A missing parameter means zero.
+    peer_max_data: u64 = 0,
+    peer_max_stream: u64 = 0,
+    peer_max_uni: u64 = 0,
 
     pub fn initClient(seed: [32]u8, random_bytes: [32]u8, local_cid: [8]u8, original_dcid: [8]u8) Error!Handshake {
         const kp = std.crypto.dh.X25519.KeyPair.generateDeterministic(seed) catch return error.Crypto;
@@ -595,7 +624,7 @@ pub const Handshake = struct {
     fn writeClientHelloOnce(self: *Handshake) Error!void {
         var params: [128]u8 = undefined;
         var pc = Cursor.init(&params);
-        try writeParams(&pc, false, &self.original_dcid, &self.local_cid);
+        try writeParams(&pc, false, &self.original_dcid, &self.local_cid, self.max_data, self.max_stream);
         var b = Cursor.init(&self.initial_send);
         const at = try b.startMsg(1);
         try b.putU16(0x0303);
@@ -755,7 +784,7 @@ pub const Handshake = struct {
         {
             var params: [160]u8 = undefined;
             var pc = Cursor.init(&params);
-            try writeParams(&pc, true, &self.original_dcid, &self.local_cid);
+            try writeParams(&pc, true, &self.original_dcid, &self.local_cid, self.max_data, self.max_stream);
             const at = try b.startMsg(8);
             const ext_at = b.n;
             try b.putU16(0);
@@ -985,12 +1014,30 @@ pub const Handshake = struct {
             } else if (id == 0x00 and from_server) {
                 if (val.len != 8 or !std.mem.eql(u8, val, &self.original_dcid)) return error.Crypto;
                 saw_odcid = true;
+            } else switch (id) {
+                // Credit for the streams this side sends on: its own requests, or responses to the peer's.
+                0x04 => self.peer_max_data = try paramValue(val),
+                0x05 => if (!from_server) {
+                    self.peer_max_stream = try paramValue(val);
+                },
+                0x06 => if (from_server) {
+                    self.peer_max_stream = try paramValue(val);
+                },
+                0x07 => self.peer_max_uni = try paramValue(val),
+                else => {},
             }
         }
         if (!saw_scid) return error.Crypto;
         if (from_server and !saw_odcid) return error.Crypto;
     }
 };
+
+fn paramValue(val: []const u8) Error!u64 {
+    var pos: usize = 0;
+    const v = readVarint(val, &pos) catch return error.Crypto;
+    if (pos != val.len) return error.Crypto;
+    return v;
+}
 
 fn handshakeSecret(shared: [32]u8) [32]u8 {
     const zeros = [_]u8{0} ** 32;
@@ -1014,11 +1061,11 @@ fn certVerifyMessage(buf: []u8, transcript_hash: [32]u8) []const u8 {
     return buf[0 .. 64 + ctx.len + 1 + 32];
 }
 
-fn writeParams(b: *Cursor, from_server: bool, original_dcid: *const [8]u8, local_cid: *const [8]u8) Error!void {
+fn writeParams(b: *Cursor, from_server: bool, original_dcid: *const [8]u8, local_cid: *const [8]u8, max_data: u64, max_stream: u64) Error!void {
     if (from_server) try putParam(b, 0x00, original_dcid);
     try putParamVar(b, 0x01, 60_000);
-    try putParamVar(b, 0x04, 1_048_576);
-    try putParamVar(b, 0x05, 1_048_576);
+    try putParamVar(b, 0x04, max_data);
+    try putParamVar(b, 0x05, max_stream);
     try putParamVar(b, 0x06, 1_048_576);
     try putParamVar(b, 0x07, 4_096);
     try putParamVar(b, 0x08, 128);

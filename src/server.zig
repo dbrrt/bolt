@@ -6,6 +6,7 @@ const conn_mod = @import("conn.zig");
 const h2 = @import("h2.zig");
 const h3 = @import("h3.zig");
 const quic = @import("quic.zig");
+const quic_link = @import("quic_link.zig");
 const quic_tls = @import("quic_tls.zig");
 const tls_mod = @import("tls.zig");
 const ws = @import("ws.zig");
@@ -1342,6 +1343,7 @@ const cid_table_mask = cid_table_cap - 1;
 const cids_per_conn = 3;
 const sweep_interval_ms = 1000;
 const reply_cap = 8192;
+const max_fans = 12;
 
 const CidEntry = struct {
     cid: [20]u8 = undefined,
@@ -1385,6 +1387,10 @@ pub const UdpSlot = struct {
     closing: [udp_conn_cap]bool = [_]bool{false} ** udp_conn_cap,
     rr: u8 = 0,
     fans: ?*FanState = null,
+    /// When each connection slot needs its recovery timer, in monotonic milliseconds. 0 means never.
+    due: [udp_conn_cap]i64 = [_]i64{0} ** udp_conn_cap,
+    /// The earliest `due` of each owner. Only the owner touches its entry. Entry 0 is the worker when there are no fans.
+    wake: [max_fans]i64 = [_]i64{0} ** max_fans,
     /// Wiped connection objects kept for the next handshake so each one is not a fresh mapping.
     spare: [32]?*quic.QuicConn = [_]?*quic.QuicConn{null} ** 32,
     spare_len: usize = 0,
@@ -1530,6 +1536,10 @@ pub const UdpSlot = struct {
             self.unlock();
             return;
         }
+        if (c.handshake_done and c.link.gpa == null and c.isHttp3()) {
+            c.link.gpa = std.heap.smp_allocator;
+            c.link.setPeer(c.hs.peer_max_data, c.hs.peer_max_stream, c.hs.peer_max_uni);
+        }
         const src_addr = addrBits(src);
         const on_path = c.path.verified and src_addr == c.path.addr and src.port == c.path.port;
         var total: usize = flight;
@@ -1541,6 +1551,8 @@ pub const UdpSlot = struct {
             total += replyPayload(c, early, srv, total, reply);
             c.early_plain_len = 0;
         }
+        if (total != 0) _ = posix.system.sendto(self.fd, reply.ptr, total, 0, @ptrCast(&src), slen);
+        if (!c.discard) self.flushLink(c, monotonicMs());
         self.lock();
         _ = self.remember(c, &c.local_cid);
         if (c.original_dcid.len != 0) _ = self.remember(c, c.original_dcid.slice());
@@ -1549,24 +1561,107 @@ pub const UdpSlot = struct {
         // on this connection id can carry another request. Discard, idle expiry,
         // and server stop are what free the slot.
         if (self.fans == null) {
-            if (c.discard) self.release(c);
+            if (c.discard) self.release(c) else self.noteDue(c);
         } else if (self.indexOf(c)) |i| {
             self.inflight[i] -|= 1;
             if (c.discard) self.closing[i] = true;
-            if (self.closing[i] and self.inflight[i] == 0) self.release(c);
+            if (self.closing[i] and self.inflight[i] == 0) self.release(c) else self.noteDue(c);
         }
         self.unlock();
-        if (total != 0) _ = posix.system.sendto(self.fd, reply.ptr, total, 0, @ptrCast(&src), slen);
         if (srv.quic_app != null) self.flushQueued();
+    }
+
+    /// Send what the link may send now on the validated path.
+    fn flushLink(self: *UdpSlot, c: *quic.QuicConn, now_ms: i64) void {
+        if (c.link.gpa == null or !c.levels[2].installed or c.peer_cid_count == 0 or !c.path.verified) return;
+        const dst = posix.sockaddr.in{ .port = c.path.port, .addr = @bitCast(c.path.addr) };
+        var pkt: [quic.max_datagram]u8 = undefined;
+        while (c.link.nextPacket(c.peer_cids[0].slice(), c.levels[2].server, &c.spaces[2].next_send, now_ms, &pkt)) |n| {
+            _ = posix.system.sendto(self.fd, &pkt, n, 0, @ptrCast(&dst), @sizeOf(posix.sockaddr.in));
+        }
+    }
+
+    /// Record when `c` needs its timer. A blocked response is dropped at the idle deadline. The caller holds the map lock.
+    fn noteDue(self: *UdpSlot, c: *quic.QuicConn) void {
+        const i = self.indexOf(c) orelse return;
+        var at = c.link.deadline();
+        const idle = c.idle_deadline_ms;
+        if (idle != 0 and (at != 0 or c.link.held != 0)) at = if (at == 0) idle else @min(at, idle);
+        self.due[i] = at;
+        const wake = &self.wake[self.home[i]];
+        if (at != 0 and (wake.* == 0 or at < wake.*)) wake.* = at;
+    }
+
+    /// Milliseconds until `runTimers` has work for this worker, or null. Fan-out threads wait on their own.
+    pub fn waitMs(self: *const UdpSlot) ?i64 {
+        if (self.fans != null) return null;
+        return self.waitFor(0);
+    }
+
+    fn waitFor(self: *const UdpSlot, home: usize) ?i64 {
+        const at = self.wake[home];
+        if (at == 0) return null;
+        return @max(at - monotonicMs(), 0);
+    }
+
+    /// Run the due recovery timers of this worker's connections.
+    pub fn runTimers(self: *UdpSlot) void {
+        if (self.fans == null) self.runTimersOf(0);
+    }
+
+    fn runTimersOf(self: *UdpSlot, home: usize) void {
+        if (self.wake[home] == 0) return;
+        const now = monotonicMs();
+        if (now < self.wake[home]) return;
+        self.wake[home] = 0;
+        self.lock();
+        defer self.unlock();
+        var i: usize = 0;
+        while (i < self.conn_count) : (i += 1) {
+            const c = self.conns[i] orelse continue;
+            const at = self.due[i];
+            if (at == 0 or self.home[i] != home) continue;
+            if (now < at) {
+                if (self.wake[home] == 0 or at < self.wake[home]) self.wake[home] = at;
+                continue;
+            }
+            // Counted as in flight, so a sweep on another thread leaves the connection alone.
+            self.inflight[i] +|= 1;
+            self.unlock();
+            const gone = quic.idleReapable(c, now) or c.link.rec.pto_count > quic_link.max_probes;
+            if (!gone) {
+                c.link.onTimer(now);
+                self.flushLink(c, now);
+            }
+            self.lock();
+            self.inflight[i] -|= 1;
+            if (gone) self.closing[i] = true;
+            if (self.closing[i] and self.inflight[i] == 0) {
+                self.release(c);
+            } else if (gone) {
+                self.due[i] = 0;
+            } else self.noteDue(c);
+        }
     }
 
     fn replyApplication(c: *quic.QuicConn, dgram: []const u8, srv: *Server, at: usize, reply: []u8, copy: []u8, plain: []u8) usize {
         if (!c.levels[2].installed or c.peer_cid_count == 0) return 0;
         if (dgram.len > copy.len or at >= reply.len) return 0;
         @memcpy(copy[0..dgram.len], dgram);
-        const opened = quic.openShortPayload(copy[0..dgram.len], 8, c.levels[2].client, plain) catch return 0;
+        const opened = quic.openShortNext(copy[0..dgram.len], 8, c.levels[2].client, c.link.recv.next(), plain) catch return 0;
         const payload = plain[0..opened.payload_len];
         if (quic.closesConnection(payload)) c.discard = true;
+        if (c.link.gpa != null) {
+            if (!c.link.recv.add(opened.packet_number)) {
+                // A repeat: the peer missed the ACK.
+                c.link.ack_due = true;
+                return 0;
+            }
+            c.link.take(payload, monotonicMs(), c.spaces[2].next_send) catch |e| {
+                c.discard = true;
+                return sealFrames(c, &.{ 0x1c, if (e == error.Packet) 0x07 else 0x0a, 0x00, 0x00 }, reply[at..]);
+            };
+        }
         return replyPayload(c, payload, srv, at, reply);
     }
 
@@ -1575,8 +1670,9 @@ pub const UdpSlot = struct {
         var frames: [8192]u8 = undefined;
         const framed: usize = if (c.isHttp3()) blk: {
             const n = h3.serve(c, srv.limits, payload, srv.handler, &frames) catch return 0;
-            if (n == 0) return 0;
             h3.releaseAnswered(c);
+            // With the link on, `serve` only writes a CONNECTION_CLOSE here.
+            if (n != 0 and c.link.gpa != null) c.discard = true;
             break :blk n;
         } else blk: {
             c.request_done = true;
@@ -1587,8 +1683,12 @@ pub const UdpSlot = struct {
             break :blk app(c, payload, &frames);
         };
         if (framed == 0) return 0;
+        return sealFrames(c, frames[0..framed], reply[at..]);
+    }
+
+    fn sealFrames(c: *quic.QuicConn, frames: []const u8, out: []u8) usize {
         const pn = c.spaces[2].next_send;
-        const n = quic.writeShortPacket(reply[at..], c.peer_cids[0].slice(), frames[0..framed], c.levels[2].server, pn) catch return 0;
+        const n = quic.writeShortPacket(out, c.peer_cids[0].slice(), frames, c.levels[2].server, pn) catch return 0;
         c.spaces[2].next_send = pn + 1;
         return n;
     }
@@ -1708,6 +1808,7 @@ pub const UdpSlot = struct {
         self.conns[idx] = null;
         self.inflight[idx] = 0;
         self.closing[idx] = false;
+        self.due[idx] = 0;
         conn.slot = quic.no_slot;
         self.returnSlot(idx);
         if (self.on_close) |hook| hook(conn);
@@ -1805,17 +1906,27 @@ const FanState = struct {
     qs: []FanQ,
 };
 
-fn fanMain(slot: *UdpSlot, q: *FanQ, srv: *Server) void {
-    var reply: [8192]u8 = undefined;
+fn fanMain(slot: *UdpSlot, home: usize, srv: *Server) void {
+    var reply: [reply_cap]u8 = undefined;
     var copy: [4096]u8 = undefined;
     var plain: [8192]u8 = undefined;
     const fans = slot.fans orelse return;
+    const q = &fans.qs[home];
     while (true) {
+        slot.runTimersOf(home);
+        const wait = slot.waitFor(home);
         _ = std.c.pthread_mutex_lock(&q.mu);
-        while (q.len == 0 and !fans.stop.load(.acquire)) _ = std.c.pthread_cond_wait(&q.cv, &q.mu);
-        if (q.len == 0 and fans.stop.load(.acquire)) {
+        while (q.len == 0 and !fans.stop.load(.acquire)) {
+            if (wait) |ms| {
+                condWaitMs(&q.cv, &q.mu, ms);
+                break;
+            }
+            _ = std.c.pthread_cond_wait(&q.cv, &q.mu);
+        }
+        if (q.len == 0) {
             _ = std.c.pthread_mutex_unlock(&q.mu);
-            return;
+            if (fans.stop.load(.acquire)) return;
+            continue;
         }
         const job = q.slots[q.head];
         q.head = @intCast((@as(usize, q.head) + 1) % fan_queue_cap);
@@ -1826,9 +1937,19 @@ fn fanMain(slot: *UdpSlot, q: *FanQ, srv: *Server) void {
     }
 }
 
+/// `pthread_cond_timedwait` takes a wall clock time. A clock step only makes one timer early or late.
+fn condWaitMs(cv: *std.c.pthread_cond_t, mu: *std.c.pthread_mutex_t, ms: i64) void {
+    var ts: posix.timespec = undefined;
+    if (posix.errno(posix.system.clock_gettime(.REALTIME, &ts)) != .SUCCESS) return;
+    const ns = @as(i64, ts.nsec) + @rem(ms, 1000) * 1_000_000;
+    ts.sec += @intCast(@divTrunc(ms, 1000) + @divTrunc(ns, 1_000_000_000));
+    ts.nsec = @intCast(@rem(ns, 1_000_000_000));
+    _ = std.c.pthread_cond_timedwait(cv, mu, &ts);
+}
+
 fn ensureFans(self: *UdpSlot, srv: *Server) void {
     if (self.fans != null or builtin.os.tag == .linux or srv.worker_count <= 1) return;
-    const n = @min(srv.worker_count, 12);
+    const n = @min(srv.worker_count, max_fans);
     const qs = self.gpa.alloc(FanQ, n) catch return;
     for (qs) |*q| q.* = .{};
     const threads = self.gpa.alloc(std.Thread, n) catch {
@@ -1843,8 +1964,8 @@ fn ensureFans(self: *UdpSlot, srv: *Server) void {
     fans.* = .{ .threads = threads, .qs = qs };
     self.fans = fans;
     var started: usize = 0;
-    for (threads, qs) |*th, *q| {
-        th.* = std.Thread.spawn(.{}, fanMain, .{ self, q, srv }) catch break;
+    for (threads, 0..) |*th, i| {
+        th.* = std.Thread.spawn(.{}, fanMain, .{ self, i, srv }) catch break;
         started += 1;
     }
     if (started != n) {
@@ -1879,10 +2000,8 @@ fn stopFans(self: *UdpSlot) void {
 }
 
 fn dispatch(self: *UdpSlot, srv: *Server, dgram: []const u8, src: posix.sockaddr.in, slen: posix.socklen_t) void {
-    if (dgram.len > fan_job_cap) {
-        self.handleDatagram(srv, dgram, src, slen, self.reply, self.copy, self.plain);
-        return;
-    }
+    // `quic.recvDatagram` opens packets up to 2048 bytes, and only a connection's own thread may touch it.
+    if (dgram.len > fan_job_cap) return;
     while (true) {
         _ = std.c.pthread_mutex_lock(&self.map_mu);
         const dcid = destinationCid(dgram) orelse {
