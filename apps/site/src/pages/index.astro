@@ -26,38 +26,38 @@ import { product } from "../lib/seo";
 import { url } from "../lib/url";
 
 const h1Rows: { name: string; logo: Logo; times: string[] }[] = [
-  { name: "bolt", logo: "zig", times: ["187,800", "181,281", "1,476,787", "1,484,424"] },
-  { name: "axum 0.8.9", logo: "rust", times: ["163,163", "165,560", "760,237", "764,259"] },
-  { name: "actix-web 4.22.0", logo: "rust", times: ["154,242", "148,814", "1,197,432", "1,207,640"] },
-  { name: "httpx.zig 0.2.5", logo: "zig", times: ["149,367", "122,060", "0", "0"] },
-  { name: "fasthttp 1.82.0", logo: "go", times: ["142,072", "146,843", "1,172,120", "1,147,869"] },
-  { name: "mochiweb 3.6.1", logo: "erlang", times: ["129,218", "135,296", "284,192", "289,349"] },
-  { name: "fastify 5.12.8", logo: "javascript", times: ["99,379", "93,805", "151,333", "138,013"] },
+  { name: "bolt", logo: "zig", times: ["187,334", "187,627", "1,480,461", "1,483,467"] },
+  { name: "axum 0.8.9", logo: "rust", times: ["160,549", "163,371", "741,685", "768,027"] },
+  { name: "actix-web 4.22.0", logo: "rust", times: ["157,776", "149,313", "1,208,885", "1,188,960"] },
+  { name: "fasthttp 1.82.0", logo: "go", times: ["150,377", "150,049", "1,203,661", "1,211,091"] },
+  { name: "httpx.zig 0.2.5", logo: "zig", times: ["146,911", "152,128", "0", "0"] },
+  { name: "mochiweb 3.6.1", logo: "erlang", times: ["140,862", "141,312", "306,472", "312,056"] },
+  { name: "fastify 5.12.8", logo: "javascript", times: ["102,203", "102,461", "158,883", "153,059"] },
 ];
 
 const h2Rows: { name: string; logo: Logo; times: string[] }[] = [
-  { name: "bolt", logo: "zig", times: ["177,586", "1,408,565"] },
-  { name: "actix-web 4.22.0", logo: "rust", times: ["158,215", "1,303,275"] },
-  { name: "axum 0.8.9", logo: "rust", times: ["149,052", "703,472"] },
-  { name: "x/net/http2 0.64.0", logo: "go", times: ["102,431", "186,461"] },
-  { name: "fastify 5.12.8", logo: "javascript", times: ["53,632", "102,571"] },
+  { name: "bolt", logo: "zig", times: ["176,221", "1,423,147"] },
+  { name: "axum 0.8.9", logo: "rust", times: ["158,865", "649,363"] },
+  { name: "actix-web 4.22.0", logo: "rust", times: ["150,080", "1,029,392"] },
+  { name: "x/net/http2 0.64.0", logo: "go", times: ["96,646", "157,765"] },
+  { name: "fastify 5.12.8", logo: "javascript", times: ["48,443", "95,824"] },
 ];
 
 const h3Rows: { name: string; logo: Logo; times: string[] }[] = [
-  { name: "bolt", logo: "zig", times: ["3,080"] },
-  { name: "quic-go 0.59.1", logo: "go", times: ["1,032"] },
-  { name: "quinn 0.11.12", logo: "rust", times: ["683"] },
-  { name: "aioquic 1.9.3", logo: "python", times: ["318"] },
+  { name: "bolt", logo: "zig", times: ["7,128"] },
+  { name: "quic-go 0.59.1", logo: "go", times: ["4,898"] },
+  { name: "quinn 0.11.12", logo: "rust", times: ["1,766"] },
+  { name: "aioquic 1.9.3", logo: "python", times: ["466"] },
 ];
 
 const grpcRows: { name: string; logo: Logo; times: string[] }[] = [
-  { name: "bolt", logo: "zig", times: ["182,223", "1,480,733"] },
-  { name: "tonic 0.14.9", logo: "rust", times: ["160,698", "369,213"] },
-  { name: "grpc-go 1.85.0", logo: "go", times: ["139,181", "432,483"] },
-  { name: "grpc-java 1.81.0", logo: "java", times: ["90,835", "92,232"] },
-  { name: "kotlinx-rpc 0.11.0-grpc-190", logo: "kotlin", times: ["53,282", "52,144"] },
-  { name: "@grpc/grpc-js 1.14.7", logo: "javascript", times: ["40,616", "76,288"] },
-  { name: "grpcio 1.86.0", logo: "python", times: ["12,552", "13,595"] },
+  { name: "bolt", logo: "zig", times: ["184,676", "1,479,797"] },
+  { name: "tonic 0.14.9", logo: "rust", times: ["152,160", "352,363"] },
+  { name: "grpc-go 1.85.0", logo: "go", times: ["141,973", "417,173"] },
+  { name: "grpc-java 1.81.0", logo: "java", times: ["85,438", "81,088"] },
+  { name: "kotlinx-rpc 0.11.0-grpc-190", logo: "kotlin", times: ["58,466", "67,355"] },
+  { name: "@grpc/grpc-js 1.14.7", logo: "javascript", times: ["47,119", "79,277"] },
+  { name: "grpcio 1.86.0", logo: "python", times: ["12,191", "13,760"] },
 ];
 
 const file = (name: string, source: string, lang: "zig" | "proto" = "zig") => ({
@@ -80,7 +80,7 @@ const grpcMainFile = file("main.zig", heroGrpcMain);
 const rate = (value: string) => Number(value.replace(/[^\d]/g, ""));
 const cell = (rows: typeof h1Rows, name: string, column: number) =>
   rate(rows.find((row) => row.name.startsWith(name))?.times[column] ?? "0");
-const times = (value: number) => `${value >= 3.25 ? value.toFixed(1) : Math.round(value)}×`;
+const times = (value: number) => `${value.toFixed(1)}×`;
 const lib = (rows: typeof h1Rows, name: string) =>
   (rows.find((row) => row.name.startsWith(name))?.name ?? name).replace(/\s+\d.*$/, "");
 const highlights = [

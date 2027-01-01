@@ -43,7 +43,7 @@ That server answers HTTP/1.1 and HTTP/2. A certificate adds HTTP/3. `.tls = true
 
 - **One handler, four protocols.** HTTP/1.1 and HTTP/2 share the TCP port. HTTP/3 takes the same port over UDP. gRPC rides on HTTP/2 and HTTP/3.
 - **QUIC and TLS 1.3 in Zig.** HTTP/3 and TLS on TCP run on `std.crypto`. No OpenSSL, no quiche, nothing to link but libc.
-- **Fast on every protocol.** 1.5 M requests per second on pipelined HTTP/1.1 and 1.4 M on multiplexed HTTP/2. 3.4× grpc-go on multiplexed gRPC. 3× quic-go on QUIC handshakes. [Numbers below](#benchmarks).
+- **Fast on every protocol.** 1.5 M requests per second on pipelined HTTP/1.1 and 1.4 M on multiplexed HTTP/2. 3.5× grpc-go on multiplexed gRPC. 1.5× quic-go on QUIC handshakes. [Numbers below](#benchmarks).
 - **Strict.** Smuggled and ambiguous requests are rejected before your handler runs. The [constitution](constitution.md) blocks any speedup that skips validation.
 - **Preallocated.** Each worker allocates its connections and buffers up front, and a request that fits them allocates nothing. io_uring on Linux, kqueue on macOS, one worker per core.
 - **Small.** HPACK, QPACK, QUIC, TLS 1.3, and protobuf in 12,000 lines of Zig. 110 tests.
@@ -57,13 +57,13 @@ Requests per second for a 200 `Hello, World!` on loopback. 64 connections, 1 s w
 
 | Target | plain keep | doc keep | plain pipe | doc pipe |
 | --- | ---: | ---: | ---: | ---: |
-| **bolt** | **187,800** | **181,281** | **1,476,787** | **1,484,424** |
-| axum 0.8.9 | 163,163 | 165,560 | 760,237 | 764,259 |
-| actix-web 4.22.0 | 154,242 | 148,814 | 1,197,432 | 1,207,640 |
-| httpx.zig 0.2.5 | 149,367 | 122,060 | 0 | 0 |
-| fasthttp 1.82.0 | 142,072 | 146,843 | 1,172,120 | 1,147,869 |
-| mochiweb 3.6.1 | 129,218 | 135,296 | 284,192 | 289,349 |
-| fastify 5.12.8 | 99,379 | 93,805 | 151,333 | 138,013 |
+| **bolt** | **187,334** | **187,627** | **1,480,461** | **1,483,467** |
+| axum 0.8.9 | 160,549 | 163,371 | 741,685 | 768,027 |
+| actix-web 4.22.0 | 157,776 | 149,313 | 1,208,885 | 1,188,960 |
+| fasthttp 1.82.0 | 150,377 | 150,049 | 1,203,661 | 1,211,091 |
+| httpx.zig 0.2.5 | 146,911 | 152,128 | 0 | 0 |
+| mochiweb 3.6.1 | 140,862 | 141,312 | 306,472 | 312,056 |
+| fastify 5.12.8 | 102,203 | 102,461 | 158,883 | 153,059 |
 
 `keep` is one request at a time. `pipe` is eight pipelined. `plain` is text and `doc` is JSON. httpx.zig closes a connection that already holds another request, so both pipeline columns are 0 and each records 64 errors.
 
@@ -73,11 +73,11 @@ Requests per second for a 200 `Hello, World!` on loopback. 64 connections, 1 s w
 
 | Target | keep | 8 streams |
 | --- | ---: | ---: |
-| **bolt** | **177,586** | **1,408,565** |
-| actix-web 4.22.0 | 158,215 | 1,303,275 |
-| axum 0.8.9 | 149,052 | 703,472 |
-| x/net/http2 0.64.0 | 102,431 | 186,461 |
-| fastify 5.12.8 | 53,632 | 102,571 |
+| **bolt** | **176,221** | **1,423,147** |
+| axum 0.8.9 | 158,865 | 649,363 |
+| actix-web 4.22.0 | 150,080 | 1,029,392 |
+| x/net/http2 0.64.0 | 96,646 | 157,765 |
+| fastify 5.12.8 | 48,443 | 95,824 |
 
 Cleartext HTTP/2. `8 streams` is eight concurrent streams on each connection.
 
@@ -87,10 +87,10 @@ Cleartext HTTP/2. `8 streams` is eight concurrent streams on each connection.
 
 | Target | handshake |
 | --- | ---: |
-| **bolt** | **3,080** |
-| quic-go 0.59.1 | 1,032 |
-| quinn 0.11.12 | 683 |
-| aioquic 1.9.3 | 318 |
+| **bolt** | **7,128** |
+| quic-go 0.59.1 | 4,898 |
+| quinn 0.11.12 | 1,766 |
+| aioquic 1.9.3 | 466 |
 
 Each request is a new QUIC connection and one `GET`. Each stack runs its own client, so the handshakes are not interchangeable. quic-go recorded 1 error.
 
@@ -100,13 +100,13 @@ Each request is a new QUIC connection and one `GET`. Each stack runs its own cli
 
 | Target | keep | 8 calls |
 | --- | ---: | ---: |
-| **bolt** | **182,223** | **1,480,733** |
-| tonic 0.14.9 | 160,698 | 369,213 |
-| grpc-go 1.85.0 | 139,181 | 432,483 |
-| grpc-java 1.81.0 | 90,835 | 92,232 |
-| kotlinx-rpc 0.11.0-grpc-190 | 53,282 | 52,144 |
-| @grpc/grpc-js 1.14.7 | 40,616 | 76,288 |
-| grpcio 1.86.0 | 12,552 | 13,595 |
+| **bolt** | **184,676** | **1,479,797** |
+| tonic 0.14.9 | 152,160 | 352,363 |
+| grpc-go 1.85.0 | 141,973 | 417,173 |
+| grpc-java 1.81.0 | 85,438 | 81,088 |
+| kotlinx-rpc 0.11.0-grpc-190 | 58,466 | 67,355 |
+| @grpc/grpc-js 1.14.7 | 47,119 | 79,277 |
+| grpcio 1.86.0 | 12,191 | 13,760 |
 
 Cleartext unary calls that return `grpc-status: 0`. `8 calls` is eight concurrent calls on each connection.
 
