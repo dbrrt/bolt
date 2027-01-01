@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `Server.listen` returns `error.Unsupported` when `websocket_h2`, `tls_resumption`, or `qpack_capacity` is set. These limits had no effect before.
+- CI runs the tests on Linux and macOS, and compiles the ReleaseFast build.
+
+### Fixed
+
+- HTTP/3 retransmits. A lost datagram, in the handshake or after it, no longer times the request out. The server acknowledges packets, detects loss, probes on a timer, and keeps to a congestion window (RFC 9002). The HTTP/3 client acknowledges packets and repeats what went unanswered.
+- A request that arrives twice on HTTP/3 runs the handler once.
+- An HTTP/3 reply is split into datagrams of at most 1,200 bytes. It was one datagram of up to 8 KiB.
+- The HTTP/3 server sends HANDSHAKE_DONE, and keeps its control and QPACK streams open. It closed them with the first reply, which RFC 9114 makes a connection error.
+- The docs no longer say that cleartext requests are answered on a TLS port, or that `idle_timeout_ms` closes an idle keep-alive connection.
+
 ## [0.0.4] - 2026-12-27
 
 ### Added

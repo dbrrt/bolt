@@ -302,6 +302,19 @@ test "arbitrary status codes (418, 299) and Server.listen synchronous validation
     try std.testing.expectError(error.BadAddress, bad_srv.listen());
 }
 
+test "listen refuses a limit that is not implemented before bind" {
+    const cases = [_]conn.Limits{
+        .{ .websocket_h2 = true },
+        .{ .tls_resumption = true },
+        .{ .qpack_capacity = 4096 },
+    };
+    for (cases) |limits| {
+        var srv = server.Server.init("127.0.0.1", 0, testHandler, limits);
+        try std.testing.expectError(error.Unsupported, srv.listen());
+        try std.testing.expect(srv.bound_lfd < 0);
+    }
+}
+
 test "live-socket large POST body (>16 KiB read_cap up to 1 MiB) streams into worker stream_buf" {
     const port: u16 = 19192;
     var srv = server.Server.init("127.0.0.1", port, testHandler, .{
@@ -2880,6 +2893,19 @@ test "TLS listen rejects a bad certificate and serves HTTP/1.1 and HTTP/2" {
         th.join();
     }
 
+    // A client that does not start TLS is closed without a response.
+    const clear = try tcpConnect(port);
+    defer _ = posix.system.close(clear);
+    try writeAllFd(clear, "GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var clear_buf: [64]u8 = undefined;
+    const clear_rc = posix.system.read(clear, &clear_buf, clear_buf.len);
+    // Closing with unread bytes may surface as a reset instead of an end of stream.
+    switch (posix.errno(clear_rc)) {
+        .SUCCESS => try std.testing.expectEqual(@as(usize, 0), @as(usize, @intCast(clear_rc))),
+        .CONNRESET => {},
+        else => return error.TestUnexpectedResult,
+    }
+
     const fd = try tcpConnect(port);
     defer _ = posix.system.close(fd);
     var client = try tls_mod.Session.initClient([_]u8{0x11} ** 32, [_]u8{0x21} ** 32, .http1);
@@ -3137,4 +3163,188 @@ test "live-socket echo to a slow reader is exact while another connection upload
             try std.testing.expect(std.mem.eql(u8, upload, try client.body()));
         }
     }
+}
+
+/// Forwards UDP between one client and a server, and loses the datagrams it is told to.
+const LossyRelay = struct {
+    listen_fd: posix.fd_t,
+    server_fd: posix.fd_t,
+    port: u16,
+    /// Bit `i` loses datagram `i` in that direction.
+    drop_up: u64 = 0,
+    drop_down: u64 = 0,
+    /// Lose every nth datagram, counted over both directions. 0 loses none.
+    drop_every: u32 = 0,
+    dropped: u32 = 0,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn open(server_port: u16) !LossyRelay {
+        const any = posix.sockaddr.in{ .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+        const up = posix.sockaddr.in{ .port = std.mem.nativeToBig(u16, server_port), .addr = any.addr };
+        const a = posix.system.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+        const b = posix.system.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+        if (posix.errno(a) != .SUCCESS or posix.errno(b) != .SUCCESS) return error.Socket;
+        const listen_fd: posix.fd_t = @intCast(a);
+        const server_fd: posix.fd_t = @intCast(b);
+        if (posix.errno(posix.system.bind(listen_fd, @ptrCast(&any), @sizeOf(posix.sockaddr.in))) != .SUCCESS) return error.Socket;
+        if (posix.errno(posix.system.connect(server_fd, @ptrCast(&up), @sizeOf(posix.sockaddr.in))) != .SUCCESS) return error.Socket;
+        var bound: posix.sockaddr.in = undefined;
+        var len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+        if (posix.errno(posix.system.getsockname(listen_fd, @ptrCast(&bound), &len)) != .SUCCESS) return error.Socket;
+        return .{ .listen_fd = listen_fd, .server_fd = server_fd, .port = std.mem.bigToNative(u16, bound.port) };
+    }
+
+    fn close(self: *LossyRelay) void {
+        _ = posix.system.close(self.listen_fd);
+        _ = posix.system.close(self.server_fd);
+    }
+
+    fn loses(self: *LossyRelay, mask: u64, index: u32, total: u32) bool {
+        const hit = (index < 64 and mask >> @intCast(index) & 1 != 0) or
+            (self.drop_every != 0 and total % self.drop_every == self.drop_every - 1);
+        if (hit) self.dropped += 1;
+        return hit;
+    }
+
+    fn run(self: *LossyRelay) void {
+        var client: posix.sockaddr.in = undefined;
+        var client_len: posix.socklen_t = 0;
+        var ups: u32 = 0;
+        var downs: u32 = 0;
+        var buf: [4096]u8 = undefined;
+        while (!self.stop.load(.acquire)) {
+            var pfds = [2]posix.pollfd{
+                .{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = self.server_fd, .events = posix.POLL.IN, .revents = 0 },
+            };
+            if ((posix.poll(&pfds, 20) catch return) == 0) continue;
+            if (pfds[0].revents != 0) {
+                client_len = @sizeOf(posix.sockaddr.in);
+                const rc = posix.system.recvfrom(self.listen_fd, &buf, buf.len, 0, @ptrCast(&client), &client_len);
+                if (posix.errno(rc) == .SUCCESS) {
+                    const lost = self.loses(self.drop_up, ups, ups + downs);
+                    ups += 1;
+                    if (!lost) _ = posix.system.send(self.server_fd, &buf, @intCast(rc), 0);
+                }
+            }
+            if (pfds[1].revents != 0) {
+                const rc = posix.system.recv(self.server_fd, &buf, buf.len, 0);
+                if (posix.errno(rc) == .SUCCESS and client_len != 0) {
+                    const lost = self.loses(self.drop_down, downs, ups + downs);
+                    downs += 1;
+                    if (!lost) _ = posix.system.sendto(self.listen_fd, &buf, @intCast(rc), 0, @ptrCast(&client), client_len);
+                }
+            }
+        }
+    }
+};
+
+const LossCase = struct {
+    /// More than two packets of response.
+    const body_len = 3000;
+    const names = "abcdefghijklmnopqrstuvwxyz";
+    var body: [body_len]u8 = undefined;
+    var calls: [names.len]std.atomic.Value(u32) = [_]std.atomic.Value(u32){.init(0)} ** names.len;
+
+    relay: LossyRelay,
+    index: usize,
+    result: anyerror!void = error.Unfinished,
+
+    fn handle(req: *const conn.Request, resp: *conn.Response) void {
+        _ = calls[req.target[1] - 'a'].fetchAdd(1, .monotonic);
+        resp.body = &body;
+    }
+
+    fn run(self: *LossCase) void {
+        self.result = self.check();
+    }
+
+    fn check(self: *LossCase) !void {
+        const th = try std.Thread.spawn(.{}, LossyRelay.run, .{&self.relay});
+        defer {
+            self.relay.stop.store(true, .release);
+            th.join();
+        }
+        var got_body: [4096]u8 = undefined;
+        const path = [_]u8{ '/', names[self.index] };
+        const got = try h3_test_client.fetch(self.relay.port, &path, "localhost", &got_body);
+        try std.testing.expectEqual(@as(u16, 200), got.status);
+        try std.testing.expectEqualSlices(u8, &body, got.body);
+        try std.testing.expectEqual(@as(u32, 1), calls[self.index].load(.monotonic));
+    }
+};
+
+test "HTTP/3 answers once when any single datagram is lost, and when one in four is" {
+    for (&LossCase.body, 0..) |*b, i| b.* = @truncate(i *% 7);
+    for ([_]server.Backend{ .auto, .poll }) |backend| {
+        for (&LossCase.calls) |*n| n.store(0, .monotonic);
+        var srv = server.Server.init("127.0.0.1", 0, LossCase.handle, .{
+            .workers = 1,
+            .http3 = true,
+            .http3_cert_pem = h3_fixture.cert_pem,
+            .http3_key_pem = h3_fixture.key_pem,
+        });
+        srv.backend = backend;
+        try srv.listen();
+        const port = std.mem.bigToNative(u16, srv.bound_addr.port);
+        const th = try std.Thread.spawn(.{}, runTestServer, .{&srv});
+        defer {
+            srv.stop();
+            th.join();
+        }
+
+        // The cases run together, so the test takes as long as the slowest one.
+        var cases: [14]LossCase = undefined;
+        var threads: [cases.len]std.Thread = undefined;
+        for (&cases, 0..) |*c, i| {
+            c.* = .{ .relay = try LossyRelay.open(port), .index = i };
+            const nth = @as(u64, 1) << @intCast(i / 2);
+            if (i >= 12) {
+                c.relay.drop_every = 4;
+            } else if (i % 2 == 0) c.relay.drop_up = nth else c.relay.drop_down = nth;
+        }
+        for (&cases, &threads) |*c, *t| t.* = try std.Thread.spawn(.{}, LossCase.run, .{c});
+        for (threads) |t| t.join();
+        for (&cases, 0..) |*c, i| {
+            defer c.relay.close();
+            c.result catch |err| {
+                std.debug.print("loss case {d}: {s}\n", .{ i, @errorName(err) });
+                return err;
+            };
+            // The first client and server datagrams always exist, so those cases must have lost one.
+            if (i < 2 or i >= 12) try std.testing.expect(c.relay.dropped > 0);
+        }
+    }
+}
+
+test "HTTP/3 server repairs a lost response before the client asks again" {
+    for (&LossCase.body, 0..) |*b, i| b.* = @truncate(i *% 7);
+    var srv = server.Server.init("127.0.0.1", 0, LossCase.handle, .{
+        .workers = 1,
+        .http3 = true,
+        .http3_cert_pem = h3_fixture.cert_pem,
+        .http3_key_pem = h3_fixture.key_pem,
+    });
+    try srv.listen();
+    const th = try std.Thread.spawn(.{}, runTestServer, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+    // Everything the server sends after its first two datagrams is the response. Losing all of it
+    // leaves the client nothing to acknowledge, and this client repeats nothing, so only the server's
+    // own timer can repair it.
+    var relay = try LossyRelay.open(std.mem.bigToNative(u16, srv.bound_addr.port));
+    defer relay.close();
+    relay.drop_down = 0b111100;
+    const relay_th = try std.Thread.spawn(.{}, LossyRelay.run, .{&relay});
+    defer {
+        relay.stop.store(true, .release);
+        relay_th.join();
+    }
+    var got_body: [4096]u8 = undefined;
+    var net: h3_test_client.Net = .{ .probes = false };
+    const got = try h3_test_client.fetchOver(relay.port, "/a", &got_body, &net);
+    try std.testing.expectEqualSlices(u8, &LossCase.body, got.body);
+    try std.testing.expectEqual(@as(u32, 4), relay.dropped);
 }

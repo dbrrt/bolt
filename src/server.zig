@@ -255,9 +255,11 @@ pub const Server = struct {
     /// Binds the primary listener socket synchronously. Returns `error.BadAddress`
     /// or `error.AddressInUse` if the address/port cannot be bound. When `http3`
     /// is set, a missing, non-PEM, non-P-256, or mismatched certificate fails
-    /// with `error.Crypto` before the socket is bound.
+    /// with `error.Crypto` before the socket is bound. A limit this version does
+    /// not implement fails with `error.Unsupported` before the socket is bound.
     pub fn listen(self: *Server) !void {
         if (self.bound_lfd >= 0) return;
+        if (self.limits.hasUnsupported()) return error.Unsupported;
         if (self.address_text.len > 0 and self.address_text[0] == '/' and self.limits.http3) return error.BadAddress;
         if (self.limits.http3 and self.http3_identity.cert_len == 0) {
             self.http3_identity = try quic_tls.loadIdentity(self.limits.http3_cert_pem, self.limits.http3_key_pem);
@@ -1539,6 +1541,9 @@ pub const UdpSlot = struct {
         if (c.handshake_done and c.link.gpa == null and c.isHttp3()) {
             c.link.gpa = std.heap.smp_allocator;
             c.link.setPeer(c.hs.peer_max_data, c.hs.peer_max_stream, c.hs.peer_max_uni);
+            // HANDSHAKE_DONE. RFC 9001 section 4.1.2.
+            c.link.blob = &.{0x1e};
+            c.link.blob_due = true;
         }
         const src_addr = addrBits(src);
         const on_path = c.path.verified and src_addr == c.path.addr and src.port == c.path.port;
@@ -1584,7 +1589,7 @@ pub const UdpSlot = struct {
     /// Record when `c` needs its timer. A blocked response is dropped at the idle deadline. The caller holds the map lock.
     fn noteDue(self: *UdpSlot, c: *quic.QuicConn) void {
         const i = self.indexOf(c) orelse return;
-        var at = c.link.deadline();
+        var at = if (c.handshake_done) c.link.deadline() else quic.flightDeadline(c);
         const idle = c.idle_deadline_ms;
         if (idle != 0 and (at != 0 or c.link.held != 0)) at = if (at == 0) idle else @min(at, idle);
         self.due[i] = at;
@@ -1629,7 +1634,12 @@ pub const UdpSlot = struct {
             self.inflight[i] +|= 1;
             self.unlock();
             const gone = quic.idleReapable(c, now) or c.link.rec.pto_count > quic_link.max_probes;
-            if (!gone) {
+            if (!gone and !c.handshake_done) {
+                var flight: [4096]u8 = undefined;
+                const n = quic.repeatFlight(c, now, &flight);
+                const dst = posix.sockaddr.in{ .port = c.path.port, .addr = @bitCast(c.path.addr) };
+                if (n != 0) _ = posix.system.sendto(self.fd, &flight, n, 0, @ptrCast(&dst), @sizeOf(posix.sockaddr.in));
+            } else if (!gone) {
                 c.link.onTimer(now);
                 self.flushLink(c, now);
             }

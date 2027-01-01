@@ -26,7 +26,7 @@ The body is still `Hello, World!`. The local sample is `moon run bolt:bench-h2`.
 
 ## TLS
 
-Pass a certificate and a key, and TLS 1.3 answers on the TCP port. HTTP/1.1 and HTTP/2 stay available for a client that does not start TLS. A missing or mismatched certificate keeps the server from starting.
+Pass a certificate and a key, and TLS 1.3 answers on the TCP port, for HTTP/1.1 and HTTP/2. A client that does not start TLS is closed without a response. A missing or mismatched certificate keeps the server from starting.
 
 ```zig
 var server = bolt.Server.init("127.0.0.1", 8443, &handler, .{

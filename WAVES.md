@@ -1,6 +1,6 @@
 # Bolt waves
 
-This file is the plan for waves `017` through `156`. Waves `001` through `016` named the HTTP/1.1 library, HTTP/2, HTTP/3, TCP TLS, the public client, QUIC 0-RTT with Retry and path migration, unary gRPC, server-streaming gRPC, the HTTPS client, the HTTP/3 client, and client headers. That work is in `src/`. Waves `017` through `056` are the feature batch, and `057` through `156` are the optimization batch. Several of those slices are in `src/` and covered by `zig build test`. TLS tickets, client certificates, multiple certificates, HTTPS client resumption, WebSocket over HTTP/2, and the HTTP/3 gRPC client still need their full gates.
+This file is the plan for waves `017` through `166`. Waves `001` through `016` named the HTTP/1.1 library, HTTP/2, HTTP/3, TCP TLS, the public client, QUIC 0-RTT with Retry and path migration, unary gRPC, server-streaming gRPC, the HTTPS client, the HTTP/3 client, and client headers. That work is in `src/`. Waves `017` through `056` are the feature batch, `057` through `156` are the optimization batch, and `157` through `166` are the hardening batch, which makes what shipped dependable before `0.1.0`. Several of those slices are in `src/` and covered by `zig build test`. TLS tickets, client certificates, multiple certificates, HTTPS client resumption, WebSocket over HTTP/2, the server-streaming and HTTP/3 gRPC clients, and the QPACK dynamic table on a live HTTP/3 connection still need their full gates. Waves `164` and `165` collect them.
 
 Do not restore `specs/`, `.specify/`, or a Spec Kit tree. Tests stay in Zig sources. A wave lands with `zig build test`. A change to parsing, I/O, buffering, or the connection loop also runs the benchmarks it touches. HTTPS, HTTP/2, HTTP/3, and a client API stay outside a speed claim until that wave has its own benchmark and conformance suite. A new flag defaults off. The HTTP/1.1 hot path stays allocation-free, lock-free, and copy-free on a warm connection. `ConnMeta` stays 64 bytes. New connection state goes in a side table.
 
@@ -10,12 +10,12 @@ Each wave is one shippable slice. Later waves wait on the depends line. A wave t
 
 - HTTP/1.1 on TCP, with keep-alive, pipelining, chunked bodies, `Expect: 100-continue`, and smuggling rejection.
 - Cleartext HTTP/2 on the same port, HPACK with a 4096-byte dynamic table, and the same handler.
-- Opt-in TLS 1.3 on TCP (`Limits.tls`). ALPN `h2` selects HTTP/2. Suites are AES-128-GCM and ChaCha20-Poly1305. X25519. ECDSA P-256. No resumption, no early data, no client certificates, no SNI selection.
-- Opt-in HTTP/3 (`Limits.http3`). QUIC v1, QPACK with dynamic-table capacity 0, NewReno, one-shot 0-RTT when early keys were installed, Retry when `http3_retry` is true, and path migration after `PATH_RESPONSE`.
-- Opt-in unary gRPC and server-streaming gRPC on HTTP/2 and HTTP/3. One request message. Up to 32 response messages. No client streaming, no bidirectional streaming, no compression.
-- `resp.setStream` (up to 8 chunks), `resp.acceptWebSocket` (HTTP/1.1, unfragmented, payload cap 65535), `resp.html`, `resp.json`, `cache`, and `notModified`.
-- `bolt.protobuf` singular fields. Packed lists are walked with `Reader`. Generated `encode` and `decode` are singular only.
-- Listen address is IPv4.
+- Opt-in TLS 1.3 on TCP (`Limits.tls`). ALPN `h2` selects HTTP/2. Suites are AES-128-GCM and ChaCha20-Poly1305. X25519. ECDSA P-256. `server_name` is read, and `KeyUpdate` is answered. One certificate, sent without its chain. No resumption, no early data, no client certificates, no SNI selection.
+- Opt-in HTTP/3 (`Limits.http3`). QUIC v1, QPACK with dynamic-table capacity 0, loss recovery with a NewReno window, one-shot 0-RTT when early keys were installed, Retry when `http3_retry` is true, and path migration after `PATH_RESPONSE`.
+- Opt-in gRPC on HTTP/2 and HTTP/3: unary, server-streaming, client-streaming, and bidirectional. Up to 32 messages each way, and the handler runs once. `grpc_gzip` accepts gzip on one message.
+- `resp.setStream` (up to 8 chunks), `resp.acceptWebSocket` (HTTP/1.1, fragmented messages, payload cap 1 MiB), `resp.html`, `resp.json`, `cache`, and `notModified`.
+- `bolt.protobuf` singular, repeated, optional, oneof, and map fields, and a proto3 reader that writes Zig structs.
+- Listen address is IPv4, IPv6 with optional dual stack, or a Unix socket path.
 - `bolt.Client.fetch` sends one request on HTTP/1.1, cleartext HTTP/2, HTTPS, or HTTP/3. The caller owns the response buffers. HTTPS and HTTP/3 need `Tls.cert_pem`. `Call.headers` is capped at 32.
 
 ## Rules for every wave
@@ -1514,14 +1514,122 @@ The batch ships.
 
 ---
 
+# Hardening batch: 157 through 166
+
+Some of these meet waves of the optimization batch: `157` covers `069`, and `166` closes together with `074`, `155`, and `156`.
+
+### 157 — CI and honest flags
+
+A pull request runs the conformance suite, and a limit nothing implements fails instead of being ignored.
+
+- In: `zig build test` on Linux and macOS in CI, a ReleaseFast build, `error.Unsupported` from `listen` for `websocket_h2`, `tls_resumption`, and a nonzero `qpack_capacity`, and docs that match the server.
+- Out: implementing those three limits. That is 164 and 165.
+- Depends: none.
+- Gate: a failing test fails CI. Each unimplemented limit fails before bind.
+- Done when: CI is green on both platforms and tests cover the three limits and cleartext on a TLS port.
+
+### 158 — Connection limits
+
+An idle TCP connection is closed, and an HTTP/2 client cannot reset streams without bound. RFC 9112 and RFC 9113.
+
+- In: `idle_timeout_ms` on a silent connection and on an idle keep-alive connection, on io_uring, kqueue, and poll. A cap on client RST_STREAM frames, answered with GOAWAY `ENHANCE_YOUR_CALM`.
+- Out: per-address limits, a request deadline.
+- Depends: 157.
+- Gate: with a 1 s limit both idle connections close on time. A reset flood gets GOAWAY. The claimed HTTP/1.1 workloads do not regress.
+- Done when: tests cover both idle cases on every backend the platform has, and the reset cap.
+
+### 159 — QUIC loss recovery
+
+A lost datagram is retransmitted. RFC 9002. In `src/`: acknowledgements, loss detection, probe timeouts, retransmission, and the congestion window on the server, and acknowledgement and repetition on the client. Response bodies past the peer's flow-control limits are `068`.
+
+- In: sent-packet tracking, ACK processing, loss detection, probe timeouts, retransmission of CRYPTO and STREAM data, and the congestion window, on the server and on the HTTP/3 client.
+- Out: CUBIC, BBR, pacing, ECN.
+- Depends: 157.
+- Gate: a request completes when any single datagram of the exchange is dropped, in either direction.
+- Done when: tests drop each datagram in turn through a relay, and a body larger than the window completes under loss.
+
+### 160 — Real certificates
+
+A certificate issued by a CA works on TCP TLS and on HTTP/3. RFC 8446 and RFC 5280.
+
+- In: the whole PEM chain in the Certificate message, a leaf signed with ECDSA SHA-384, and client verification against CA roots with a host name check. `Tls.cert_pem` keeps pinning one certificate.
+- Out: RSA server keys, CRL, OCSP, reload from disk.
+- Depends: 157.
+- Gate: a leaf with an intermediate verifies in `openssl s_client` and in `bolt.Client`. A wrong host name and an unknown root fail.
+- Done when: tests cover the chain, SHA-384, both refusals, and the pinned certificate, on TLS and HTTP/3.
+
+### 161 — Graceful drain
+
+`stop` can finish the requests in progress. RFC 9113 and RFC 9114 GOAWAY.
+
+- In: a drain deadline. Listeners close first, HTTP/1.1 answers with `connection: close`, HTTP/2 and HTTP/3 send GOAWAY, and what is left at the deadline is closed.
+- Out: signal handling, passing sockets to a new process.
+- Depends: 158.
+- Gate: under load, every request the server accepted before `stop` gets its whole response.
+- Done when: tests cover each protocol and the deadline.
+
+### 162 — Handler context and hooks
+
+A handler reaches application state without a global.
+
+- In: an optional context pointer and the peer address on the request, an access log hook, and per-worker counters. The `Handler` signature stays.
+- Out: a metrics format, tracing, a new handler signature.
+- Depends: 157.
+- Gate: a handler reads its state from the request. With nothing set, the claimed HTTP/1.1 workloads do not regress.
+- Done when: tests cover the context through `App` on every protocol, the peer address, and one log call per request.
+
+### 163 — Streaming bodies
+
+A handler produces a response as the socket drains and reads a request body as it arrives.
+
+- In: a pull callback for the response and an incremental reader for the request, on HTTP/1.1, HTTP/2, and HTTP/3, under each protocol's flow control. State lives in a side table.
+- Out: running the handler on another thread, interleaved bidirectional gRPC.
+- Depends: 159, 161, and 162.
+- Gate: a 1 GB response and a 1 GB upload complete with constant memory. A client that leaves midway releases the producer.
+- Done when: tests cover both directions, a slow reader, and a disconnect on each protocol.
+
+### 164 — TLS sessions and identities
+
+The TLS waves that did not land: 038, 039, 040, and 041.
+
+- In: session tickets, client certificates, several identities selected by SNI, and client resumption, as those waves describe. `tls_resumption` leaves `Limits.hasUnsupported`.
+- Out: 0-RTT on TCP.
+- Depends: 160.
+- Gate: the gates of 038 through 041.
+- Done when: the tests those waves name pass.
+
+### 165 — Unfinished protocol waves
+
+054, the HTTP/3 side of 055 and 056, 033, and 036.
+
+- In: WebSocket over HTTP/2, the QPACK dynamic table on the HTTP/3 connection, and the server-streaming, TLS, and HTTP/3 gRPC clients. `Limits.hasUnsupported` is removed once it is empty.
+- Out: WebSocket over HTTP/3.
+- Depends: 159, 163, and 164.
+- Gate: the gates of those waves, through a live connection and not only the codec.
+- Done when: the tests those waves name pass and every `Limits` field changes what the server does.
+
+### 166 — Fuzzing, Linux numbers, and 0.1.0
+
+The parsers survive hostile input, and the published numbers come from the ranking platform.
+
+- In: fuzz targets for HTTP/1.1, HPACK, QPACK, HTTP/2 frames, QUIC packets, TLS records, WebSocket, and protobuf. Linux requests per second, p50, and p99 with the commands that reproduce them. Package `0.1.0`.
+- Out: new protocol code.
+- Depends: 157 through 165.
+- Gate: a timed fuzz run of each target finds no crash. The README names the Linux hardware and the command.
+- Done when: the targets run in CI on a short budget and `0.1.0` is tagged.
+
+---
+
 ## Later
 
-Waves after `156` stay planned and are not this batch: WebSocket over HTTP/3, QUIC datagrams, WebTransport, HTTP/3 client 0-RTT, HTTP/3 client path migration, graceful drain, request deadline, access log, counters, and TLS and gRPC rank measurements.
+Work after `166` stays planned and is not in these batches: WebSocket over HTTP/3, QUIC datagrams, WebTransport, HTTP/3 client 0-RTT, HTTP/3 client path migration, request deadline, and TLS and gRPC rank measurements.
 
 ## Order
 
 `017` and `018` stay on the public client. `019` through `021` document APIs that already shipped. Protobuf `022` through `027` do not wait on the client. gRPC `028` through `031` do not wait on the client either. gRPC clients `032`, `033`, and `036` wait on the matching transport client. TLS `037` through `042` can start immediately, except `040` waits on `037` and `041` waits on `038`. Addressing `043` through `045` can start immediately. HTTP `046` through `054` can start immediately, except `053` waits on `047` and `054` waits on `051`. HTTP/3 `055` and `056` wait on each other as the depends lines say.
 
 In the optimization batch, `057` through `068` go first, and `069` can land beside them. `077` through `086` follow, because every speed gate needs them. After that the HTTP/1.1, I/O, HTTP/2, TLS, QUIC, and client sections can run in parallel, within the depends lines. `152` through `156` close the batch.
+
+Hardening `157` goes first, so the suite guards what follows. `158`, `159`, `160`, and `162` can start after it. `161` waits on `158`. `163` waits on `159`, `161`, and `162`. `164` waits on `160`. `165` waits on `159`, `163`, and `164`. `166` goes last.
 
 A wave that misses its gate does not start the waves that depend on it.

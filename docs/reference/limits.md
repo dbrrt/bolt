@@ -9,7 +9,7 @@ order: 150
 | --- | --- | --- |
 | `max_head_len` | 8,192 | Reject a header block larger than this |
 | `max_body_len` | 1,048,576 | Reject a body larger than this, after chunked decoding |
-| `idle_timeout_ms` | 60,000 | Close a connection idle for this many milliseconds |
+| `idle_timeout_ms` | 60,000 | Close a TCP connection whose request stays incomplete for this many milliseconds. A TCP connection with no request in progress stays open. HTTP/3 connections use it as their idle timeout |
 | `workers` | `null` | One worker per CPU, from 1 to 128 |
 | `allow_extended_methods` | `false` | Also accept `PUT`, `DELETE`, `OPTIONS`, and `PATCH` |
 | `max_concurrent_streams` | 128 | Cap HTTP/2 and HTTP/3 streams. A higher value becomes 128 |
@@ -23,9 +23,9 @@ order: 150
 | `grpc` | `false` | Decode gRPC on HTTP/2, and on HTTP/3 when that listener is on |
 | `grpc_gzip` | `false` | Accept `grpc-encoding: gzip` on one message |
 | `dual_stack` | `false` | On a `::` bind, also accept IPv4-mapped connections |
-| `websocket_h2` | `false` | WebSocket over HTTP/2 |
-| `tls_resumption` | `false` | TLS 1.3 session tickets |
-| `qpack_capacity` | `0` | QPACK dynamic table capacity |
+| `websocket_h2` | `false` | Not implemented. `true` keeps the server from starting |
+| `tls_resumption` | `false` | Not implemented. `true` keeps the server from starting |
+| `qpack_capacity` | `0` | Not implemented. Any other value keeps the server from starting |
 
 `Backend` is `auto`, `poll`, `kqueue`, or `io_uring`. `auto` picks `kqueue` on macOS, `io_uring` on Linux, and `poll` elsewhere.
 

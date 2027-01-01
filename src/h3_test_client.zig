@@ -203,6 +203,8 @@ pub const Net = struct {
     lose_one_in: usize = 0,
     /// Lose the first packet that ends the response.
     lose_fin: bool = false,
+    /// Repeat what went unanswered. Off leaves every repair to the server.
+    probes: bool = true,
     /// Set by the fetch: packets lost on purpose, and the ones that arrived or left.
     lost: usize = 0,
     passed: usize = 0,
@@ -301,17 +303,14 @@ fn fetchWith(
         if ((got[0] & 0x80) != 0) {
             try ingestServer(&client, &server_cid, &have_server, &initial_re, &hs_re, got, &plain);
             if (client.done and have_server and !sent_fin) {
-                const fin_crypto = try quic.writeCrypto(&frame, client.handshake_send[0..client.handshake_send_len]);
-                const hs_keys = quic_tls.quicKeys(client.client_hs_secret, client.suite);
-                const fin_n = try quic.writeLongPacket(&packet, .handshake, &server_cid, &local, frame[0..fin_crypto], hs_keys, 0, 0);
-                try sendUdp(fd, host, port, packet[0..fin_n]);
+                try sendFinished(fd, host, port, &client, &server_cid, &local, 0);
                 sent_fin = true;
             }
             if (sent_fin and !sent_get) {
                 const frames = opts.raw orelse {
                     var req: [512]u8 = undefined;
                     const req_n = try h3.writeGet(&req, path, authority);
-                    return receive(fd, host, port, &client, server_cid, req[0..req_n], body_buf, net);
+                    return receive(fd, host, port, &client, server_cid, local, req[0..req_n], body_buf, net);
                 };
                 const app_c = quic_tls.quicKeys(client.client_app_secret, client.suite);
                 const app_n = try quic.writeShortPacket(&packet, &server_cid, frames, app_c, 0);
@@ -335,6 +334,15 @@ const head_room = 16 * 1024;
 /// A server that says nothing for this long is gone.
 const quiet_ms = 5000;
 
+fn sendFinished(fd: posix.fd_t, host: []const u8, port: u16, client: *const quic_tls.Handshake, server_cid: *const [8]u8, local: *const [8]u8, pn: u64) !void {
+    var frame: [1200]u8 = undefined;
+    var packet: [1500]u8 = undefined;
+    const n = try quic.writeCrypto(&frame, client.handshake_send[0..client.handshake_send_len]);
+    const keys = quic_tls.quicKeys(client.client_hs_secret, client.suite);
+    const len = try quic.writeLongPacket(&packet, .handshake, server_cid, local, frame[0..n], keys, pn, 0);
+    try sendUdp(fd, host, port, packet[0..len]);
+}
+
 /// Send `request` and collect the response on stream 0. Acknowledges, grants credit, and repeats what was lost.
 fn receive(
     fd: posix.fd_t,
@@ -342,6 +350,7 @@ fn receive(
     port: u16,
     client: *const quic_tls.Handshake,
     server_cid: [8]u8,
+    local: [8]u8,
     request: []const u8,
     body_buf: []u8,
     net: *Net,
@@ -357,23 +366,36 @@ fn receive(
     var recv_buf: [4096]u8 = undefined;
     var plain: [4096]u8 = undefined;
     var heard = nowMs();
+    // The server repeats its flight, or stays silent, while Finished is missing.
+    var fin_pn: u64 = 1;
+    var fin_due = false;
     while (!re.complete()) {
         var now = nowMs();
         if (now - heard >= quiet_ms) return error.Timeout;
-        link.onTimer(now);
+        const probed = link.rec.pto_count;
+        if (net.probes) link.onTimer(now);
+        if (fin_due or (link.recv.n == 0 and link.rec.pto_count != probed)) {
+            try sendFinished(fd, host, port, client, &server_cid, &local, fin_pn);
+            fin_pn += 1;
+            fin_due = false;
+        }
         while (link.nextPacket(&server_cid, app_c, &pn, now, &out)) |n| {
             if (!net.loses()) try sendUdp(fd, host, port, out[0..n]);
         }
         var wait = heard + quiet_ms - now;
         const due = link.deadline();
-        if (due != 0) wait = @min(wait, @max(due - now, 0));
+        if (net.probes and due != 0) wait = @min(wait, @max(due - now, 0));
         for (0..32) |_| {
             const got = recvUdpFor(fd, &recv_buf, @intCast(wait)) catch |err| {
                 if (err == error.Timeout) break;
                 return err;
             };
             wait = 0;
-            if ((got[0] & 0x80) != 0) continue;
+            if ((got[0] & 0x80) != 0) {
+                heard = nowMs();
+                fin_due = true;
+                continue;
+            }
             const opened = quic.openShortNext(got, 8, app_s, link.recv.next(), &plain) catch continue;
             const payload = plain[0..opened.payload_len];
             if (net.loses()) continue;

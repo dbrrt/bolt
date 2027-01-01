@@ -46,6 +46,8 @@ pub const Recovery = struct {
     min_rtt_ms: i64 = 0,
     smoothed_rtt_ms: i64 = 333,
     rttvar_ms: i64 = 166,
+    /// The round-trip fields hold a measurement and not the starting estimate.
+    sampled: bool = false,
     loss_time_ms: i64 = 0,
     pto_count: u8 = 0,
 };
@@ -78,6 +80,11 @@ pub const QuicConn = struct {
     amp_recv: u64 = 0,
     amp_sent: u64 = 0,
     handshake_done: bool = false,
+    /// When the handshake flight was last sent, in monotonic milliseconds. 0 before that.
+    flight_ms: i64 = 0,
+    flight_tries: u8 = 0,
+    /// The peer is missing the handshake flight, so the next write repeats it.
+    flight_due: bool = false,
     streams: [max_streams]StreamSlot = [_]StreamSlot{.{}} ** max_streams,
     stream_count: u16 = 0,
     header_arena: [64 * 1024]u8 = undefined,
@@ -125,6 +132,9 @@ pub const QuicConn = struct {
         self.header_arena_used = 0;
         self.used = false;
         self.handshake_done = false;
+        self.flight_ms = 0;
+        self.flight_tries = 0;
+        self.flight_due = false;
         self.closed = false;
         self.discard = false;
         self.request_done = false;
@@ -430,13 +440,26 @@ fn ingestLong(conn: *QuicConn, source: Source, hdr: Header, packet: []const u8) 
     };
     var crypto_buf: [2048]u8 = undefined;
     const n = try readCrypto(plain[0..opened.payload_len], &crypto_buf);
+    const space = &conn.spaces[if (hdr.kind == .initial) 0 else 1];
+    space.largest_recv = @max(space.largest_recv, opened.packet_number);
+    space.recv_seen = true;
+    // A repeated flight goes back here. It counts against the amplification cap until the path is verified.
+    if (!conn.path.verified) conn.path = .{ .addr = source.addr, .port = source.port };
     if (hdr.kind == .initial) {
-        if (conn.hs.got_ch) return;
+        if (conn.hs.got_ch) {
+            // A client that repeats its ClientHello did not get the answer.
+            if (n != 0 and !conn.handshake_done) conn.flight_due = true;
+            return;
+        }
         conn.hs.acceptInitial(crypto_buf[0..n]) catch return error.Protocol;
     } else {
+        // A copy of the client's Finished. HANDSHAKE_DONE is what stops them.
+        if (conn.handshake_done) return;
         conn.hs.acceptHandshake(crypto_buf[0..n]) catch return error.Protocol;
         if (conn.hs.done) {
             conn.handshake_done = true;
+            // A flight that was sent twice does not say which copy was answered.
+            if (conn.spaces[1].next_send == 1) onRtt(&conn.link.rec, monotonicMs() - conn.flight_ms);
             conn.path = .{ .addr = source.addr, .port = source.port, .verified = true };
             conn.alpn_len = conn.hs.chosen_len;
             if (conn.hs.chosen_len != 0) {
@@ -471,21 +494,53 @@ fn rememberPeer(conn: *QuicConn, cid: []const u8) void {
     conn.peer_cid_count += 1;
 }
 
+/// The server's Initial and Handshake packets, once, and again when `flight_due` is set.
 fn writeFlight(conn: *QuicConn, out: []u8) Error!usize {
+    if (conn.handshake_done) return 0;
+    const again = conn.flight_due;
+    conn.flight_due = false;
     var n: usize = 0;
-    if (conn.spaces[0].next_send == 0 and conn.hs.initial_send_len > 0) {
+    if ((again or conn.spaces[0].next_send == 0) and conn.hs.initial_send_len > 0) {
         n += try sealFlight(conn, 0, .initial, conn.hs.initial_send[0..conn.hs.initial_send_len], out[n..]);
     }
-    if (conn.spaces[1].next_send == 0 and conn.hs.handshake_send_len > 0 and conn.levels[1].installed) {
+    if ((again or conn.spaces[1].next_send == 0) and conn.hs.handshake_send_len > 0 and conn.levels[1].installed) {
         n += try sealFlight(conn, 1, .handshake, conn.hs.handshake_send[0..conn.hs.handshake_send_len], out[n..]);
     }
+    if (n != 0) conn.flight_ms = monotonicMs();
+    return n;
+}
+
+const max_flight_tries = 6;
+
+/// When `repeatFlight` has work, in monotonic milliseconds. 0 when no flight waits for an answer.
+pub fn flightDeadline(conn: *const QuicConn) i64 {
+    if (conn.handshake_done or conn.flight_ms == 0 or conn.flight_tries >= max_flight_tries) return 0;
+    return conn.flight_ms + (probeTimeout(conn.link.rec) << @intCast(conn.flight_tries));
+}
+
+/// The handshake flight again, for `conn.path`, once the client was silent for a probe timeout. RFC 9002 section 6.2.
+pub fn repeatFlight(conn: *QuicConn, now_ms: i64, out: []u8) usize {
+    const at = flightDeadline(conn);
+    if (at == 0 or now_ms < at) return 0;
+    conn.flight_tries += 1;
+    conn.flight_due = true;
+    const n = writeFlight(conn, out) catch 0;
+    conn.flight_ms = now_ms;
     return n;
 }
 
 fn sealFlight(conn: *QuicConn, space: usize, kind: LongKind, crypto: []const u8, out: []u8) Error!usize {
     if (conn.peer_cid_count == 0) return 0;
     var frame: [3072]u8 = undefined;
-    const flen = try writeCrypto(&frame, crypto);
+    var flen: usize = 0;
+    if (conn.spaces[space].recv_seen) {
+        // The newest packet is enough: the handshake messages fit in one.
+        frame[0] = 0x02;
+        flen = 1 + try writeVarint(frame[1..], conn.spaces[space].largest_recv);
+        @memset(frame[flen..][0..3], 0);
+        flen += 3;
+    }
+    flen += try writeCrypto(frame[flen..], crypto);
     var sealed: [4096]u8 = undefined;
     const keys = if (space == 0) conn.levels[0].server else conn.levels[1].server;
     const peer = conn.peer_cids[0].slice();
@@ -1225,16 +1280,26 @@ pub fn onPacketSent(r: *Recovery, bytes: u64, now_ms: i64) void {
     if (r.loss_time_ms == 0) r.loss_time_ms = now_ms + @divTrunc(r.smoothed_rtt_ms * 9, 8);
 }
 
+/// One round-trip measurement. The first one replaces the starting estimate. RFC 9002 section 5.3.
+pub fn onRtt(r: *Recovery, latest: i64) void {
+    if (latest < 0) return;
+    if (!r.sampled) {
+        r.sampled = true;
+        r.min_rtt_ms = latest;
+        r.smoothed_rtt_ms = latest;
+        r.rttvar_ms = @divTrunc(latest, 2);
+        return;
+    }
+    r.min_rtt_ms = @min(r.min_rtt_ms, latest);
+    const delta: i64 = if (r.smoothed_rtt_ms > latest) r.smoothed_rtt_ms - latest else latest - r.smoothed_rtt_ms;
+    r.rttvar_ms = @divTrunc(3 * r.rttvar_ms + delta, 4);
+    r.smoothed_rtt_ms = @divTrunc(7 * r.smoothed_rtt_ms + latest, 8);
+}
+
 pub fn onAck(r: *Recovery, bytes: u64, sent_ms: i64, now_ms: i64) void {
     r.bytes_in_flight -|= bytes;
     if (r.bytes_in_flight == 0) r.loss_time_ms = 0;
-    const latest = now_ms - sent_ms;
-    if (latest >= 0) {
-        if (r.min_rtt_ms == 0 or latest < r.min_rtt_ms) r.min_rtt_ms = latest;
-        const delta: i64 = if (r.smoothed_rtt_ms > latest) r.smoothed_rtt_ms - latest else latest - r.smoothed_rtt_ms;
-        r.rttvar_ms = @divTrunc(3 * r.rttvar_ms + delta, 4);
-        r.smoothed_rtt_ms = @divTrunc(7 * r.smoothed_rtt_ms + latest, 8);
-    }
+    onRtt(r, now_ms - sent_ms);
     r.pto_count = 0;
     if (r.cwnd < r.ssthresh) {
         r.cwnd +|= bytes;
@@ -1691,6 +1756,53 @@ test "lossless handshake finishes inside the amplification budget" {
     try std.testing.expectEqual(@as(u64, 11), conn.streams[0].recv_off);
     try std.testing.expectEqual(@as(u64, 12000), conn.recovery.cwnd);
     try std.testing.expectEqual(@as(u64, 0), conn.recovery.bytes_in_flight);
+}
+
+test "an unanswered server flight is sent again until the budget is spent" {
+    const cert_pem = @import("h3_fixture.zig").cert_pem;
+    const key_pem = @import("h3_fixture.zig").key_pem;
+    const id = try quic_tls.loadIdentity(cert_pem, key_pem);
+    const gpa = std.testing.allocator;
+    const conn = try create(gpa);
+    defer destroy(gpa, conn);
+    try startServer(conn, &id, [_]u8{4} ** 8, [_]u8{0x22} ** 32, [_]u8{0x31} ** 32);
+    try std.testing.expectEqual(@as(i64, 0), flightDeadline(conn));
+
+    const client_cid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const original = [_]u8{ 8, 7, 6, 5, 4, 3, 2, 1 };
+    var client = try quic_tls.Handshake.initClient([_]u8{0x41} ** 32, [_]u8{0x51} ** 32, client_cid, original);
+    try client.writeClientHello();
+    var frame: [1400]u8 = undefined;
+    const flen = try writeCrypto(&frame, client.initial_send[0..client.initial_send_len]);
+    var packet: [1500]u8 = undefined;
+    const keys = quic_tls.initialLevel(&original);
+    const n = try writeLongPacket(&packet, .initial, &original, &client_cid, frame[0..flen], keys.client, 0, 1200);
+    var out: [4096]u8 = undefined;
+    const first = try recvDatagram(conn, .{ .addr = 1, .port = 2 }, packet[0..n], &out);
+    try std.testing.expect(first > 0);
+
+    const at = flightDeadline(conn);
+    try std.testing.expectEqual(@as(usize, 0), repeatFlight(conn, at - 1, &out));
+    const second = repeatFlight(conn, at, &out);
+    try std.testing.expectEqual(first, second);
+    try std.testing.expectEqual(@as(u64, 2), conn.spaces[1].next_send);
+    try std.testing.expectEqual(@as(u32, 1), conn.path.addr);
+    try std.testing.expect(!conn.path.verified);
+    // The wait doubles each time.
+    try std.testing.expectEqual(2 * probeTimeout(conn.link.rec), flightDeadline(conn) - at);
+
+    // The repeated ServerHello still opens, behind the ACK of the ClientHello.
+    const hdr = try peekLong(&out);
+    var plain: [2048]u8 = undefined;
+    const opened = try openLongPayload(out[0 .. hdr.pn_offset + @as(usize, @intCast(hdr.length))], keys.server, &plain);
+    try std.testing.expectEqual(@as(u8, 0x02), plain[0]);
+    var crypto: [2048]u8 = undefined;
+    try client.acceptInitial(crypto[0..try readCrypto(plain[0..opened.payload_len], &crypto)]);
+
+    var repeats: usize = 1;
+    while (flightDeadline(conn) != 0) : (repeats += 1) _ = repeatFlight(conn, flightDeadline(conn), &out);
+    try std.testing.expectEqual(@as(usize, max_flight_tries), repeats);
+    try std.testing.expect(conn.amp_sent <= 3 * conn.amp_recv);
 }
 
 test "send budget withholds a server flight that would exceed three times the bytes received" {

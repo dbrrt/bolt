@@ -42,6 +42,19 @@ jobs:
       - name: Test on the native backend and on poll
         run: zig build test --summary all
 
+  release-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Build ReleaseFast
+        run: zig build -Doptimize=ReleaseFast
+
   docs:
     runs-on: ubuntu-latest
     steps:
